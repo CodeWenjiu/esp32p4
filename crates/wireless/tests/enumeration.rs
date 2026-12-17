@@ -79,6 +79,22 @@ fn rejects_non_io_combo_and_incompatible_voltage_before_power_up() {
 }
 
 #[test]
+fn rejects_conflicting_function_count_or_memory_bit_before_selection() {
+    for ready in [0x90ff_8000, READY | (1 << 27)] {
+        let result = probe(
+            |cmd, arg| match (cmd, arg) {
+                (Cmd0, 0) => Ok::<_, ()>(0),
+                (Cmd5, 0) => Ok(OCR),
+                (Cmd5, WINDOW) => Ok(ready),
+                _ => panic!("unexpected command: {cmd:?}"),
+            },
+            |_| {},
+        );
+        assert_eq!(result, Err(ProbeError::UnsupportedCard(ready)));
+    }
+}
+
+#[test]
 fn power_up_is_bounded() {
     let mut polls = 0;
     let result = probe(

@@ -1,13 +1,29 @@
-//! Native SDIO enumeration and read-only common Card Information Structure (CIS) access.
+//! Native SDIO enumeration, common CIS access and bus negotiation.
 
 mod enumeration;
-pub use enumeration::{Card, Command, CommandError, ProbeError, probe};
+pub mod link;
+pub(crate) use enumeration::f0;
+pub use enumeration::{Card, Command, CommandError, ProbeError, probe, probe_async};
 
-const CCCR_CIS_PTR: u32 = 0x09;
+// The blocking adapters only supply synchronous callbacks. Run the same protocol
+// once; never spin on a pending hardware future or require an executor.
+fn immediate<T>(operation: impl Future<Output = T>) -> T {
+    use core::{
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+    match pin!(operation).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(value) => value,
+        Poll::Pending => unreachable!("synchronous SDIO callbacks cannot suspend"),
+    }
+}
+
+pub(crate) const CCCR_CIS_PTR: u32 = 0x09;
 const CIS_START: u32 = 0x1000;
 const CIS_END: u32 = 0x18000; // Exclusive end of the Function 0 CIS region.
 const CISTPL_NULL: u8 = 0x00;
 const CISTPL_MANFID: u8 = 0x20;
+const CISTPL_FUNCE: u8 = 0x22;
 const CISTPL_END: u8 = 0xff;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +38,7 @@ pub enum CisError<E> {
     InvalidPointer(u32),
     Truncated,
     InvalidIdLength(u8),
+    InvalidFunceLength(u8),
     ScanLimit,
 }
 
@@ -31,11 +48,31 @@ pub enum CisError<E> {
 pub fn read_card_id<E>(
     mut read_f0: impl FnMut(u32) -> Result<u8, E>,
 ) -> Result<Option<CardId>, CisError<E>> {
-    let mut read = |addr| read_f0(addr).map_err(CisError::Bus);
+    immediate(read_card_id_async(async |addr| read_f0(addr)))
+}
+
+pub(crate) async fn read_card_id_async<E>(
+    read_f0: impl AsyncFnMut(u32) -> Result<u8, E>,
+) -> Result<Option<CardId>, CisError<E>> {
+    Ok(read_tuple(CISTPL_MANFID, read_f0)
+        .await?
+        .map(|(_, data)| CardId {
+            manufacturer: u16::from_le_bytes([data[0], data[1]]),
+            product: u16::from_le_bytes([data[2], data[3]]),
+        }))
+}
+
+// MANFID and common FUNCE both have a four-byte prefix. Keep its address
+// so a data-line read can be compared with these CMD52 bytes.
+async fn read_tuple<E>(
+    wanted: u8,
+    mut read_f0: impl AsyncFnMut(u32) -> Result<u8, E>,
+) -> Result<Option<(u32, [u8; 4])>, CisError<E>> {
+    let mut read = async |addr| read_f0(addr).await.map_err(CisError::Bus);
     let mut pos = u32::from_le_bytes([
-        read(CCCR_CIS_PTR)?,
-        read(CCCR_CIS_PTR + 1)?,
-        read(CCCR_CIS_PTR + 2)?,
+        read(CCCR_CIS_PTR).await?,
+        read(CCCR_CIS_PTR + 1).await?,
+        read(CCCR_CIS_PTR + 2).await?,
         0,
     ]);
     if !(CIS_START..CIS_END).contains(&pos) {
@@ -47,7 +84,7 @@ pub fn read_card_id<E>(
         if pos >= CIS_END {
             return Err(CisError::Truncated);
         }
-        let code = read(pos)?;
+        let code = read(pos).await?;
         pos += 1;
         match code {
             CISTPL_NULL => continue,
@@ -57,7 +94,7 @@ pub fn read_card_id<E>(
         if pos >= CIS_END {
             return Err(CisError::Truncated);
         }
-        let len = read(pos)?;
+        let len = read(pos).await?;
         pos += 1;
         if len == 0xff {
             return Ok(None);
@@ -66,14 +103,18 @@ pub fn read_card_id<E>(
         if next > CIS_END {
             return Err(CisError::Truncated);
         }
-        if code == CISTPL_MANFID {
+        if code == wanted {
             if len < 4 {
-                return Err(CisError::InvalidIdLength(len));
+                return Err(match code {
+                    CISTPL_MANFID => CisError::InvalidIdLength(len),
+                    _ => CisError::InvalidFunceLength(len),
+                });
             }
-            return Ok(Some(CardId {
-                manufacturer: u16::from_le_bytes([read(pos)?, read(pos + 1)?]),
-                product: u16::from_le_bytes([read(pos + 2)?, read(pos + 3)?]),
-            }));
+            let mut data = [0; 4];
+            for (offset, byte) in data.iter_mut().enumerate() {
+                *byte = read(pos + offset as u32).await?;
+            }
+            return Ok(Some((pos, data)));
         }
         pos = next;
     }

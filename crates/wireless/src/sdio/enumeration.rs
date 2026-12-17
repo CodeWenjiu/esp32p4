@@ -1,7 +1,8 @@
-use super::{CardId, CisError, read_card_id};
+use super::{CardId, CisError, immediate, read_card_id_async};
 
 const READY: u32 = 1 << 31;
 const MEMORY_PRESENT: u32 = 1 << 27;
+const FUNCTION_COUNT: u32 = 7 << 28;
 const OCR_3V3: u32 = (1 << 20) | (1 << 21); // 3.2–3.3 V and 3.3–3.4 V
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,26 +54,59 @@ pub fn probe<E>(
     mut command: impl FnMut(Command, u32) -> Result<u32, E>,
     mut delay_ms: impl FnMut(u32),
 ) -> Result<Card, ProbeError<E>> {
-    use Command::*;
-    let mut send = |cmd, arg| {
-        let response =
-            command(cmd, arg).map_err(|source| CommandError::Host { cmd, arg, source })?;
-        let errors = match cmd {
-            Cmd0 | Cmd5 => 0,    // No response / R4 operating conditions
-            Cmd3 => 0xe000,      // R6 CRC, illegal command, general error
-            Cmd7 => 0xfdff_e008, // R1 card status, excluding state and ready bits
-            Cmd52 => 0xcb00,     // R5, excluding current state and returned byte
-        };
-        if response & errors != 0 {
-            return Err(CommandError::Status { cmd, arg, response });
-        }
-        Ok(response)
-    };
+    immediate(probe_async(
+        async |cmd, arg| command(cmd, arg),
+        async |ms| delay_ms(ms),
+    ))
+}
 
-    send(Cmd0, 0).map_err(ProbeError::Command)?;
-    delay_ms(1);
-    let inquiry = send(Cmd5, 0).map_err(ProbeError::Command)?;
-    let functions = ((inquiry >> 28) & 7) as u8;
+pub(crate) async fn send<E>(
+    command: &mut impl AsyncFnMut(Command, u32) -> Result<u32, E>,
+    cmd: Command,
+    arg: u32,
+) -> Result<u32, CommandError<E>> {
+    use Command::*;
+    let response = command(cmd, arg)
+        .await
+        .map_err(|source| CommandError::Host { cmd, arg, source })?;
+    let errors = match cmd {
+        Cmd0 | Cmd5 => 0,    // No response / R4 operating conditions
+        Cmd3 => 0xe000,      // R6 CRC, illegal command, general error
+        Cmd7 => 0xfdff_e008, // R1 card status, excluding state and ready bits
+        Cmd52 => 0xcb00,     // R5, excluding current state and returned byte
+    };
+    if response & errors != 0 {
+        return Err(CommandError::Status { cmd, arg, response });
+    }
+    Ok(response)
+}
+
+// Function 0 only, RAW clear. Check R5 even for writes.
+pub(crate) async fn f0<E>(
+    command: &mut impl AsyncFnMut(Command, u32) -> Result<u32, E>,
+    addr: u32,
+    write: Option<u8>,
+) -> Result<u8, CommandError<E>> {
+    let arg = (addr << 9) | write.map_or(0, |byte| (1 << 31) | u32::from(byte));
+    send(command, Command::Cmd52, arg).await.map(|r5| r5 as u8)
+}
+
+/// Same read-only enumeration as [`probe`], with asynchronous commands and delays.
+/// The host supplies initial clocks and enforces a deadline for each command.
+pub async fn probe_async<E>(
+    mut command: impl AsyncFnMut(Command, u32) -> Result<u32, E>,
+    mut delay_ms: impl AsyncFnMut(u32),
+) -> Result<Card, ProbeError<E>> {
+    use Command::*;
+    let mut issue = async |cmd, arg| {
+        send(&mut command, cmd, arg)
+            .await
+            .map_err(ProbeError::Command)
+    };
+    issue(Cmd0, 0).await?;
+    delay_ms(1).await;
+    let inquiry = issue(Cmd5, 0).await?;
+    let functions = ((inquiry & FUNCTION_COUNT) >> 28) as u8;
     if functions == 0 || inquiry & MEMORY_PRESENT != 0 {
         return Err(ProbeError::UnsupportedCard(inquiry));
     }
@@ -84,25 +118,29 @@ pub fn probe<E>(
     // CMD5(0) only queries capabilities. Supply a non-empty window to power up.
     let mut ocr = 0;
     for _ in 0..100 {
-        ocr = send(Cmd5, voltage).map_err(ProbeError::Command)?;
+        ocr = issue(Cmd5, voltage).await?;
         if ocr & READY != 0 {
             break;
         }
-        delay_ms(10);
+        delay_ms(10).await;
     }
     if ocr & READY == 0 {
         return Err(ProbeError::PowerUpTimeout(ocr));
     }
-    let r6 = send(Cmd3, 0).map_err(ProbeError::Command)?;
+    // R4 has no CRC. Don't authorize later function writes on conflicting replies.
+    if (ocr ^ inquiry) & (FUNCTION_COUNT | MEMORY_PRESENT) != 0 {
+        return Err(ProbeError::UnsupportedCard(ocr));
+    }
+    let r6 = issue(Cmd3, 0).await?;
     let rca = (r6 >> 16) as u16;
     if rca == 0 {
         return Err(ProbeError::InvalidRca(r6));
     }
-    send(Cmd7, u32::from(rca) << 16).map_err(ProbeError::Command)?;
+    issue(Cmd7, u32::from(rca) << 16).await?;
 
-    // CMD52: R/W = 0, function = 0, address in bits 25:9.
-    let id =
-        read_card_id(|addr| send(Cmd52, addr << 9).map(|r5| r5 as u8)).map_err(ProbeError::Cis)?;
+    let id = read_card_id_async(async |addr| f0(&mut command, addr, None).await)
+        .await
+        .map_err(ProbeError::Cis)?;
     Ok(Card {
         ocr,
         functions,

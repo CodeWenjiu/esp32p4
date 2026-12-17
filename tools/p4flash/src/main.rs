@@ -1,10 +1,15 @@
 //! ESPP4-A application updater. No erase-all, arbitrary offsets or provisioning.
 
-use std::{fs, path::PathBuf, time::Instant};
+use std::{
+    fs, io,
+    num::NonZeroU32,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use clap::{Parser, ValueEnum};
 use espflash::{
-    cli::{self, ConnectArgs, MonitorConfigArgs},
+    cli::{self, ConnectArgs, MonitorConfigArgs, monitor::parser::esp_defmt::EspDefmt},
     flasher::{FlashData, FlashSettings, FlashSize, Flasher, SpiAttachParams},
     image_format::{
         Metadata, Segment,
@@ -16,6 +21,7 @@ use md5::{Digest, Md5};
 use miette::{Context, IntoDiagnostic, Result, ensure};
 use serialport::{SerialPortInfo, SerialPortType};
 
+mod capture;
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +39,8 @@ enum Action {
     Probe,
     /// Write the factory application, verify, reset and monitor defmt.
     Flash,
+    /// Capture UART0 on a running board without requesting a reset (requires --capture-ms).
+    Monitor,
 }
 
 #[derive(Parser)]
@@ -47,8 +55,28 @@ struct Args {
     #[arg(long, env = "ESPFLASH_BAUD", default_value_t = 921600)]
     baud: u32,
     /// Exit after resetting the board instead of starting the defmt monitor.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "capture_ms")]
     no_monitor: bool,
+    /// Capture decoded logs without a TTY for this many milliseconds after reset or attach.
+    #[arg(long, required_if_eq("action", "monitor"))]
+    capture_ms: Option<NonZeroU32>,
+    /// Stop on this literal log substring; fail if absent at the capture deadline.
+    #[arg(long, requires = "capture_ms", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    expect: Option<String>,
+}
+
+impl Args {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !matches!(self.action, Action::Check) || self.capture_ms.is_none(),
+            "check is local only; use flash, probe or monitor with --capture-ms"
+        );
+        ensure!(
+            !self.no_monitor || matches!(self.action, Action::Flash),
+            "--no-monitor applies only to flash"
+        );
+        Ok(())
+    }
 }
 
 // Build espflash's non-exhaustive argument types without exposing its erase,
@@ -228,6 +256,7 @@ fn transport(port: &str, baud: u32) -> Result<Transport> {
 fn main() -> Result<()> {
     let mut progress = Progress(Instant::now());
     let args = Args::parse();
+    args.validate()?;
     let elf = fs::read(&args.elf)
         .into_diagnostic()
         .wrap_err("read firmware ELF")?;
@@ -242,10 +271,35 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Validate the defmt table before any reset or write. The interactive
+    // monitor owns its own parser and is left unchanged.
+    let capture = args
+        .capture_ms
+        .map(|ms| {
+            let parser = EspDefmt::new(Some(&elf), Some("[{L}] {s}".into()))?;
+            Ok::<_, miette::Report>((parser, Duration::from_millis(u64::from(ms.get()))))
+        })
+        .transpose()?;
     let port = match args.port {
         Some(port) => port,
         None => auto_port(serialport::available_ports().into_diagnostic()?)?,
     };
+    if matches!(args.action, Action::Monitor) {
+        let (mut parser, duration) =
+            capture.ok_or_else(|| miette::miette!("monitor requires --capture-ms"))?;
+        progress.log(format_args!("listening on {port} at 115200 baud"));
+        let mut serial = serialport::new(&port, 115200)
+            .preserve_dtr_on_open()
+            .open_native()
+            .into_diagnostic()?;
+        return capture::run(
+            &mut serial,
+            &mut parser,
+            duration,
+            args.expect.as_deref(),
+            io::stdout().lock(),
+        );
+    }
     let transport = transport(&port, args.baud)?;
     progress.log(format_args!(
         "connecting to {port} via ROM, baud {}",
@@ -265,6 +319,15 @@ fn main() -> Result<()> {
     connection.set_baud(115200)?;
     connection.reset()?;
     progress.log("reset complete");
+    if let Some((mut parser, duration)) = capture {
+        return capture::run(
+            &mut connection.into_serial(),
+            &mut parser,
+            duration,
+            args.expect.as_deref(),
+            io::stdout().lock(),
+        );
+    }
     if matches!(args.action, Action::Flash) && !args.no_monitor {
         let pid = connection.usb_pid();
         cli::monitor::monitor(

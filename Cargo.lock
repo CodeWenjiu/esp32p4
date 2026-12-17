@@ -1601,9 +1601,12 @@ dependencies = [
 name = "espp4-a"
 version = "0.1.0"
 dependencies = [
+ "aligned",
+ "embassy-futures",
  "embedded-io 0.7.1",
  "esp-hal",
  "esp-log",
+ "sdio",
  "static_cell",
  "wireless",
 ]

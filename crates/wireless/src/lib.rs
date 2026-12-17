@@ -2,5 +2,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod aic8800;
 pub mod sdio;
 pub mod station;

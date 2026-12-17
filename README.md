@@ -65,7 +65,11 @@ cargo p4flash probe target/riscv32imafc-unknown-none-elf/release/examples/async_
 cargo p4flash flash target/riscv32imafc-unknown-none-elf/release/examples/async_probe --port /dev/ttyUSB0
 ```
 
-这块 P4 上的 `espflash` 4.7.0 曾在 `--no-stub` 写入校验通过后报告 `FlashEnd` 错误。`p4flash` 复用 espflash 库的 ROM 传输和 `defmt` 监视器，校验成功后直接硬件复位，不发 `FLASH_END`（[上游修复](https://github.com/esp-rs/espflash/pull/1119)）。此流程仍待 P4 实板验证。
+`flash` 和 `probe` 都可加 `--capture-ms <正整数毫秒>`，到时自动结束采集；再配 `--expect <非空字面子串>` 时，命中即成功退出，超时未命中则非零退出。未指定 `--expect` 时仅采集，固件报错不会自动判失败。两者沿用复位后的同一串口，`probe` 仍复位但不写 Flash；`check` 不接受这些选项。未指定采集选项时，`flash` 保持默认交互监视，`probe` 复位后退出。`--no-monitor` 与采集选项互斥。日志写到 stdout，进度写到 stderr。
+
+`p4flash monitor <ELF>` 必须指定 `--capture-ms`，仅在 115200 下监听，不主动复位或写入；打开串口可能引起控制线跳变。
+
+这块 P4 上的 `espflash` 4.7.0 曾在 `--no-stub` 写入校验通过后报告 `FlashEnd` 错误。`p4flash` 复用 espflash 库的 ROM 传输和 `defmt` 监视器，校验成功后直接硬件复位，不发 `FLASH_END`（[上游修复](https://github.com/esp-rs/espflash/pull/1119)）。该流程已在 ESP32-P4 v3.2 上通过 `p4flash` 烧录 `async_probe` 和 `sdio_probe` 验证。
 
 首次部署（空白板或引导程序、分区表不兼容）或需要回退时，按需使用带 stub 的原版 espflash 命令（首次可能下载），并先确认芯片版本、备份原固件和数据。**这可能重写引导程序和分区表**：
 
@@ -95,7 +99,7 @@ let board = Board::new(peripherals);
 
 ## 独立示例：验证异步唤醒
 
-`firmware/examples/async_probe.rs` 在单核上运行独立的 Embassy 执行器。`Board::new` 保留 `TIMG0` 和 `FROM_CPU_INTR2`，仅示例使用它们。Timer 0 每秒唤醒心跳任务，BOOT 任务通过 GPIO 电平中断等待按下或松开，再用 Timer 1 异步等待 30 ms 后复核电平。执行器是 `firmware` 的开发依赖，默认固件和 SDIO 示例仍同步运行，不启动 RTOS，也不需要堆或全局时间驱动。
+`firmware/examples/async_probe.rs` 在单核上运行独立的 Embassy 执行器。`Board::new` 保留 `TIMG0` 和 `FROM_CPU_INTR2`，仅示例使用它们。Timer 0 每秒唤醒心跳任务，BOOT 任务通过 GPIO 电平中断等待按下或松开，再用 Timer 1 异步等待 30 ms 后复核电平。执行器是 `firmware` 的开发依赖，默认固件和只读的 `sdio_probe` 仍同步运行，不启动 RTOS，也不需要堆或全局时间驱动。
 
 `firmware/examples/async_probe/executor.rs` 用低优先级软件中断 SWI2 驱动 `embassy_executor::raw::Executor`。任务就绪时请求中断，处理函数先清除请求再调用 `poll()`，使执行期间的新唤醒仍可触发下一轮调度。主循环在临界区外调用 HAL 的 `wait_for_interrupt()`，即使中断在 `WFI` 前到达，任务也不依赖主循环再次检查队列。任务在中断上下文运行，每次轮询应尽快返回，不要直接执行阻塞式 SDIO 探测或长时间计算。
 
@@ -110,7 +114,7 @@ cargo build --locked --example async_probe
 1. 出现 `ASYNC: ready (SWI2 + WFI)` 后，不按键也应每秒收到递增的 `ASYNC: heartbeat`。`idle_returns` 是本次与上次心跳之间等待函数返回的次数。首条可能为 0，空闲时后续应维持较小的值；若持续很大，检查是否有频繁中断或等待函数立即返回。该计数不是功耗测量。
 2. 在两次心跳之间按下 BOOT 并保持几秒，再松开。应各出现一次 `BOOT: pressed` 和 `BOOT: released`，长按期间心跳不中断，按键事件不应等到下一次心跳才出现。
 
-在 P4 v3.2 上，`platform-riscv32` 版本只输出了启动日志。切换到 `platform-spin` 后，实板上观察到连续心跳和 BOOT 按下、松开事件。通用 RISC-V 后端在临界区内执行 `WFI`，而此目标的 `esp-sync` 会在临界区提高 CLIC 的中断阈值。这是原版卡住的可能原因；上述 SWI2 方案避免了这条路径，仍需单独实板验证。
+ESP32-P4 v3.2 上实测 `async_probe` 的 SWI2 + WFI 连续心跳与 BOOT 按下、松开事件均正常。此前 `platform-riscv32` 版本只输出启动日志，切换到 `platform-spin` 后才能运行；通用 RISC-V 后端在临界区内执行 `WFI`，而此目标的 `esp-sync` 会在临界区提高 CLIC 中断阈值，SWI2 方案避免了这条路径。
 
 ## 无线模块
 
@@ -130,7 +134,29 @@ cargo run --example sdio_probe
 
 `crates/espp4-a/src/sdio.rs` 按[厂商的 Slot 1 接线](https://github.com/SmartArduino/ESPP4-A/tree/main/components/p4_wireless)配置四根数据线，在 400 kHz、1 位模式下发送初始化时钟。`wireless::sdio::probe` 依次用 CMD0、CMD5、CMD3、CMD7 完成空闲、3.3 V 工作电压协商、获取相对地址和选卡，再用 CMD52 只读 Function 0。不会切换到高速或四位传输，也不会加载无线固件。此诊断独占共享 SDHOST，不应与 TF 卡驱动同时初始化。
 
-查看串口中 `SDIO:` 开头的行：`OCR`、`RCA`、`functions` 反映枚举结果，`manufacturer` / `product` 是设备上报的十六进制 ID，不一定能唯一确定芯片型号。`no MANFID` 表示公共 CIS 没有该元组。若 `Cmd5` 超时，先彻底断电后重试；公开资料未注明 GPIO54 复位极性及保持时间，因此不会主动驱动该脚。超时不能证明模组没有无线芯片。
+查看串口中 `SDIO:` 开头的行：`OCR`、`RCA`、`functions` 反映枚举结果，`manufacturer` / `product` 是设备上报的十六进制 ID，不一定能唯一确定芯片型号。`no MANFID` 表示公共 CIS 没有该元组。实板观察到 `OCR=0x90ffff00`、`RCA=0x7217`（相对地址不固定）、`functions=1`，公共 CIS ID 为 `0xc8a1:0x9085`。若 `Cmd5` 超时，先彻底断电后重试；公开资料未注明 GPIO54 复位极性及保持时间，因此不会主动驱动该脚。超时不能证明模组没有无线芯片。
+
+### 独立示例：异步配置 AIC8800 Function 1 和验证 SDIO 数据线
+
+`firmware/examples/aic8800_probe.rs` 与 `async_probe` 共用 `firmware/examples/async_probe/executor.rs` 的 SWI2 + WFI 执行器。实板已分别验证初次枚举、F1 块长配置和 P4 热复位后的链路恢复。新版从完全断电到 40 MHz 的完整流程尚未复测。只编译：
+
+```sh
+cargo build --locked --example aic8800_probe
+```
+
+**运行会烧录设备**：`cargo run --locked --example aic8800_probe` 通过 `p4flash` 更新应用；单独监视时使用 `target/riscv32imafc-unknown-none-elf/debug/examples/aic8800_probe` 作为 ELF。示例使用长期持有异步 Slot 的驱动，保留原有 `F1 ready, block_size=512` 日志。新增流程先读标准 CCCR 和公共 CIS FUNCE，以 1 位 400 kHz 开始，再按卡能力尝试 4 位 400 kHz 及 10/20/40 MHz。每档进行 3 轮只读校验：用 F0 CMD53 字节模式按 `max_block` 分段读取 FUNCE 前 4 个数据字节，与 CMD52 结果逐字节比对。元组缺失、过短、子类型错误或 `max_block` 为 0 时停止；低速卡或无效速率不提频。40 MHz 需卡支持高速且 EHS 回读成功；首次失败即停止。
+
+P4 复位不保证无线芯片复位。仅在首次 `CMD5(0)` 超时时，驱动尝试通过 CMD52 只读核对 D40LN 身份、F1 使能及就绪位和 512 字节块长，全部匹配才恢复已有会话，不假定 OCR 或 RCA。看到 `resumed D40LN via CMD52` 表示恢复成功；若恢复失败，可完全断电后重试。此逻辑不改变 `sdio_probe` 的只读枚举流程。
+
+实板读到 `CCCR rev=3 caps=0x1f speed=0x03`，F0 FUNCE 为 `[0,1,0,90]`，即 F0 `max_block=1`、速率 `0x5a`（50 MHz），与 F1 的 512 字节块长无关。热复位后实测 5 个档位均通过 F0 单字节 CMD53 校验，最高为 4 位 40 MHz。`SMB=true` 只表示支持块模式；本示例不触碰 F1 FIFO，未验证 512 字节块传输。示例不驱动 GPIO54，不访问私有寄存器，不加载无线固件，也不联网。
+
+确认芯片 revision ≥ v3.0 并备份后，下面的命令会烧录应用并在 3 秒内等待成功日志，命中即退出：
+
+```sh
+cargo run --example aic8800_probe -- --capture-ms 3000 --expect 'AIC: link verified'
+```
+
+参考 OpenSiFli 的 [`sdio_port.c`](https://github.com/OpenSiFli/SiFli-SDK/blob/HEAD/customer/peripherals/wifi/aic8800d40-n/platform/hal/sdio_port.c) 和 [`sdio_def.h`](https://github.com/OpenSiFli/SiFli-SDK/blob/HEAD/customer/peripherals/wifi/aic8800d40-n/lib/include/drv_api/inc/sdio_def.h)：D40LN 使用 D80N 的 SDIO 初始化路径。这里只按公开的设备 ID 和总线参数独立实现 Rust 代码，不链接厂商预编译库。
 
 ### 协议与测试
 

@@ -141,6 +141,146 @@ fn security_rejects_secure_boot_download_and_encryption() {
 }
 
 #[test]
+fn args_parse_monitor_capture_and_expect() {
+    let args = Args::try_parse_from([
+        "p4flash",
+        "monitor",
+        "app.elf",
+        "--capture-ms",
+        "250",
+        "--expect",
+        "READY",
+    ])
+    .unwrap();
+    assert!(matches!(args.action, Action::Monitor));
+    assert_eq!(args.capture_ms.unwrap().get(), 250);
+    assert_eq!(args.expect.as_deref(), Some("READY"));
+    assert!(args.validate().is_ok());
+}
+
+#[test]
+fn args_reject_invalid_capture_and_expect_options() {
+    let cases = [
+        vec!["p4flash", "monitor", "app.elf"],
+        vec!["p4flash", "flash", "app.elf", "--expect", "READY"],
+        vec!["p4flash", "flash", "app.elf", "--capture-ms", "0"],
+        vec![
+            "p4flash",
+            "flash",
+            "app.elf",
+            "--capture-ms",
+            "10",
+            "--expect",
+            "",
+        ],
+        vec![
+            "p4flash",
+            "flash",
+            "app.elf",
+            "--capture-ms",
+            "10",
+            "--no-monitor",
+        ],
+    ];
+    for argv in cases {
+        assert!(
+            Args::try_parse_from(argv.iter().copied()).is_err(),
+            "{argv:?} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn validate_rejects_check_with_capture() {
+    let args = Args::try_parse_from(["p4flash", "check", "app.elf", "--capture-ms", "10"]).unwrap();
+    assert!(args.validate().is_err());
+
+    let args = Args::try_parse_from(["p4flash", "check", "app.elf"]).unwrap();
+    assert!(args.validate().is_ok());
+}
+
+#[cfg(unix)]
+mod capture_tests {
+    use std::{io::Write, time::Duration};
+
+    use espflash::cli::monitor::parser::{InputParser, serial::Serial};
+    use serialport::TTYPort;
+
+    use super::*;
+
+    struct SplitParser(usize);
+
+    impl InputParser for SplitParser {
+        fn feed(&mut self, bytes: &[u8], out: &mut dyn Write) {
+            for chunk in bytes.chunks(self.0) {
+                out.write_all(chunk).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn capture_matches_across_fragments_without_duplicate_output() {
+        let (mut client, mut peer) = TTYPort::pair().unwrap();
+        // The 1024-byte serial read boundary splits "READY" after "RE"; the
+        // parser also fragments its output. The retained match window must not
+        // be written to stdout twice.
+        let mut payload = vec![b'.'; 1022];
+        payload.extend_from_slice(b"READY");
+        peer.write_all(&payload).unwrap();
+
+        let mut parser = SplitParser(3);
+        let mut output = Vec::new();
+        capture::run(
+            &mut client,
+            &mut parser,
+            Duration::from_millis(500),
+            Some("READY"),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(output, payload);
+    }
+
+    #[test]
+    fn capture_times_out_when_expected_text_is_missing() {
+        let (mut client, mut peer) = TTYPort::pair().unwrap();
+        peer.write_all(b"READ").unwrap();
+
+        let mut parser = Serial;
+        let mut output = Vec::new();
+        let error = capture::run(
+            &mut client,
+            &mut parser,
+            Duration::from_millis(20),
+            Some("READY"),
+            &mut output,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert_eq!(output.as_slice(), b"READ");
+    }
+
+    #[test]
+    fn capture_without_expect_prints_data_until_deadline() {
+        let (mut client, mut peer) = TTYPort::pair().unwrap();
+        let payload = b"hello\r\nworld\r\n";
+        peer.write_all(payload).unwrap();
+
+        let mut parser = Serial;
+        let mut output = Vec::new();
+        capture::run(
+            &mut client,
+            &mut parser,
+            Duration::from_millis(20),
+            None,
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(output.as_slice(), payload);
+    }
+}
+
+#[test]
 fn image_rejects_invalid_elf() {
     let truncated_elf = [0x7f, b'E', b'L', b'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
