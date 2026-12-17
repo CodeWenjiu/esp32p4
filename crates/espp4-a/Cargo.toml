@@ -1,0 +1,11 @@
+[package]
+name = "espp4-a"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+esp-hal.workspace = true
+esp-log = { version = "0.1", default-features = false, features = ["defmt"] }
+embedded-io = "0.7"
+static_cell = "2"
