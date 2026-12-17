@@ -2,20 +2,49 @@
 #![no_std]
 
 mod console;
+pub mod sdio;
 
 use esp_hal::{
     gpio::{Input, InputConfig, Pull},
-    peripherals::{GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO54},
+    peripherals::{
+        GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO35, GPIO54, Peripherals, SDHOST,
+    },
 };
 
 pub struct Board {
     pub boot: BootButton,
     pub wireless: WirelessPins,
+    pub sdhost: SDHOST<'static>,
+}
+
+impl Board {
+    /// Installs the UART-DEBUG console and configures BOOT, leaving SDHOST idle.
+    pub fn new(p: Peripherals) -> Self {
+        console::init(p.UART0, p.GPIO37, p.GPIO38);
+
+        Self {
+            boot: BootButton::new(p.GPIO35),
+            sdhost: p.SDHOST,
+            wireless: WirelessPins {
+                clk: p.GPIO18,
+                cmd: p.GPIO19,
+                d0: p.GPIO14,
+                d1: p.GPIO15,
+                d2: p.GPIO16,
+                d3: p.GPIO17,
+                reset: p.GPIO54,
+            },
+        }
+    }
 }
 
 pub struct BootButton(Input<'static>);
 
 impl BootButton {
+    fn new(pin: GPIO35<'static>) -> Self {
+        Self(Input::new(pin, InputConfig::default().with_pull(Pull::Up)))
+    }
+
     pub fn is_pressed(&self) -> bool {
         self.0.is_low()
     }
@@ -31,26 +60,4 @@ pub struct WirelessPins {
     pub d2: GPIO16<'static>,
     pub d3: GPIO17<'static>,
     pub reset: GPIO54<'static>,
-}
-
-/// Initializes the chip and the UART-DEBUG console. Call once at startup.
-pub fn init() -> Board {
-    let p = esp_hal::init(esp_hal::Config::default());
-    console::init(p.UART0, p.GPIO37, p.GPIO38);
-
-    Board {
-        boot: BootButton(Input::new(
-            p.GPIO35,
-            InputConfig::default().with_pull(Pull::Up),
-        )),
-        wireless: WirelessPins {
-            clk: p.GPIO18,
-            cmd: p.GPIO19,
-            d0: p.GPIO14,
-            d1: p.GPIO15,
-            d2: p.GPIO16,
-            d3: p.GPIO17,
-            reset: p.GPIO54,
-        },
-    }
 }

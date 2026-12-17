@@ -1,0 +1,146 @@
+use wireless::sdio::{Card, CardId, CisError, Command::*, CommandError, ProbeError, probe};
+
+// Two I/O functions, 2.7–3.6 V supported, not ready yet.
+const OCR: u32 = 0x20ff_8000;
+const WINDOW: u32 = 0x0030_0000;
+const READY: u32 = OCR | (1 << 31);
+
+#[test]
+fn enumerates_then_reads_only_function_zero() {
+    let mut commands = [
+        (Cmd0, 0, 0),
+        (Cmd5, 0, OCR),
+        (Cmd5, WINDOW, OCR),
+        (Cmd5, WINDOW, READY),
+        (Cmd3, 0, 0x1234_0500),
+        (Cmd7, 0x1234_0000, 0x700),
+    ]
+    .into_iter();
+    let mut reads = [
+        (9, 0),
+        (10, 0x10),
+        (11, 0),
+        (0x1000, 0x20),
+        (0x1001, 4),
+        (0x1002, 0x34),
+        (0x1003, 0x12),
+        (0x1004, 0xcd),
+        (0x1005, 0xab),
+    ]
+    .into_iter();
+    let mut delays = Vec::new();
+    let card = probe(
+        |cmd, arg| {
+            if let Some((expected, argument, response)) = commands.next() {
+                assert_eq!((cmd, arg), (expected, argument));
+                return Ok::<_, ()>(response);
+            }
+            let (address, byte) = reads.next().unwrap();
+            assert_eq!((cmd, arg), (Cmd52, address << 9));
+            Ok(0x1000 | byte) // R5 current-state bits are not errors.
+        },
+        |ms| delays.push(ms),
+    )
+    .unwrap();
+    assert_eq!(commands.len(), 0);
+    assert_eq!(reads.len(), 0);
+    assert_eq!(delays, [1, 10]);
+    assert_eq!(
+        card,
+        Card {
+            ocr: READY,
+            functions: 2,
+            rca: 0x1234,
+            id: Some(CardId {
+                manufacturer: 0x1234,
+                product: 0xabcd
+            }),
+        }
+    );
+}
+
+#[test]
+fn rejects_non_io_combo_and_incompatible_voltage_before_power_up() {
+    for (ocr, error) in [
+        (WINDOW, ProbeError::UnsupportedCard(WINDOW)),
+        (0x18ff_8000, ProbeError::UnsupportedCard(0x18ff_8000)),
+        (0x1000_0080, ProbeError::IncompatibleVoltage(0x1000_0080)),
+    ] {
+        let result = probe(
+            |cmd, arg| match (cmd, arg) {
+                (Cmd0, 0) => Ok::<_, ()>(0),
+                (Cmd5, 0) => Ok(ocr),
+                _ => panic!("unexpected command: {cmd:?}"),
+            },
+            |_| {},
+        );
+        assert_eq!(result, Err(error));
+    }
+}
+
+#[test]
+fn power_up_is_bounded() {
+    let mut polls = 0;
+    let result = probe(
+        |cmd, arg| {
+            if (cmd, arg) == (Cmd5, WINDOW) {
+                polls += 1;
+                assert!(polls <= 100);
+            }
+            Ok::<_, ()>(OCR)
+        },
+        |_| {},
+    );
+    assert_eq!(result, Err(ProbeError::PowerUpTimeout(OCR)));
+    assert_eq!(polls, 100);
+}
+
+#[test]
+fn reports_command_and_argument_on_host_timeout() {
+    let result = probe(
+        |cmd, _| if cmd == Cmd0 { Ok(0) } else { Err("timeout") },
+        |_| {},
+    );
+    assert_eq!(
+        result,
+        Err(ProbeError::Command(CommandError::Host {
+            cmd: Cmd5,
+            arg: 0,
+            source: "timeout",
+        }))
+    );
+}
+
+#[test]
+fn rejects_zero_rca_and_card_status_errors() {
+    fn run(r6: u32, r1: u32) -> Result<Card, ProbeError<()>> {
+        probe(
+            |cmd, _| {
+                Ok(match cmd {
+                    Cmd0 => 0,
+                    Cmd5 => READY,
+                    Cmd3 => r6,
+                    Cmd7 => r1,
+                    Cmd52 => 0x0800,
+                })
+            },
+            |_| {},
+        )
+    }
+    assert_eq!(run(0, 0), Err(ProbeError::InvalidRca(0)));
+    assert!(matches!(
+        run(0x0001_4000, 0),
+        Err(ProbeError::Command(CommandError::Status { cmd: Cmd3, .. }))
+    ));
+    assert!(matches!(
+        run(0x0001_0000, 1 << 22),
+        Err(ProbeError::Command(CommandError::Status { cmd: Cmd7, .. }))
+    ));
+    assert!(matches!(
+        run(0x0001_0000, 0),
+        Err(ProbeError::Cis(CisError::Bus(CommandError::Status {
+            cmd: Cmd52,
+            ..
+        })))
+    ));
+}

@@ -1,0 +1,6 @@
+//! Hardware-independent protocol logic for the ESPP4-A wireless module.
+#![no_std]
+#![forbid(unsafe_code)]
+
+pub mod sdio;
+pub mod station;

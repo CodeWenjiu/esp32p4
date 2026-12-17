@@ -9,6 +9,11 @@ name = "firmware"
 test = false
 bench = false
 
+[lib]
+test = false
+bench = false
+doctest = false
+
 [dependencies]
 defmt.workspace = true
 esp-bootloader-esp-idf = { version = "0.7", default-features = false, features = ["esp32p4"] }

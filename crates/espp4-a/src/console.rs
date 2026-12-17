@@ -5,8 +5,7 @@ use esp_hal::{
 };
 use static_cell::StaticCell;
 
-// Adapt the stable UART API to esp-log without enabling esp-hal's full
-// `unstable` feature set for the TX-only driver.
+// Keep the console on the stable UART API independently of the SDMMC driver.
 struct Console(Uart<'static, Blocking>);
 
 impl embedded_io::ErrorType for Console {
