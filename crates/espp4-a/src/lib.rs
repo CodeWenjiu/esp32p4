@@ -7,12 +7,15 @@ pub mod sdio;
 use esp_hal::{
     gpio::{Input, InputConfig, Pull},
     peripherals::{
-        GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO35, GPIO54, Peripherals, SDHOST,
+        FROM_CPU_INTR2, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO35, GPIO54,
+        Peripherals, SDHOST, TIMG0,
     },
 };
 
 pub struct Board {
     pub boot: BootButton,
+    pub timg0: TIMG0<'static>,
+    pub from_cpu_intr2: FROM_CPU_INTR2<'static>,
     pub wireless: WirelessPins,
     pub sdhost: SDHOST<'static>,
 }
@@ -24,6 +27,8 @@ impl Board {
 
         Self {
             boot: BootButton::new(p.GPIO35),
+            timg0: p.TIMG0,
+            from_cpu_intr2: p.FROM_CPU_INTR2,
             sdhost: p.SDHOST,
             wireless: WirelessPins {
                 clk: p.GPIO18,
@@ -47,6 +52,16 @@ impl BootButton {
 
     pub fn is_pressed(&self) -> bool {
         self.0.is_low()
+    }
+
+    /// Waits for the raw pressed level, without debouncing.
+    pub async fn wait_for_press(&mut self) {
+        self.0.wait_for_low().await;
+    }
+
+    /// Waits for the raw released level, without debouncing.
+    pub async fn wait_for_release(&mut self) {
+        self.0.wait_for_high().await;
     }
 }
 

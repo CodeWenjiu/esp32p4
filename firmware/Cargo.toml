@@ -19,3 +19,8 @@ defmt.workspace = true
 esp-bootloader-esp-idf = { version = "0.7", default-features = false, features = ["esp32p4"] }
 esp-hal.workspace = true
 espp4-a.workspace = true
+
+[dev-dependencies]
+# async_probe supplies its own software-interrupt pender for the raw executor.
+embassy-executor = "0.10"
+static_cell = "2"
