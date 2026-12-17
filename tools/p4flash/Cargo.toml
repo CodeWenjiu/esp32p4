@@ -1,0 +1,13 @@
+[package]
+name = "p4flash"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+# The interactive monitor is not covered by espflash's semver guarantees.
+espflash = { version = "=4.7.0", default-features = false, features = ["cli"] }
+md-5 = "0.11"
+miette = "7"
+serialport = { version = "4", default-features = false }

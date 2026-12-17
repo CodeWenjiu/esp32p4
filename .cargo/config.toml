@@ -2,7 +2,11 @@
 target = "riscv32imafc-unknown-none-elf"
 
 [target.riscv32imafc-unknown-none-elf]
-runner = "espflash flash --chip esp32p4 --min-chip-rev 3.0 --flash-size 16mb --monitor --log-format defmt"
+runner = ["cargo", "p4flash", "flash"]
+
+[alias]
+p4flash = ["run", "--release", "--locked", "-p", "p4flash", "--target", "host-tuple", "--"]
 
 [env]
 DEFMT_LOG = "info"
+ESPFLASH_BAUD = "921600"

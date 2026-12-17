@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["firmware", "crates/*"]
+members = ["firmware", "crates/*", "tools/*"]
 default-members = ["firmware"]
 
 [workspace.package]
@@ -17,5 +17,14 @@ wireless = { path = "crates/wireless" }
 [profile.dev]
 opt-level = 2
 
+[profile.dev.package.p4flash]
+opt-level = 0
+debug = 0
+
 [profile.release]
 debug = 1
+
+[profile.release.package.p4flash]
+debug = 0
+strip = true
+opt-level = "s"
