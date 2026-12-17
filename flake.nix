@@ -22,7 +22,7 @@
       };
     in {
       devShells.${system}.default = pkgs.mkShell {
-        packages = [ rust pkgs.espflash ];
+        packages = [ rust ];
       };
     };
 }
