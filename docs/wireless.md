@@ -144,7 +144,7 @@ IP 循环每 10 秒报告状态和本次会话累计 `rx`、`tx`、`arp_rx`、`a
 
 ### 大块聚合读取与 CRC 排查
 
-`aic8800_boot` 用一块按 64 字节缓存行对齐的 56 KiB 静态 DMA 缓冲接收 V3 块模式聚合（上限 112 × 512 字节），协议层直接借用缓冲。每次固定地址 CMD53 至多读取 16 块，整批成功后才解析。实板曾在 42 块聚合时出现 CRC / I/O 错误；另一次在 40 MHz 下收到 52 块（26 KiB），第二段 `offset_blocks=16, blocks=16` 报 `Crc`。F0 的短读取通过不能证明 F1 大块传输稳定。暂将联网路径上限降至 20 MHz 做对照，保留分段大小，尚未实板验证。
+`aic8800_boot` 用一块按 64 字节缓存行对齐的 56 KiB 静态 DMA 缓冲接收 V3 块模式聚合（上限 112 × 512 字节），协议层直接借用缓冲。每次固定地址 CMD53 至多读取 16 块，整批成功后才解析。实板曾在 42 块聚合时出现 CRC / I/O 错误；另一次在 40 MHz 下收到 52 块（26 KiB），第二段 `offset_blocks=16, blocks=16` 报 `Crc`。F0 的短读取通过不能证明 F1 大块传输稳定。联网路径上限为 20 MHz，保留分段大小；该路径已通过[验证状态汇总](#验证状态汇总)的实板 `just net` 基线，但未覆盖更大聚合、长稳或重连。
 
 注意 `AIC: SDIO` 的协商速率和失败前的 HAL 警告：`ResponseCrc`、`DataCrc`（含结束位错误）、`StartBitError` 都会映射为 `Crc`。`Drain` 表示在发送新版本请求前，清理旧会话时出错，`stale_rx` 和 `stale_bytes` 只计完整丢弃的聚合。读失败后 FIFO 位置不确定，不重试或续读该段。
 
@@ -214,12 +214,14 @@ just test
 
 ## 验证状态汇总
 
+**实板联网基线（已提交版 `69f62f2`，P4 v3.2）**：`just net` 通过。日志显示 `resumed=true`、4 位 20 MHz、FullMAC `0x06090101`；扫描、WPA2-PSK/CCMP 配网和 DHCPv4 成功，网关 ARP/Ping 为 true，两次 DNS A 成功，`example.com` HTTP HEAD 返回 200，`time.cloudflare.com` NTP 为 true，最终 `SELF: PASS`。结果仅适用于该版本，未验证跨客户端 LAN、长稳、重连或整芯片复位。
+
 **F1 恢复复测（P4 v3.2，LMAC `0x06090101`）**：完全断电重接后，4 次 P4 热启动扫描均成功，随后 3 轮 `just reset-sdio`（1 位 400 kHz）→ `just probe wifi 12000 'AIC: passive scan complete'`（4 位 20 MHz）均通过。首次热接管排空 1 次 1024 字节传输，启动日志出现一次 WDT 提示，后续 6 次扫描未再出现。7 次扫描均为 `resumed=true`，未采集到冷启动过程。该结果验证了正常 FullMAC 上的 F1 重启，不证明能从此前持续的 `VersionTimeout` 恢复，也未覆盖联网后的大块 RX。
 
-**板端自检配网（P4 v3.2）**：以不存在的随机 SSID 运行 `just net`，实板完成 `P4S` / `P4T` 两帧握手、20 MHz 热接管和被动扫描；主机在 `no matching AP` 时非零退出。该用例未建立连接，不验证外网可达性。
+**板端自检失败路径（P4 v3.2）**：以不存在的随机 SSID 运行 `just net`，实板完成 `P4S` / `P4T` 两帧握手、20 MHz 热接管和被动扫描；主机在 `no matching AP` 时非零退出。该用例未建立连接，不验证外网可达性。
 
-以下“实板已验证”记录采集于抽取 `p4-runtime` 和合并 `aic8800_identity` 示例之前。
+以下“实板已验证”记录采集于抽取 `p4-runtime` 和合并 `aic8800_identity` 示例之前，不属于上述 `69f62f2` 基线。
 
-- **实板已验证**：P4 v3.2 上 `p4flash` 烧录 `async_probe`、`sdio_probe`；`sdio_probe` 只读枚举正常；`aic8800_probe` 的正常枚举与 P4 热恢复均通过 4 位 40 MHz 链路和 F1 状态读取，实测 `CCCR rev=3 caps=0x1f`、`speed=0x01/0x03`、F0 FUNCE `[0,1,0,90]`、`pending=0x10 Q1=0x00 misc=0x00`；独立身份查询两次读到 `chip_word=0x67038819 sub_word=0x88190002`；`aic8800_boot` 收到 CINIT、PATCH、54 条表项确认，热恢复 `LMAC=0x06090101`、`features=0x01e877d7`、32 个 STA、4 个 VIF，多次被动扫描返回 40–41 条；U02C 热接管完成 WPA2-PSK/CCMP 四次握手、安装 TK/GTK、开放控制端口并取得 DHCPv4 租约。
-- **主机测试覆盖**：聚合与故障注入、断线后的 FullMAC 重启与重新关联、接收重放检查、网络栈 ARP/ICMP/UDP/TCP/DNS 互通及 `SelfCheck` 两栈对端流程、`P4W`/`P4N`/`P4S`/`P4T`/`P4R` 帧编解码及域名边界、`p4flash` 复位/自检伪终端握手、参数约束，以及 `--net-check` 日志解析、主机/板端双重确认和路由/邻居解析。这些测试不验证实板自检、真实外网目标或真实局域网链路。
-- **仍需实板验证**：`aic8800_probe` 的按键查询和忙时跳过逻辑、完全断电到扫描的连续流程、持续 `VersionTimeout` 后的无断电恢复、自动重连与退避、局域网 ICMP/UDP/TCP/DNS 完整链路、`--net-check`（`just lan`）单会话局域网检查及短时 42424 端口、`just net` 板端自检的 DHCP 网关解析/ICMP、两次 DNS A、HTTP HEAD 和 NTP 检查。现有实板记录只到取得 DHCPv4 租约，不能作为自检已通过的证据。
+- **实板已验证**：P4 v3.2 上 `p4flash` 烧录 `async_probe`、`sdio_probe`；`sdio_probe` 只读枚举正常；`aic8800_probe` 的正常枚举与 P4 热恢复均通过 4 位 40 MHz 链路和 F1 状态读取，实测 `CCCR rev=3 caps=0x1f`、`speed=0x01/0x03`、F0 FUNCE `[0,1,0,90]`、`pending=0x10 Q1=0x00 misc=0x00`；独立身份查询两次读到 `chip_word=0x67038819 sub_word=0x88190002`；`aic8800_boot` 收到 CINIT、PATCH、54 条表项确认，热恢复 `LMAC=0x06090101`、`features=0x01e877d7`、32 个 STA、4 个 VIF，多次被动扫描返回 40–41 条。
+- **主机测试覆盖**：见[协议与主机测试](#协议与主机测试)，模拟设备和对端不能验证真实网络或硬件时序。
+- **仍需实板验证**：`aic8800_probe` 的按键查询和忙时跳过逻辑、完全断电到扫描的连续流程、持续 `VersionTimeout` 后的无断电恢复、取消及断开时的资源释放、自动重连与退避、`just lan` 跨客户端互通和短时 42424 端口、长稳运行和整芯片复位。任何后续重构仍需实板复测。

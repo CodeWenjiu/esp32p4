@@ -99,12 +99,11 @@ impl Args {
         }
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<Option<wifi::Check>> {
         ensure!(
             !matches!(self.action, Action::Check) || self.capture_ms.is_none(),
             "check is local only; use flash, probe or monitor with --capture-ms"
         );
-        self.diagnostics()?;
         if self.reset_sdio {
             ensure!(
                 matches!(self.action, Action::Probe),
@@ -126,7 +125,7 @@ impl Args {
             !self.no_monitor || matches!(self.action, Action::Flash),
             "--no-monitor applies only to flash"
         );
-        Ok(())
+        self.diagnostics()
     }
 }
 
@@ -307,8 +306,8 @@ fn transport(port: &str, baud: u32) -> Result<Transport> {
 fn main() -> Result<()> {
     let mut progress = Progress(Instant::now());
     let args = Args::parse();
-    args.validate()?;
-    if args.net_check.is_some() {
+    let diagnostics = args.validate()?;
+    if matches!(diagnostics, Some(wifi::Check::Lan(_))) {
         lan::preflight()?;
     }
     let elf = fs::read(&args.elf)
@@ -334,7 +333,6 @@ fn main() -> Result<()> {
             Ok::<_, miette::Report>((parser, Duration::from_millis(u64::from(ms.get()))))
         })
         .transpose()?;
-    let diagnostics = args.diagnostics()?;
     let port = match args.port {
         Some(port) => port,
         None => auto_port(serialport::available_ports().into_diagnostic()?)?,

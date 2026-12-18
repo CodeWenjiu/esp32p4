@@ -65,14 +65,18 @@ fn is_valid_profile(bytes: &Frame, tag: &[u8; 4]) -> bool {
         && checksum(&bytes[..CHECK_START]) == bytes[CHECK_START..]
 }
 
-/// Turn a valid ordinary Wi-Fi profile into the explicit network-check variant.
-pub fn enable_net_check(frame: &mut Frame) -> bool {
+fn enable_check(frame: &mut Frame, tag: &[u8; 4]) -> bool {
     if !is_valid_profile(frame, WIFI) {
         return false;
     }
-    frame[..4].copy_from_slice(NET);
+    frame[..4].copy_from_slice(tag);
     seal(frame);
     true
+}
+
+/// Turn a valid ordinary Wi-Fi profile into the LAN responder variant.
+pub fn enable_net_check(frame: &mut Frame) -> bool {
+    enable_check(frame, NET)
 }
 
 pub fn is_net_check(frame: &Frame) -> bool {
@@ -81,12 +85,7 @@ pub fn is_net_check(frame: &Frame) -> bool {
 
 /// Turn a valid ordinary Wi-Fi profile into the board-side self-check variant.
 pub fn enable_self_check(frame: &mut Frame) -> bool {
-    if !is_valid_profile(frame, WIFI) {
-        return false;
-    }
-    frame[..4].copy_from_slice(SELF);
-    seal(frame);
-    true
+    enable_check(frame, SELF)
 }
 
 pub fn is_self_check(frame: &Frame) -> bool {
