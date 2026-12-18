@@ -1,9 +1,9 @@
-//! Verify the data lines with public CIS bytes, then sample V3 status without FIFO access.
+//! Verify SDIO and sample V3 status. Only query the ROM on a fresh BOOT press.
 #![no_std]
 #![no_main]
 
 use espp4_a::{
-    Board,
+    Board, BootButton,
     sdio::{Progress, WirelessHost, link::Event},
 };
 use firmware::runtime;
@@ -19,12 +19,12 @@ fn main() -> ! {
         }
     };
     runtime::run(board.from_cpu_intr2, board.timg0, |spawner, timers| {
-        spawner.spawn(probe(host, timers).expect("probe already spawned"));
+        spawner.spawn(probe(host, timers, board.boot).expect("probe already spawned"));
     })
 }
 
 #[embassy_executor::task]
-async fn probe(mut host: WirelessHost, timers: runtime::Timers) {
+async fn probe(mut host: WirelessHost, timers: runtime::Timers, mut button: BootButton) {
     let (mut delay, timeout) = timers.into_one_shots();
     defmt::info!("AIC: async SDIO slot 1, 400 kHz, 1-bit");
     let mut device = match host.init_aic8800(&mut delay, timeout, progress).await {
@@ -38,17 +38,37 @@ async fn probe(mut host: WirelessHost, timers: runtime::Timers) {
         "AIC: link verified, SMB={=bool}; F1 FIFO not tested",
         device.link().multi_block
     );
-    match device.read_status().await {
-        Ok(status) => defmt::info!(
-            "AIC: V3 status pending={=u8:#04x} Q1={=u8:#04x} misc={=u8:#04x} data_credits={=u8} soft_irq={=bool} other_irq={=bool}",
-            status.pending,
-            status.q1,
-            status.misc,
-            status.data_credits(),
-            status.is_soft_irq_pending(),
-            status.has_other_irq()
+    let status = match device.read_status().await {
+        Ok(status) => status,
+        Err(err) => {
+            defmt::error!("AIC: F1 status read failed: {}", defmt::Debug2Format(&err));
+            return;
+        }
+    };
+    defmt::info!(
+        "AIC: V3 status pending={=u8:#04x} Q1={=u8:#04x} misc={=u8:#04x} data_credits={=u8} soft_irq={=bool} other_irq={=bool}",
+        status.pending,
+        status.q1,
+        status.misc,
+        status.data_credits(),
+        status.is_soft_irq_pending(),
+        status.has_other_irq()
+    );
+    if !device.link().multi_block || !status.is_idle_for_identity() {
+        defmt::info!("AIC: skipping ROM query (no block mode or F1 not idle)");
+        return;
+    }
+
+    defmt::info!("AIC: press BOOT to query ROM identity via F1 FIFO");
+    button.wait_for_release().await;
+    button.wait_for_press().await;
+    match device.identify(&mut delay).await {
+        Ok(id) => defmt::info!(
+            "AIC: identity chip_word={=u32:#010x} sub_word={=u32:#010x}",
+            id.chip_word,
+            id.sub_word
         ),
-        Err(err) => defmt::error!("AIC: F1 status read failed: {}", defmt::Debug2Format(&err)),
+        Err(err) => defmt::error!("AIC: identity failed: {}", defmt::Debug2Format(&err)),
     }
 }
 

@@ -34,7 +34,6 @@ Copyright (C) 2020 AIC semiconductor. [许可](https://gitlab.com/kernel-firmwar
 ```sh
 cargo run --example sdio_probe
 cargo run --locked --example aic8800_probe
-cargo run --locked --example aic8800_identity
 ```
 
 单独监视时使用 `target/riscv32imafc-unknown-none-elf/debug/examples/<名称>` 作为 ELF。`cargo run` 仍运行默认固件，无需切换 feature；示例调用 `espp4_a::sdio::probe` 或驱动时才初始化 SDMMC，`esp-hal/unstable` 仅提供 SDMMC API。
@@ -45,26 +44,24 @@ cargo run --locked --example aic8800_identity
 
 查看 `SDIO:` 行：`OCR`、`RCA`、`functions` 反映枚举，`manufacturer`/`product` 是设备上报的十六进制 ID（不一定唯一确定型号），`no MANFID` 表示公共 CIS 无该元组。典型读数 `OCR=0x90ffff00`、`RCA=0x7217`（不固定）、`functions=1`，公共 CIS ID `0xc8a1:0x9085`。`Cmd5` 超时先彻底断电重试；超时不能证明没有无线芯片。
 
-### `aic8800_probe`：异步配置 Function 1 与链路校验
+### `aic8800_probe`：异步配置 Function 1、状态采样与身份查询
 
-三个 `aic8800_*` 示例通过 [`firmware::runtime::run`](../crates/p4-runtime/src/lib.rs) 启动任务，分别用 `TIMG0` 的两个通道做延时和总线超时控制。先读标准 CCCR 和公共 CIS FUNCE，以 1 位 400 kHz 开始，再按卡能力尝试 4 位 400 kHz 及 10/20/40 MHz。每档做 3 轮只读校验：F0 CMD53 字节模式按 `max_block` 分段读取 FUNCE 前 4 个数据字节，与 CMD52 结果逐字节比对。元组缺失、过短、子类型错误或 `max_block=0` 时停止；低速卡或无效速率不提频；40 MHz 需支持高速且 EHS 回读成功，首次失败即停止。保留 `F1 ready, block_size=512` 日志。
+`aic8800_probe` 和 `aic8800_boot` 通过 [`firmware::runtime::run`](../crates/p4-runtime/src/lib.rs) 启动任务，并用 `TIMG0` 的两个通道做延时和总线超时控制。先读标准 CCCR 和公共 CIS FUNCE，以 1 位 400 kHz 开始，再按卡能力尝试 4 位 400 kHz 及 10/20/40 MHz。每档做 3 轮只读校验：F0 CMD53 字节模式按 `max_block` 分段读取 FUNCE 前 4 个数据字节，与 CMD52 结果逐字节比对。元组缺失、过短、子类型错误或 `max_block=0` 时停止；低速卡或无效速率不提频；40 MHz 需支持高速且 EHS 回读成功，首次失败即停止。保留 `F1 ready, block_size=512` 日志。
 
 P4 复位不保证无线芯片复位。仅在首次 `CMD5(0)` 超时时，驱动用 CMD52 只读核对 D40LN 身份、F1 使能及就绪位和 512 字节块长，全部匹配才恢复已有会话，不假定 OCR 或 RCA。`resumed D40LN via CMD52` 表示成功。`sdio_probe` 流程不变。
 
-F0 FUNCE 的 `max_block` 和速率由 F0 CIS 定义，与 F1 的 512 字节块长无关；`SMB=true` 仅表示支持块模式，F1 的 512 字节块传输由 `aic8800_identity` 另行验证。
+F0 FUNCE 的 `max_block` 和速率由 F0 CIS 定义，与 F1 的 512 字节块长无关；`SMB=true` 仅表示支持块模式，F1 的 512 字节块传输由 `aic8800_probe` 的显式身份查询验证。
 
-链路后 `Aic8800::read_status()` 用 3 次 CMD52 只读采样 F1 V3 寄存器：中断挂起 `0x01`、Q1 流控 `0x03`、综合中断状态 `0x04`。`data_credits` 用完整 Q1 计数扣除 2 个保留缓冲区（最低 0），不是 SDIO 块数，也不适用于控制消息；按 D80N 配置和数据流控逻辑得出。读数不代表无线固件已启动。示例不写私有寄存器、不清中断、不访问 FIFO、不加载固件、不联网。等待成功日志可运行：
+链路后 `Aic8800::read_status()` 用 3 次 CMD52 只读采样 F1 V3 寄存器：中断挂起 `0x01`、Q1 流控 `0x03`、综合中断状态 `0x04`。`data_credits` 用完整 Q1 计数扣除 2 个保留缓冲区（最低 0），不是 SDIO 块数，也不适用于控制消息；按 D80N 配置和数据流控逻辑得出。读数不代表无线固件已启动。状态采样阶段不写私有寄存器、不清中断、不访问 FIFO、不加载固件、不联网。`--expect 'AIC: V3 status'` 仍在状态行自动成功退出，不会触发后续身份查询：
 
 ```sh
 cargo run --example aic8800_probe -- --capture-ms 3000 --expect 'AIC: V3 status'
 ```
 
-### `aic8800_identity`：读取芯片标识
-
-初始化 D40LN 链路后调用 `Aic8800::identify()`，该方法消耗当前会话：要求链路支持多块传输且 F1 空闲（`misc=0`、`pending & 0x11 == 0x10`），再设置易失的 V3 传输模式，经 F1 控制消息依次查询并校验两个标识字；失败或取消后不复用旧会话。两个标识字共同限定所支持的 ROM，不能仅从 CIS 选择固件。不加载固件，不代表已联网。等待成功日志：
+**可选 ROM 查询**：仅当链路支持多块传输且 F1 空闲（`Q1=0`、`misc=0`、`pending & 0x11 == 0x10`）时，示例才提示按 BOOT。若已按住，先松开再按一次。`Aic8800::identify()` 重新检查状态后配置易失的 V3 传输模式，通过 FIFO 查询两个标识字。该调用消耗当前会话，不加载固件。选择固件须核对两个标识字，不能只看 CIS。为按键留出时间：
 
 ```sh
-cargo run --example aic8800_identity -- --capture-ms 3000 --expect 'AIC: identity'
+cargo run --example aic8800_probe -- --capture-ms 15000 --expect 'AIC: identity chip_word='
 ```
 
 ## 加载固件、扫描与联网
@@ -169,6 +166,7 @@ cargo test --locked -p wireless -p network --target host-tuple
 | --- | --- |
 | `sdio_probe` 的 `Cmd5` 超时 | 彻底断电重试；超时不证明无芯片。 |
 | P4 复位后 `aic8800_probe` 首次 `CMD5(0)` 超时 | 驱动可能自动恢复旧会话；见 `resumed D40LN via CMD52`，失败则完全断电重试。 |
+| `aic8800_probe` 未查询身份 | 查看 `SMB` 和 F1 空闲条件；若只等 `AIC: V3 status`，监视器会在按键前退出。 |
 | `aic8800_boot` 报 `VersionTimeout` / 接收错误 | 先试显式 SDIO 恢复；不把 `pending=0x10` 或 Q1 非零当成固件正常。 |
 | `PatchPresent` 或模块不响应 | 断开 USB 和外接电源等所有供电再接回，不能只按 RESET。 |
 | CALIB 轮询超时 | 早期实板曾超过最初 250 次轮询，之后收到迟到的 `START_APP_CFM` 和完成标志；当前最多轮询 6000 次。 |
@@ -180,7 +178,8 @@ cargo test --locked -p wireless -p network --target host-tuple
 
 ## 验证状态汇总
 
-以下为历史验证记录；抽取 `p4-runtime` 后尚未复测实板。
-- **实板已验证**：P4 v3.2 上 `p4flash` 烧录 `async_probe`、`sdio_probe`；`sdio_probe` 只读枚举正常；正常枚举与 P4 热恢复均通过 4 位 40 MHz 链路和 F1 状态读取，实测 `CCCR rev=3 caps=0x1f`、`speed=0x01/0x03`、F0 FUNCE `[0,1,0,90]`、`pending=0x10 Q1=0x00 misc=0x00`；`aic8800_identity` 两次读到 `chip_word=0x67038819 sub_word=0x88190002`；`aic8800_boot` 收到 CINIT、PATCH、54 条表项确认，热恢复 `LMAC=0x06090101`、`features=0x01e877d7`、32 个 STA、4 个 VIF，多次被动扫描返回 40–41 条；U02C 热接管完成 WPA2-PSK/CCMP 四次握手、安装 TK/GTK、开放控制端口并取得 DHCPv4 租约。
+以下为抽取 `p4-runtime`、将 `aic8800_identity` 合并进 `aic8800_probe` 之前的实板记录。
+
+- **实板已验证**：P4 v3.2 上 `p4flash` 烧录 `async_probe`、`sdio_probe`；`sdio_probe` 只读枚举正常；`aic8800_probe` 的正常枚举与 P4 热恢复均通过 4 位 40 MHz 链路和 F1 状态读取，实测 `CCCR rev=3 caps=0x1f`、`speed=0x01/0x03`、F0 FUNCE `[0,1,0,90]`、`pending=0x10 Q1=0x00 misc=0x00`；独立身份查询两次读到 `chip_word=0x67038819 sub_word=0x88190002`；`aic8800_boot` 收到 CINIT、PATCH、54 条表项确认，热恢复 `LMAC=0x06090101`、`features=0x01e877d7`、32 个 STA、4 个 VIF，多次被动扫描返回 40–41 条；U02C 热接管完成 WPA2-PSK/CCMP 四次握手、安装 TK/GTK、开放控制端口并取得 DHCPv4 租约。
 - **主机测试覆盖**：聚合与故障注入、断线后的 FullMAC 重启与重新关联、接收重放检查、网络栈 ARP/ICMP/UDP/TCP/DNS 互通、`p4flash` 复位握手。
-- **仍需实板验证**：完全断电到扫描的连续流程、显式 SDIO 软件复位、自动重连与退避、局域网 ICMP/UDP/TCP/DNS 完整链路。
+- **仍需实板验证**：`aic8800_probe` 的按键查询和忙时跳过逻辑、完全断电到扫描的连续流程、显式 SDIO 软件复位、自动重连与退避、局域网 ICMP/UDP/TCP/DNS 完整链路。

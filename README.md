@@ -82,21 +82,20 @@ let board = Board::new(peripherals);
 | --- | --- |
 | `async_probe` | 用每秒心跳和 BOOT 按键验证定时器与 GPIO 中断唤醒。原实现已在 P4 v3.2 实测，抽取运行时后待复测。 |
 | `sdio_probe` | 只读 SDIO 枚举（Slot 1、1 位 400 kHz，CMD0/5/3/7 + CMD52 F0），不切高速/四位、不加载固件、不驱动 GPIO54。独占共享 SDHOST，不可与 TF 卡驱动同时初始化。 |
-| `aic8800_probe` | 异步配置 AIC8800 Function 1 并校验 4 位数据线、各速率与 F1 状态；支持首次 `CMD5(0)` 超时后的热恢复，不写私有寄存器、不清中断、不访问 FIFO、不加载固件。 |
-| `aic8800_identity` | 初始化 D40LN 链路后消耗会话查询芯片标识；不加载无线固件，不代表联网。 |
+| `aic8800_probe` | 自动校验 SDIO 链路并读取 F1 状态。看到提示后按 BOOT，才配置易失传输模式并通过 FIFO 查询 ROM 标识。全程不加载无线固件。 |
 | `aic8800_boot` | 原样加载 linux-firmware U02C/D80N 四段固件，支持被动扫描、开放 AP 测试和实验性 WPA2-PSK/CCMP 配网/DHCPv4；通过本地适配器接入 `network::run`，不配置蓝牙、GPIO54 或 eFuse。 |
 
 `cargo run` 默认运行 `firmware/src/main.rs`，选示例用 `cargo run --example <名称>`，无需切换 feature。`esp-hal/unstable` 用于访问 SDMMC 和软件中断等 API，不要求 nightly。
 
 ### 启动异步任务与验证唤醒
 
-`async_probe` 和三个 `aic8800_*` 示例共用 [`p4-runtime`](crates/p4-runtime/src/lib.rs)。默认固件和 `sdio_probe` 仍同步运行。以 [`aic8800_probe`](firmware/examples/aic8800_probe.rs) 为例，先完成阻塞式硬件初始化，再把 SWI2 和 `TIMG0` 的所有权交给运行时：
+`async_probe`、`aic8800_probe` 和 `aic8800_boot` 共用 [`p4-runtime`](crates/p4-runtime/src/lib.rs)。默认固件和 `sdio_probe` 仍同步运行。以 [`aic8800_probe`](firmware/examples/aic8800_probe.rs) 为例，先完成阻塞式硬件初始化，再把 SWI2 和 `TIMG0` 的所有权交给运行时：
 
 ```rust
 use firmware::runtime;
 
 runtime::run(board.from_cpu_intr2, board.timg0, |spawner, timers| {
-    spawner.spawn(probe(host, timers).expect("probe already spawned"));
+    spawner.spawn(probe(host, timers, board.boot).expect("probe already spawned"));
 })
 ```
 

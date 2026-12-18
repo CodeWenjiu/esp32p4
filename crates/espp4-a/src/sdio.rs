@@ -345,7 +345,7 @@ impl Aic8800<'_> {
             return Err(IdentityError::Transfer(TransferError::BlockModeUnsupported));
         }
         let status = self.read_status().await.map_err(IdentityError::Transfer)?;
-        if status.misc != 0 || status.pending & 0x11 != 0x10 {
+        if !status.is_idle_for_identity() {
             return Err(IdentityError::NotIdle(status));
         }
         control::prepare(async |cmd, arg| self.bus.command(cmd, arg).await)

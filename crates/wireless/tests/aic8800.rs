@@ -318,6 +318,21 @@ fn status_reports_soft_and_other_interrupt_bits() {
 }
 
 #[test]
+fn identity_requires_idle_f1() {
+    for (pending, q1, misc, idle) in [
+        (0x10, 0, 0, true),
+        (0xfe, 0, 0, true),
+        (0x00, 0, 0, false),
+        (0x11, 0, 0, false),
+        (0x10, 1, 0, false), // Zero data credits, but Q1 is not empty.
+        (0x10, 0, 1, false),
+    ] {
+        let status = Status { pending, q1, misc };
+        assert_eq!(status.is_idle_for_identity(), idle, "{status:?}");
+    }
+}
+
+#[test]
 fn finish_interrupted_transfer_only_aborts_trn_transfer() {
     assert_eq!(finish(&[0x1006]), (Ok(()), vec![(Cmd52, 0x0600)], vec![]));
     assert_eq!(

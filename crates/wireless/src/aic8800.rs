@@ -57,6 +57,11 @@ impl Status {
         }
     }
 
+    /// Nonzero Q1 may belong to a running FullMAC, even with an empty RX queue.
+    pub fn is_idle_for_identity(self) -> bool {
+        self.q1 == 0 && self.misc == 0 && self.pending & 0x11 == 0x10
+    }
+
     pub fn is_soft_irq_pending(self) -> bool {
         self.pending & 1 != 0
     }
