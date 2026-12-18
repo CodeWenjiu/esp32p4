@@ -10,6 +10,7 @@ pub const MTU: usize = 1514;
 pub struct Output {
     pub bytes: [u8; MTU],
     pub len: usize,
+    pub id: u32,
 }
 
 impl Output {
@@ -17,6 +18,7 @@ impl Output {
         Self {
             bytes: [0; MTU],
             len: 0,
+            id: 0,
         }
     }
 }
@@ -35,6 +37,9 @@ impl RxToken for Input<'_> {
 }
 
 impl TxToken for &mut Output {
+    fn set_meta(&mut self, meta: smoltcp::phy::PacketMeta) {
+        self.id = meta.id;
+    }
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let result = f(&mut self.bytes[..len]);
         self.len = len;

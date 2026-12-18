@@ -1251,6 +1251,57 @@ fn wpa2_associated_late_notifications_connection_lost_and_restart() {
     assert_eq!(state.requests.last(), Some(&0x1803));
 }
 
+// Synthetic fixed M1/M3/PTK vectors only; repeated normal and loss disconnects.
+#[test]
+fn wpa2_repeated_connect_alternating_disconnected_and_connection_lost() {
+    const LOSSES: usize = 32;
+    let state = wpa2_state();
+    let mut radio = boot_radio(&state);
+    let (uploads, starts) = {
+        let state = state.borrow();
+        (state.uploads.len(), state.starts.len())
+    };
+    let mut out = [0u8; 1514];
+    for round in 0..LOSSES {
+        state.borrow_mut().handshake = wpa2_handshake();
+        let mut assoc = connect_wpa2(&mut radio);
+        assert_eq!(assoc.state(), StationState::Associated);
+        assert_eq!(state.borrow().ports.len(), round + 1);
+
+        let error: Error<()> = if round % 2 == 0 {
+            state
+                .borrow_mut()
+                .replies
+                .push_back(message(0x1805, &8u16.to_le_bytes()));
+            Error::Disconnected(8)
+        } else {
+            state.borrow_mut().replies.push_back(message(0x43, &[VIF]));
+            Error::ConnectionLost(VIF)
+        };
+        assert_eq!(ready_now(assoc.receive(&mut out)).map(|_| ()), Err(error));
+        assert_eq!(assoc.state(), StationState::Disconnected);
+        assert_eq!(
+            ready_now(assoc.receive(&mut out)).map(|_| ()),
+            Err(Error::SessionClosed)
+        );
+        assert_eq!(
+            ready_now(assoc.transmit(&[0u8; 14])).map(|_| ()),
+            Err(Error::SessionClosed)
+        );
+        radio = ready_now(radio.restart()).unwrap();
+    }
+
+    state.borrow_mut().handshake = wpa2_handshake();
+    let assoc = connect_wpa2(&mut radio);
+    assert_eq!(assoc.state(), StationState::Associated);
+    let state = state.borrow();
+    assert_eq!(state.keys.len(), 2 * (LOSSES + 1));
+    assert_eq!(state.ports.len(), LOSSES + 1);
+    assert_eq!(state.uploads.len(), uploads);
+    assert_eq!(state.starts.len(), starts);
+    assert_eq!(state.disconnects, 0);
+}
+
 #[test]
 fn restart_rejects_persistent_old_queue_without_new_requests() {
     let state = Rc::new(RefCell::new(State::new()));

@@ -36,9 +36,61 @@ impl State {
     }
 }
 
+/// Retry accounting for one provisioned target. The application decides which
+/// faults allow another attempt, and when a connection counts as stable.
+pub struct Reconnect<'a> {
+    delays_ms: &'a [u32],
+    rescan_ms: u32,
+    attempted: usize,
+    known_good: bool,
+}
+
+impl<'a> Reconnect<'a> {
+    pub fn new(delays_ms: &'a [u32], rescan_ms: u32) -> Self {
+        Self {
+            delays_ms,
+            rescan_ms,
+            attempted: 0,
+            known_good: false,
+        }
+    }
+
+    pub fn mark_stable(&mut self) {
+        self.known_good = true;
+        self.attempted = 0;
+    }
+
+    /// Long outages must not exhaust the search for a previously stable AP.
+    /// Once it reappears, association failures still have a finite budget.
+    pub fn next_delay_ms(&mut self, missing_ap: bool) -> Option<u32> {
+        if let Some(&delay) = self.delays_ms.get(self.attempted) {
+            self.attempted += 1;
+            return Some(delay);
+        }
+        (missing_ap && self.known_good && self.rescan_ms != 0).then_some(self.rescan_ms)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_stable_targets_survive_extended_absence() {
+        let mut retry = Reconnect::new(&[1, 2], 60);
+        assert_eq!(retry.next_delay_ms(true), Some(1));
+        assert_eq!(retry.next_delay_ms(true), Some(2));
+        assert_eq!(retry.next_delay_ms(true), None);
+        retry.mark_stable();
+        assert_eq!(retry.next_delay_ms(false), Some(1));
+        assert_eq!(retry.next_delay_ms(true), Some(2));
+        for _ in 0..1440 {
+            assert_eq!(retry.next_delay_ms(true), Some(60));
+        }
+        assert_eq!(retry.next_delay_ms(false), None);
+        retry.mark_stable();
+        assert_eq!(retry.next_delay_ms(false), Some(1));
+    }
 
     #[test]
     fn association_requires_a_submitted_request() {

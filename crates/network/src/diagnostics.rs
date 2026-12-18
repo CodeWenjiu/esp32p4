@@ -1,12 +1,11 @@
-//! One outbound check on a dedicated stack. The caller opts in, selects both
-//! DNS names and drives the same stack for the lifetime of the check.
-use core::net::Ipv4Addr;
+//! One outbound check on a dedicated stack, using the same APIs as applications.
+use crate::{Config, IoError, Network, icmp};
+use core::{net::Ipv4Addr, task::Poll};
 use smoltcp::{
+    iface::SocketHandle,
     phy::ChecksumCapabilities,
-    wire::{Icmpv4Packet, Icmpv4Repr, IpAddress},
+    wire::{Icmpv4Packet, Icmpv4Repr},
 };
-
-use crate::{Config, DnsQueryType, Instant, Stack, dns, icmp, tcp};
 
 #[cfg(test)]
 mod tests;
@@ -19,7 +18,10 @@ pub enum Service {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
-    Lease { gateway: Ipv4Addr, dns: Ipv4Addr },
+    Lease {
+        gateway: Ipv4Addr,
+        dns: Ipv4Addr,
+    },
     InvalidLease,
     EchoUnavailable,
     LeaseChanged,
@@ -27,230 +29,256 @@ pub enum Event {
     Ping(bool),
     Dns(Service, Option<Ipv4Addr>),
     Http(Option<u16>),
-    Ntp(bool),
+    /// One event per request, including a failed first attempt before a retry.
+    Ntp {
+        ip: Ipv4Addr,
+        result: Result<(), NtpError>,
+    },
     Finished(bool),
 }
 
-#[derive(Clone, Copy)]
-enum Phase {
-    Start,
-    Arp(Ipv4Addr),
-    Ping(Ipv4Addr),
-    Resolve(Service),
-    Lookup(Service, dns::QueryHandle),
-    Http { sent: bool },
-    Ntp(Ipv4Addr),
-    Finish,
-    Done,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NtpError {
+    Bind(IoError),
+    Send(IoError),
+    Receive(IoError),
+    NoReply,
+    UnexpectedSource,
+    InvalidHeader,
+    OriginMismatch,
+    KissOfDeath([u8; 4]),
+    Unsynchronized,
+    InvalidStratum(u8),
+    ZeroTransmit,
 }
 
 pub struct SelfCheck<'a> {
     http: &'a str,
     ntp: &'a str,
     nonce: u64,
-    phase: Phase,
-    since: Instant,
-    lease: Option<Config>,
-    passed: bool,
 }
 
 impl<'a> SelfCheck<'a> {
     /// Use a fresh, non-secret random nonce, independent of the stack seed.
     pub fn new(http: &'a str, ntp: &'a str, nonce: u64) -> Self {
-        Self {
-            http,
-            ntp,
-            nonce,
-            phase: Phase::Start,
-            since: Instant::from_millis(0),
-            lease: None,
-            passed: true,
-        }
+        Self { http, ntp, nonce }
     }
 
-    fn stop_echo(stack: &mut Stack<'_>) {
-        // Also cancel a queued request if ARP never completed.
-        if let Some(handle) = stack.echo.take() {
-            stack.sockets.remove(handle);
-        }
+    /// Failed stages do not skip independent checks. A changed lease ends the
+    /// check immediately, even if the new lease has the same address.
+    pub async fn run(self, net: &Network<'_>, mut report: impl FnMut(Event)) {
+        net.wait_online().await;
+        let result = self.check(net, &mut report).await;
+        report(match result {
+            Ok(passed) => Event::Finished(passed),
+            Err(event) => event,
+        });
     }
 
-    /// Call once after each stack poll. Failed stages do not skip independent
-    /// checks, but only a complete run on the same lease can report success.
-    pub fn poll(&mut self, stack: &mut Stack<'_>, now: Instant) -> Option<Event> {
-        use Phase::*;
-        if matches!(self.phase, Done) {
-            return None;
-        }
-        if self.lease.is_some() && self.lease != stack.config() {
-            if let Lookup(_, handle) = self.phase {
-                stack.dns().0.cancel_query(handle);
-            }
-            Self::stop_echo(stack);
-            self.phase = Done;
-            return Some(Event::LeaseChanged);
-        }
-        let elapsed = (now - self.since).total_millis();
-        let port = 49152 | (self.nonce as u16 & 0x3fff);
-        let (next, event, ok) = match self.phase {
-            Start => {
-                let lease = stack.config()?;
-                let Config::Static {
-                    address,
-                    gateway: Some(gateway),
-                    dns: Some(dns),
-                } = lease
-                else {
-                    self.phase = Done;
-                    return Some(Event::InvalidLease);
-                };
-                if !address.contains_addr(&gateway)
-                    || gateway == address.address()
-                    || address.broadcast() == Some(gateway)
-                    || (address.prefix_len() < 31 && address.network().address() == gateway)
-                    || gateway.is_loopback()
-                    || dns.is_loopback()
-                    || dns == address.address()
-                    || address.broadcast() == Some(dns)
-                {
-                    self.phase = Done;
-                    return Some(Event::InvalidLease);
-                }
-                if !stack.echo.is_some_and(|handle| {
-                    send_echo(stack.sockets.get_mut(handle), gateway, self.nonce)
-                }) {
-                    self.phase = Done;
-                    return Some(Event::EchoUnavailable);
-                }
-                self.lease = Some(lease);
-                (Arp(gateway), Event::Lease { gateway, dns }, true)
-            }
-            Arp(gateway) => {
-                // smoltcp retains an on-link echo until it resolves the next
-                // hop. A cached neighbor also counts; unrelated ARP does not.
-                let sent = stack.sockets.get::<icmp::Socket>(stack.echo?).send_queue() == 0;
-                if !sent && elapsed < 4000 {
-                    return None;
-                }
-                if sent {
-                    (Ping(gateway), Event::GatewayArp(true), true)
-                } else {
-                    Self::stop_echo(stack);
-                    (Resolve(Service::Http), Event::GatewayArp(false), false)
-                }
-            }
-            Ping(gateway) => {
-                let socket = stack.sockets.get_mut::<icmp::Socket>(stack.echo?);
-                let received = socket.recv().is_ok_and(|(bytes, source)| {
-                    source == gateway.into() && echo_reply(bytes, self.nonce)
-                });
-                if !received && elapsed < 3000 {
-                    return None;
-                }
-                Self::stop_echo(stack);
-                (Resolve(Service::Http), Event::Ping(received), received)
-            }
-            Resolve(service) => {
-                let name = match service {
-                    Service::Http => self.http,
-                    Service::Ntp => self.ntp,
-                };
-                let (socket, cx) = stack.dns();
-                if let Ok(query) = socket.start_query(cx, name, DnsQueryType::A) {
-                    self.phase = Lookup(service, query);
-                    self.since = now;
-                    return None;
-                }
-                (after(service), Event::Dns(service, None), false)
-            }
-            Lookup(service, handle) => {
-                let socket = stack.dns().0;
-                let address = match socket.get_query_result(handle) {
-                    Ok(answers) => answers.iter().find_map(|&ip| {
-                        let IpAddress::Ipv4(addr) = ip;
-                        (ip.is_unicast() && !addr.is_loopback()).then_some(addr)
-                    }),
-                    Err(dns::GetQueryResultError::Pending) if elapsed < 5000 => return None,
-                    Err(dns::GetQueryResultError::Pending) => {
-                        socket.cancel_query(handle);
-                        None
-                    }
-                    Err(dns::GetQueryResultError::Failed) => None,
-                };
-                let next = match (service, address) {
-                    (Service::Http, Some(ip)) => {
-                        let (tcp, cx) = stack.tcp();
-                        // A failed connect leaves the socket closed, handled by Http.
-                        let _ = tcp.connect(cx, (ip, 80), port);
-                        Http { sent: false }
-                    }
-                    (Service::Ntp, Some(ip)) => {
-                        let udp = stack.udp();
-                        let mut request = [0; 48];
-                        request[0] = 0x23; // NTPv4 client; not setting the local clock.
-                        request[40..].copy_from_slice(&self.nonce.to_be_bytes());
-                        if udp.bind(port).is_err() || udp.send_slice(&request, (ip, 123)).is_err() {
-                            udp.close();
-                        }
-                        Ntp(ip)
-                    }
-                    (_, None) => after(service),
-                };
-                (next, Event::Dns(service, address), address.is_some())
-            }
-            Http { sent } => {
-                let tcp = stack.tcp().0;
-                let status = if elapsed >= 7000 || !tcp.is_open() {
-                    None
-                } else if !sent && tcp.state() == tcp::State::SynSent {
-                    return None;
-                } else if !sent {
-                    if send_head(tcp, self.http) {
-                        self.phase = Http { sent: true };
-                        return None;
-                    }
-                    None
-                } else {
-                    let mut line = [0; 128];
-                    let n = tcp.peek_slice(&mut line).unwrap_or(0);
-                    let end = line[..n].windows(2).position(|s| s == b"\r\n");
-                    if end.is_none() && n < line.len() && tcp.state() == tcp::State::Established {
-                        return None;
-                    }
-                    end.and_then(|i| http_status(&line[..i]))
-                };
-                tcp.abort();
-                (
-                    Resolve(Service::Ntp),
-                    Event::Http(status),
-                    matches!(status, Some(200..=399)),
-                )
-            }
-            Ntp(ip) => {
-                let udp = stack.udp();
-                let valid = udp.recv().is_ok_and(|(packet, meta)| {
-                    meta.endpoint == (ip, 123).into() && ntp_reply(packet, self.nonce)
-                });
-                if !valid && udp.is_open() && elapsed < 5000 {
-                    return None;
-                }
-                udp.close();
-                (Finish, Event::Ntp(valid), valid)
-            }
-            Finish => (Done, Event::Finished(self.passed), true),
-            Done => return None,
+    async fn check(
+        &self,
+        net: &Network<'_>,
+        report: &mut impl FnMut(Event),
+    ) -> Result<bool, Event> {
+        let Some(Config::Static {
+            address,
+            gateway: Some(gateway),
+            dns: Some(dns),
+        }) = net.config()
+        else {
+            return Err(Event::InvalidLease);
         };
-        self.phase = next;
-        self.passed &= ok;
-        self.since = now;
-        Some(event)
+        if !address.contains_addr(&gateway)
+            || gateway == address.address()
+            || address.broadcast() == Some(gateway)
+            || (address.prefix_len() < 31 && address.network().address() == gateway)
+            || gateway.is_loopback()
+            || dns.is_loopback()
+            || dns == address.address()
+            || address.broadcast() == Some(dns)
+        {
+            return Err(Event::InvalidLease);
+        }
+        report(Event::Lease { gateway, dns });
+        let mut passed = self.gateway(net, gateway, report).await?;
+        for (service, name) in [(Service::Http, self.http), (Service::Ntp, self.ntp)] {
+            let addresses = stage(net.timeout(5000, net.resolve_pair(name)).await)?;
+            report(Event::Dns(service, addresses.map(|(ip, _)| ip)));
+            let Some((ip, alternate)) = addresses else {
+                passed = false;
+                continue;
+            };
+            match service {
+                Service::Http => {
+                    let status = stage(net.timeout(7000, self.head(net, ip)).await)?.flatten();
+                    report(Event::Http(status));
+                    passed &= matches!(status, Some(200..=399));
+                }
+                Service::Ntp => {
+                    passed &= self.ntp(net, ip, alternate, report).await?;
+                }
+            }
+        }
+        Ok(passed)
+    }
+
+    async fn gateway(
+        &self,
+        net: &Network<'_>,
+        gateway: Ipv4Addr,
+        report: &mut impl FnMut(Event),
+    ) -> Result<bool, Event> {
+        let generation = net.generation();
+        let handle = net
+            .stack
+            .borrow_mut()
+            .echo
+            .take()
+            .ok_or(Event::EchoUnavailable)?;
+        let _echo = Echo { net, handle };
+        if !send_echo(
+            net.stack.borrow_mut().sockets.get_mut(handle),
+            gateway,
+            self.nonce,
+        ) {
+            return Err(Event::EchoUnavailable);
+        }
+        // smoltcp retains an on-link echo until it has resolved the next hop.
+        let arp = net.until(generation, |stack| {
+            if stack.sockets.get::<icmp::Socket>(handle).send_queue() == 0 {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        });
+        let sent = stage(net.timeout(4000, arp).await)?.is_some();
+        report(Event::GatewayArp(sent));
+        if !sent {
+            return Ok(false);
+        }
+        let reply = net.until(generation, |stack| {
+            let socket = stack.sockets.get_mut::<icmp::Socket>(handle);
+            if socket.recv().is_ok_and(|(bytes, source)| {
+                source == gateway.into() && echo_reply(bytes, self.nonce)
+            }) {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        });
+        let received = stage(net.timeout(3000, reply).await)?.is_some();
+        report(Event::Ping(received));
+        Ok(received)
+    }
+
+    async fn head(&self, net: &Network<'_>, ip: Ipv4Addr) -> Result<Option<u16>, IoError> {
+        if self.http.is_empty()
+            || !self
+                .http
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        {
+            return Err(IoError::InvalidName);
+        }
+        let mut stream = net.tcp_connect(ip, 80).await?;
+        for part in [
+            "HEAD / HTTP/1.1\r\nHost: ",
+            self.http,
+            "\r\nConnection: close\r\n\r\n",
+        ] {
+            stream.write_all(part.as_bytes()).await?;
+        }
+        let mut line = [0; 128];
+        let mut used = 0;
+        while used < line.len() {
+            let n = stream.read(&mut line[used..]).await?;
+            if n == 0 {
+                break;
+            }
+            used += n;
+            if let Some(end) = line[..used].windows(2).position(|s| s == b"\r\n") {
+                return Ok(http_status(&line[..end]));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn ntp(
+        &self,
+        net: &Network<'_>,
+        first: Ipv4Addr,
+        alternate: Option<Ipv4Addr>,
+        report: &mut impl FnMut(Event),
+    ) -> Result<bool, Event> {
+        let generation = net.generation();
+        let mut nonce = self.nonce.max(1);
+        for ip in [first, alternate.unwrap_or(first)] {
+            let result = ntp_attempt(net, ip, nonce).await;
+            if net.generation() != generation {
+                return Err(Event::LeaseChanged);
+            }
+            report(Event::Ntp { ip, result });
+            match result {
+                Ok(()) => return Ok(true),
+                Err(NtpError::NoReply | NtpError::UnexpectedSource | NtpError::OriginMismatch) => {
+                    nonce = nonce.wrapping_add(1).max(1);
+                }
+                Err(_) => return Ok(false),
+            }
+        }
+        Ok(false)
     }
 }
 
-fn after(service: Service) -> Phase {
-    match service {
-        Service::Http => Phase::Resolve(Service::Ntp),
-        Service::Ntp => Phase::Finish,
+async fn ntp_attempt(net: &Network<'_>, ip: Ipv4Addr, nonce: u64) -> Result<(), NtpError> {
+    let mut socket = net.udp_bind(0).map_err(NtpError::Bind)?;
+    let mut packet = [0; 48];
+    packet[0] = 0x23;
+    packet[40..].copy_from_slice(&nonce.to_be_bytes());
+    net.timeout(2000, socket.send_to(&packet, (ip, 123)))
+        .await
+        .map_err(NtpError::Send)?;
+
+    // Start the reply deadline only after driver acceptance. A stray or stale
+    // datagram must not consume the opportunity to receive the real answer.
+    let mut last = NtpError::NoReply;
+    let reply = socket.receive(|bytes, from| {
+        if from != (ip, 123) {
+            if last == NtpError::NoReply {
+                last = NtpError::UnexpectedSource;
+            }
+            return Poll::Pending;
+        }
+        match ntp_reply(bytes, nonce) {
+            Err(error @ (NtpError::InvalidHeader | NtpError::OriginMismatch)) => {
+                last = error;
+                Poll::Pending
+            }
+            result => Poll::Ready(Ok(result)),
+        }
+    });
+    match net.timeout(5000, reply).await {
+        Ok(result) => result,
+        Err(IoError::Timeout) => Err(last),
+        Err(error) => Err(NtpError::Receive(error)),
+    }
+}
+
+fn stage<T>(result: Result<T, IoError>) -> Result<Option<T>, Event> {
+    match result {
+        Err(IoError::LeaseChanged) => Err(Event::LeaseChanged),
+        other => Ok(other.ok()),
+    }
+}
+
+struct Echo<'n, 'a> {
+    net: &'n Network<'a>,
+    handle: SocketHandle,
+}
+impl Drop for Echo<'_, '_> {
+    fn drop(&mut self) {
+        // Also cancel queued requests if ARP failed or the check was cancelled.
+        self.net.stack.borrow_mut().sockets.remove(self.handle);
     }
 }
 
@@ -283,23 +311,6 @@ fn echo_reply(bytes: &[u8], nonce: u64) -> bool {
         if ident == nonce as u16 && data == nonce.to_be_bytes())
 }
 
-fn send_head(tcp: &mut tcp::Socket<'_>, host: &str) -> bool {
-    if host.is_empty()
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-    {
-        return false;
-    }
-    [
-        "HEAD / HTTP/1.1\r\nHost: ",
-        host,
-        "\r\nConnection: close\r\n\r\n",
-    ]
-    .into_iter()
-    .all(|s| tcp.send_slice(s.as_bytes()) == Ok(s.len()))
-}
-
 fn http_status(line: &[u8]) -> Option<u16> {
     let code = line
         .strip_prefix(b"HTTP/1.1 ")
@@ -311,11 +322,27 @@ fn http_status(line: &[u8]) -> Option<u16> {
     core::str::from_utf8(digits).ok()?.parse().ok()
 }
 
-fn ntp_reply(bytes: &[u8], nonce: u64) -> bool {
-    bytes.len() >= 48
-        && bytes[0] >> 6 != 3
-        && matches!(bytes[0] & 0x3f, 0x1c | 0x24)
-        && (1..=15).contains(&bytes[1])
-        && bytes[24..32] == nonce.to_be_bytes()
-        && bytes[40..48] != [0; 8]
+fn ntp_reply(bytes: &[u8], nonce: u64) -> Result<(), NtpError> {
+    if bytes.len() < 48 || !matches!(bytes[0] & 0x3f, 0x1c | 0x24) {
+        return Err(NtpError::InvalidHeader);
+    }
+    if bytes[24..32] != nonce.to_be_bytes() {
+        return Err(NtpError::OriginMismatch);
+    }
+    // Only honor a server refusal after matching this request's origin.
+    if bytes[1] == 0 {
+        return Err(NtpError::KissOfDeath([
+            bytes[12], bytes[13], bytes[14], bytes[15],
+        ]));
+    }
+    if bytes[0] >> 6 == 3 {
+        return Err(NtpError::Unsynchronized);
+    }
+    if bytes[1] > 15 {
+        return Err(NtpError::InvalidStratum(bytes[1]));
+    }
+    if bytes[40..48] == [0; 8] {
+        return Err(NtpError::ZeroTransmit);
+    }
+    Ok(())
 }

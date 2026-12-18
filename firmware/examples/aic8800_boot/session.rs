@@ -10,9 +10,11 @@ use wireless::aic8800::{
     fullmac::{Error, Info, Radio},
     sta::{AccessPoint, Station},
 };
+use wireless::station::Reconnect;
 use zeroize::Zeroizing;
 
-const BACKOFF_MS: [u32; 5] = [1000, 2000, 4000, 8000, 16000];
+const BACKOFF_MS: &[u32] = &[1000, 2000, 4000, 8000, 16000];
+const RESCAN_MS: u32 = 60_000;
 
 /// No target means scan only. A provisioned target never falls back to open.
 pub enum Target<'a> {
@@ -104,6 +106,7 @@ impl Target<'_> {
 // Retain only the terminal diagnostic, never a reference to the profile or radio.
 pub enum Report {
     Scan(u32),
+    NoMatchingAp,
     ScanFailed(Error<TransferError>),
     RestartFailed(Error<TransferError>),
     Ended(ipv4::Exit),
@@ -120,6 +123,7 @@ impl Report {
                 info.stale_rx,
                 info.stale_bytes
             ),
+            Self::NoMatchingAp => defmt::warn!("AIC: no matching AP with requested security"),
             Self::ScanFailed(e) => defmt::error!(
                 "AIC: lmac={=u32:#010x} scan failed: {}",
                 info.lmac,
@@ -165,11 +169,18 @@ pub async fn run(
     static STORAGE: ConstStaticCell<network::Buffers> =
         ConstStaticCell::new(network::Buffers::new());
     let storage = STORAGE.take();
-    let mut retries = 0;
+    let auto = matches!(
+        target,
+        Some(Target::Wpa2 {
+            mode: ipv4::Mode::Normal,
+            ..
+        })
+    );
+    let mut retries = Reconnect::new(BACKOFF_MS, RESCAN_MS);
     loop {
         let mut count = 0u32;
         let mut selected: Option<AccessPoint> = None;
-        let station = match radio
+        let scan = radio
             .scan(|ap| {
                 count += 1;
                 if target.as_ref().is_some_and(|t| t.matches(&ap))
@@ -178,52 +189,39 @@ pub async fn run(
                     selected = Some(ap);
                 }
             })
-            .await
-        {
-            Ok(station) => station,
+            .await;
+        let ended = match scan {
+            Err(e @ (Error::Disconnected(_) | Error::ConnectionLost(_))) => Report::ScanFailed(e),
             Err(e) => return Some(Report::ScanFailed(e)),
-        };
-        let Some(target) = target.as_ref() else {
-            return Some(Report::Scan(count));
-        };
-        defmt::info!("AIC: passive scan complete, results={}", count);
-        let ended = if let Some(ap) = selected {
-            let (exit, stable) = target.join(station, &ap, input, button, storage).await?;
-            // A flapping link must not reset the budget on every lease.
-            if stable {
-                retries = 0;
+            Ok(station) => {
+                let Some(target) = target.as_ref() else {
+                    return Some(Report::Scan(count));
+                };
+                defmt::info!("AIC: passive scan complete, results={}", count);
+                if let Some(ap) = selected {
+                    let (exit, stable) = target.join(station, &ap, input, button, storage).await?;
+                    if !recoverable(&exit) {
+                        return Some(Report::Ended(exit));
+                    }
+                    if stable {
+                        retries.mark_stable();
+                    }
+                    Report::Ended(exit)
+                } else {
+                    Report::NoMatchingAp
+                }
             }
-            if !recoverable(&exit) {
-                return Some(Report::Ended(exit));
-            }
-            Some(Report::Ended(exit))
-        } else {
-            defmt::warn!("AIC: no matching AP with requested security");
-            None
         };
         // A diagnostic run measures a single association, never a replacement link.
-        if !matches!(
-            target,
-            Target::Wpa2 {
-                mode: ipv4::Mode::Normal,
-                ..
-            }
-        ) {
-            return ended;
+        if !auto {
+            return Some(ended);
         }
-        let Some(&delay_ms) = BACKOFF_MS.get(retries) else {
-            return ended;
+        let Some(delay_ms) = retries.next_delay_ms(matches!(ended, Report::NoMatchingAp)) else {
+            defmt::warn!("AIC: reconnect budget exhausted");
+            return Some(ended);
         };
-        if let Some(report) = ended {
-            report.log(info);
-        }
-        retries += 1;
-        defmt::warn!(
-            "AIC: reconnect {}/{} in {} ms",
-            retries,
-            BACKOFF_MS.len(),
-            delay_ms
-        );
+        ended.log(info);
+        defmt::warn!("AIC: reconnect in {} ms", delay_ms);
         radio.wait_ms(delay_ms).await;
         radio = match radio.restart().await {
             Ok(radio) => radio,

@@ -74,7 +74,7 @@ just lan '网络名称' 5  # Linux 主机 5 轮局域网检查（原 --net-check
 - `crates/p4-runtime/`：单核 Embassy 后端，管理 SWI2、WFI 和 `TIMG0`。`firmware` 决定启动哪些任务，BSP 和协议库不依赖执行器。
 - `tools/p4flash/`：主机端更新工具，不是固件依赖；可用 `cargo build --release --locked -p p4flash --target host-tuple` 单独构建。
 
-**谁调用谁？** `aic8800_boot` 先用 `wireless` 建立关联，再调用 `network::run`。收发时，`network` 通过 [`Device` 适配器](firmware/examples/aic8800_boot/ipv4.rs)调用 `wireless::aic8800::sta::Association`。两个库的生产代码互不依赖，只有 `wireless` 的集成测试依赖 `network`。
+**谁调用谁？** `aic8800_boot` 先用 `wireless` 建立关联，再交给 [`firmware::wifi::Wifi`](firmware/src/wifi.rs)。`Wifi::run` 通过 `network::run_with` 同时驱动设备和[异步应用](docs/wireless.md#使用-wifirun)，收发时通过 `Device` 回到 `wireless::aic8800::sta::Association`。两个协议库的生产代码互不依赖，只有 `wireless` 的集成测试依赖 `network`。
 
 入口初始化芯片并把外设交给 BSP；`Board::new` 安装串口日志、配置 BOOT，保留共享的 `board.sdhost` 和 `board.wireless` 引脚，不初始化 SDMMC 或驱动无线复位脚：
 
@@ -94,7 +94,7 @@ let board = Board::new(peripherals);
 | `async_probe` | 用每秒心跳和 BOOT 按键验证定时器与 GPIO 中断唤醒。原实现已在 P4 v3.2 实测，抽取运行时后待复测。 |
 | `sdio_probe` | 只读 SDIO 枚举（Slot 1、1 位 400 kHz，CMD0/5/3/7 + CMD52 F0），不切高速/四位、不加载固件、不驱动 GPIO54。独占共享 SDHOST，不可与 TF 卡驱动同时初始化。 |
 | `aic8800_probe` | 自动校验 SDIO 链路并读取 F1 状态。看到提示后按 BOOT，才配置易失传输模式并通过 FIFO 查询 ROM 标识。全程不加载无线固件。 |
-| `aic8800_boot` | 原样加载 linux-firmware U02C/D80N 四段固件，支持被动扫描、开放 AP 测试和实验性 WPA2-PSK/CCMP 配网/DHCPv4；通过本地适配器接入 `network::run`，不配置蓝牙、GPIO54 或 eFuse。 |
+| `aic8800_boot` | 原样加载 linux-firmware U02C/D80N 四段固件，支持被动扫描、开放 AP 测试和实验性 WPA2-PSK/CCMP 配网/DHCPv4；普通应用和板端自检使用 `Wifi::run`，局域网响应器使用 `Wifi::run_raw`；不配置蓝牙、GPIO54 或 eFuse。 |
 
 `just run` 默认运行 `firmware/src/main.rs`，选示例用 `just run <名称>`，无需切换 feature。`esp-hal/unstable` 用于访问 SDMMC 和软件中断等 API，不要求 nightly。
 

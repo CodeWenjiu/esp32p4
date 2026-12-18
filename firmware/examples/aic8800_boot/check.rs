@@ -1,13 +1,16 @@
 //! Opt-in responder for p4flash. No arbitrary echo and no heap or extra sockets.
 use core::net::Ipv4Addr;
-use network::{Stack, tcp};
+use network::{Config, Instant, Progress, Stack, State, tcp};
 
 const PORT: u16 = 42424;
 
 pub struct Check {
-    pub cookie: u64,
-    pub udp: u32,
-    pub tcp: u32,
+    cookie: u64,
+    udp: u32,
+    tcp: u32,
+    lease: Option<Config>,
+    report: Option<Instant>,
+    stopped: bool,
 }
 
 impl Check {
@@ -16,12 +19,60 @@ impl Check {
             cookie,
             udp: 0,
             tcp: 0,
+            lease: None,
+            report: None,
+            stopped: false,
         }
     }
 
-    pub fn close(stack: &mut Stack<'_>) {
+    pub fn serve(&mut self, stack: &mut Stack<'_>, progress: &Progress, mac: [u8; 6]) {
+        if self.stopped {
+            return;
+        }
+        if self.lease.is_some() && stack.config() != self.lease {
+            defmt::warn!("NET: stopped (lease changed)");
+            return self.close(stack);
+        }
+        let State::Online(ip) = stack.state() else {
+            return;
+        };
+        if progress.state_for_ms >= 60_000 || self.poll(stack, ip).is_err() {
+            defmt::warn!("NET: stopped (deadline or socket error)");
+            return self.close(stack);
+        }
+        if self.lease.is_none() {
+            self.lease = stack.config();
+            let mut bytes = [0; 8];
+            bytes[2..].copy_from_slice(&mac);
+            defmt::info!("IPv4: {}", defmt::Debug2Format(&State::Online(ip)));
+            defmt::info!(
+                "NET: ready {} {=u64:x} {=u64:x}",
+                defmt::Display2Format(&ip),
+                u64::from_be_bytes(bytes),
+                self.cookie
+            );
+        }
+        if self
+            .report
+            .is_none_or(|last| (progress.now - last).total_millis() >= 1000)
+        {
+            defmt::info!(
+                "NET: stats rx={} tx={} arp_rx={} arp_tx={} udp={} tcp={}",
+                progress.rx.frames,
+                progress.tx.frames,
+                progress.rx.arp,
+                progress.tx.arp,
+                self.udp,
+                self.tcp
+            );
+            self.report = Some(progress.now);
+        }
+    }
+
+    fn close(&mut self, stack: &mut Stack<'_>) {
         stack.udp().close();
         stack.tcp().0.abort();
+        self.stopped = true;
     }
 
     // Flip the direction bit so an unrelated echo service cannot pass the test.
@@ -33,7 +84,7 @@ impl Check {
         true
     }
 
-    pub fn poll(&mut self, stack: &mut Stack<'_>, ip: Ipv4Addr) -> Result<(), ()> {
+    fn poll(&mut self, stack: &mut Stack<'_>, ip: Ipv4Addr) -> Result<(), ()> {
         let mut packet = [0; 9];
         let udp = stack.udp();
         if !udp.is_open() {

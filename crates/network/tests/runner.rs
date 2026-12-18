@@ -119,6 +119,55 @@ impl Mock {
 }
 
 #[test]
+fn async_udp_waits_for_device_acceptance_even_for_empty_datagrams() {
+    for payload in [&b"hello"[..], &[]] {
+        let reply = common::arp_reply((PEER, PEER_IP), (LOCAL, IP));
+        let mut device = Mock {
+            rx: [
+                Rx::Idle,
+                Rx::Idle,
+                Rx::Frame(reply),
+                Rx::Idle,
+                Rx::Idle,
+                Rx::Idle,
+            ]
+            .into(),
+            credits: [Ok(true), Ok(false), Ok(true)].into(),
+            wait_ms: 1,
+            ..Mock::default()
+        };
+        let mut buffers = Buffers::new();
+        let clock = device.clock.clone();
+        let config = Config::Static {
+            address: Ipv4Cidr::new(IP, 24),
+            gateway: None,
+            dns: None,
+        };
+        {
+            let task = pin!(network::run_with(
+                &mut device,
+                1,
+                config,
+                &mut buffers,
+                || Instant::from_millis(clock.get()),
+                async |net| {
+                    let mut udp = net.udp_bind(40000).unwrap();
+                    udp.send_to(payload, (PEER_IP, 40001)).await.unwrap();
+                    net.progress().tx
+                }
+            ));
+            assert_eq!(
+                task.poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Ok(Counters { frames: 2, arp: 1 }))
+            );
+        }
+        assert_eq!(device.attempts.len(), 3);
+        assert_eq!(device.attempts[1], device.attempts[2]);
+        assert_eq!(&device.attempts[2][42..], payload);
+    }
+}
+
+#[test]
 fn tx_retry_preserves_both_frames_and_counts_only_accepted_tx() {
     let reply = common::arp_reply((PEER, PEER_IP), (LOCAL, IP));
     let mut mock = Mock {

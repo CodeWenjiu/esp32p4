@@ -6,6 +6,7 @@ use esp_hal::time::{Duration, Instant};
 use espp4_a::BootButton;
 
 pub use p4_runtime as runtime;
+pub mod wifi;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 

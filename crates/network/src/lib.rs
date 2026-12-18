@@ -1,13 +1,15 @@
-//! Heapless IPv4 over one Ethernet interface. Use [`run`] with an asynchronous
-//! [`Device`], or drive [`Stack`] directly. Drop the session on link loss.
+//! Heapless IPv4 over one Ethernet interface. Use [`run_with`] for an async
+//! application, [`run`] for raw sockets, or drive [`Stack`] directly.
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod client;
 pub mod diagnostics;
 mod port;
 mod runner;
 
-pub use runner::{Counters, Device, Exit, Progress, run};
+pub use client::{IoError, Network, TcpStream, UdpSocket};
+pub use runner::{Counters, Device, Exit, Progress, run, run_with};
 
 use core::net::Ipv4Addr;
 use port::{Output, Port};
@@ -110,8 +112,10 @@ pub struct Stack<'a> {
     tcp: SocketHandle,
     dns: SocketHandle,
     echo: Option<SocketHandle>,
-    output: &'a mut Output,
+    // Detached only while the runner owns a frame for asynchronous transmission.
+    output: Option<&'a mut Output>,
     active: Option<Config>,
+    generation: u64,
 }
 
 impl<'a> Stack<'a> {
@@ -132,6 +136,7 @@ impl<'a> Stack<'a> {
         let mut settings = iface::Config::new(mac.into());
         settings.random_seed = seed;
         buffers.output.len = 0;
+        buffers.output.id = 0;
         buffers.queries.fill_with(|| None);
         let iface = Interface::new(
             settings,
@@ -164,8 +169,9 @@ impl<'a> Stack<'a> {
             tcp,
             dns,
             echo: Some(echo),
-            output: &mut buffers.output,
+            output: Some(&mut buffers.output),
             active: None,
+            generation: 0,
         };
         if config != Config::Dhcp {
             stack.apply(Some(config))?;
@@ -177,10 +183,12 @@ impl<'a> Stack<'a> {
         if config == self.active {
             return Ok(());
         }
+        // A lease lost and reacquired with identical values is still a new session.
+        self.generation = self.generation.wrapping_add(1);
         if self.active.is_some() {
             self.sockets.get_mut::<tcp::Socket>(self.tcp).abort();
             self.udp().close();
-            self.output.len = 0;
+            self.tx_done();
         }
         self.active = None;
         self.iface.update_ip_addrs(|ips| ips.clear());
@@ -220,22 +228,17 @@ impl<'a> Stack<'a> {
     /// At most one incoming and one outgoing frame per call. A rejected RX
     /// stays with the caller until the current TX has been handed off.
     pub fn poll(&mut self, now: Instant, rx: Option<&[u8]>) -> Result<(), Error> {
+        let output = self.output.as_deref_mut().ok_or(Error::TxPending)?;
         if let Some(frame) = rx {
             if !(14..=port::MTU).contains(&frame.len()) {
                 return Err(Error::InvalidFrame);
             }
-            if self.output.len != 0 {
+            if output.len != 0 {
                 return Err(Error::TxPending);
             }
         }
-        self.iface.poll(
-            now,
-            &mut Port {
-                rx,
-                tx: self.output,
-            },
-            &mut self.sockets,
-        );
+        self.iface
+            .poll(now, &mut Port { rx, tx: output }, &mut self.sockets);
         if let Some(handle) = self.dhcp {
             let config = match self.sockets.get_mut::<dhcpv4::Socket>(handle).poll() {
                 None => return Ok(()),
@@ -265,10 +268,14 @@ impl<'a> Stack<'a> {
         }
     }
     pub fn tx(&self) -> Option<&[u8]> {
-        (self.output.len != 0).then(|| &self.output.bytes[..self.output.len])
+        let output = self.output.as_deref()?;
+        (output.len != 0).then(|| &output.bytes[..output.len])
     }
     pub fn tx_done(&mut self) {
-        self.output.len = 0;
+        if let Some(output) = self.output.as_deref_mut() {
+            output.len = 0;
+            output.id = 0;
+        }
     }
     pub fn udp(&mut self) -> &mut udp::Socket<'a> {
         self.sockets.get_mut(self.udp)

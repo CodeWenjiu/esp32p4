@@ -1,5 +1,9 @@
 use super::*;
-use crate::{Buffers, Ipv4Cidr, Slots};
+use crate::{Buffers, Instant, Ipv4Cidr, Slots, Stack};
+use core::{
+    pin::pin,
+    task::{Context, Waker},
+};
 
 const NONCE: u64 = 0x0123_4567_89ab_cdef;
 const ROUTER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -21,14 +25,20 @@ fn incomplete_or_off_link_lease_never_starts_a_probe() {
         lease(Some(Ipv4Addr::new(192, 0, 2, 255)), Some(ROUTER)),
     ] {
         let now = Instant::from_millis(0);
-        let mut check = SelfCheck::new("a.test", "b.test", NONCE);
+        let check = SelfCheck::new("a.test", "b.test", NONCE);
         let mut slots = Slots::new();
         let mut buffers = Buffers::new();
-        let mut stack = Stack::new([2; 6], 1, now, config, &mut slots, &mut buffers).unwrap();
-        assert_eq!(check.poll(&mut stack, now), Some(Event::InvalidLease));
-        stack.poll(now, None).unwrap();
-        assert!(stack.tx().is_none());
-        assert_eq!(check.poll(&mut stack, now), None);
+        let stack = Stack::new([2; 6], 1, now, config, &mut slots, &mut buffers).unwrap();
+        let net = Network::new(stack, now);
+        let mut last = None;
+        assert!(
+            pin!(check.run(&net, |event| last = Some(event)))
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        );
+        assert_eq!(last, Some(Event::InvalidLease));
+        net.stack.borrow_mut().poll(now, None).unwrap();
+        assert!(net.stack.borrow().tx().is_none());
     }
 }
 
@@ -37,20 +47,33 @@ fn lease_loss_cancels_pending_gateway_probe() {
     let now = Instant::from_millis(0);
     let mut slots = Slots::new();
     let mut buffers = Buffers::new();
-    let mut stack = Stack::new([2; 6], 1, now, Config::Dhcp, &mut slots, &mut buffers).unwrap();
-    let mut check = SelfCheck::new("a.test", "b.test", NONCE);
-    assert_eq!(check.poll(&mut stack, now), None);
-    stack
-        .apply(Some(lease(Some(ROUTER), Some(ROUTER))))
-        .unwrap();
-    assert!(matches!(
-        check.poll(&mut stack, now),
-        Some(Event::Lease { .. })
-    ));
-    stack.apply(None).unwrap();
-    assert_eq!(check.poll(&mut stack, now), Some(Event::LeaseChanged));
-    assert!(stack.echo.is_none());
-    assert_eq!(check.poll(&mut stack, now), None);
+    let stack = Stack::new([2; 6], 1, now, Config::Dhcp, &mut slots, &mut buffers).unwrap();
+    let net = Network::new(stack, now);
+
+    let mut expected = [
+        Event::Lease {
+            gateway: ROUTER,
+            dns: ROUTER,
+        },
+        Event::LeaseChanged,
+    ]
+    .into_iter();
+    {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut check = pin!(
+            SelfCheck::new("a.test", "b.test", NONCE)
+                .run(&net, |event| assert_eq!(Some(event), expected.next()))
+        );
+        assert!(check.as_mut().poll(&mut cx).is_pending());
+        let config = lease(Some(ROUTER), Some(ROUTER));
+        net.stack.borrow_mut().apply(Some(config)).unwrap();
+        assert!(check.as_mut().poll(&mut cx).is_pending());
+        net.stack.borrow_mut().apply(None).unwrap();
+        net.stack.borrow_mut().apply(Some(config)).unwrap();
+        assert!(check.poll(&mut cx).is_ready());
+    }
+    assert!(expected.next().is_none());
+    assert!(net.stack.borrow().echo.is_none());
 }
 
 fn encode_echo(repr: Icmpv4Repr<'_>) -> ([u8; 16], usize) {
@@ -119,6 +142,35 @@ fn echo_reply_rejects_mismatches_and_bad_packets() {
     assert!(!echo_reply(&bytes[..len], NONCE));
 }
 
+#[test]
+fn ntp_without_driver_acceptance_reports_send_timeout_and_releases_socket() {
+    let now = Instant::from_millis(0);
+    let mut slots = Slots::new();
+    let mut buffers = Buffers::new();
+    let config = lease(Some(ROUTER), Some(ROUTER));
+    let stack = Stack::new([2; 6], 1, now, config, &mut slots, &mut buffers).unwrap();
+    let net = Network::new(stack, now);
+    let mut cx = Context::from_waker(Waker::noop());
+    let check = SelfCheck::new("a.test", "b.test", NONCE);
+    let mut events = [Event::Ntp {
+        ip: ROUTER,
+        result: Err(NtpError::Send(IoError::Timeout)),
+    }]
+    .into_iter();
+    {
+        let mut report = |event| assert_eq!(Some(event), events.next());
+        let mut task = pin!(check.ntp(&net, ROUTER, None, &mut report));
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        net.progress.set(crate::Progress {
+            now: Instant::from_millis(2000),
+            ..net.progress()
+        });
+        assert_eq!(task.poll(&mut cx), Poll::Ready(Ok(false)));
+    }
+    assert!(events.next().is_none());
+    assert!(net.udp_bind(0).is_ok());
+}
+
 fn ntp_packet() -> [u8; 48] {
     let mut bytes = [0; 48];
     bytes[0] = 0x24; // Version 4, mode 4 (server).
@@ -131,30 +183,36 @@ fn ntp_packet() -> [u8; 48] {
 #[test]
 fn ntp_reply_accepts_valid_reply() {
     let bytes = ntp_packet();
-    assert!(ntp_reply(&bytes, NONCE));
+    assert_eq!(ntp_reply(&bytes, NONCE), Ok(()));
     let mut extended = [0; 68];
     extended[..48].copy_from_slice(&bytes);
-    assert!(ntp_reply(&extended, NONCE));
+    assert_eq!(ntp_reply(&extended, NONCE), Ok(()));
 }
 
 #[test]
 fn ntp_reply_rejects_bad_packets() {
     let bytes = ntp_packet();
-    assert!(!ntp_reply(&bytes, NONCE.wrapping_add(1)));
-    assert!(!ntp_reply(&bytes[..47], NONCE));
-    assert!(!ntp_reply(&[], NONCE));
+    use NtpError::*;
+    assert_eq!(ntp_reply(&bytes[..47], NONCE), Err(InvalidHeader));
+    assert_eq!(ntp_reply(&[], NONCE), Err(InvalidHeader));
 
-    let reject = |mutate: fn(&mut [u8; 48])| {
+    let reject = |mutate: fn(&mut [u8; 48]), reason| {
         let mut bytes = ntp_packet();
         mutate(&mut bytes);
-        assert!(!ntp_reply(&bytes, NONCE));
+        assert_eq!(ntp_reply(&bytes, NONCE), Err(reason));
     };
-    reject(|b| b[0] = 0xe4); // Leap indicator 3.
-    reject(|b| b[0] = 0x23); // Client request, not a server reply.
-    reject(|b| b[1] = 0);
-    reject(|b| b[1] = 16);
-    reject(|b| b[24] ^= 1); // Nonce mismatch.
-    reject(|b| b[40..48].fill(0)); // Zero transmit timestamp.
+    reject(|b| b[0] = 0xe4, Unsynchronized);
+    reject(|b| b[0] = 0x23, InvalidHeader);
+    reject(|b| b[1] = 16, InvalidStratum(16));
+    reject(|b| b[24] ^= 1, OriginMismatch);
+    reject(|b| b[40..48].fill(0), ZeroTransmit);
+
+    let mut refusal = bytes;
+    refusal[0] = 0xe4;
+    refusal[1] = 0;
+    refusal[12..16].copy_from_slice(b"RATE");
+    assert_eq!(ntp_reply(&refusal, NONCE), Err(KissOfDeath(*b"RATE")));
+    assert_eq!(ntp_reply(&refusal, NONCE ^ 1), Err(OriginMismatch));
 }
 
 #[test]

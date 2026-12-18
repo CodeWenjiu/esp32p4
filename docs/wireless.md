@@ -119,6 +119,7 @@ just net '你的网络名称' example.org time.cloudflare.com 120000
 
 - 主机先发 73 字节 `P4S` v1 配网帧（由普通 WPA2 配网帧派生，含 SSID/PMK，信任边界同配网 UART）。板端发出 `SELF: targets ready v1` 后，主机再经同一可信串口发 73 字节 `P4T` v1 帧，只携带两个 DNS 域名（不含凭据）。域名须为含点的 ASCII 名称、各自 1–32 字节，不带协议、路径、端口或 IP 字面量；`--http-host`、`--ntp-host` 只能与 `--self-check` 同用。
 - 板端通过 DHCP 取得配置后检查网关解析、ICMP、两次 DNS A（HTTP 与 NTP 目标）、HTTP HEAD（TCP 80，接受 2xx/3xx）和 NTP（UDP 123）。网关不回答 ICMP 时仍继续后续检查，但整次自检最终失败。
+- 每次 NTP 尝试单独记录 `Ntp { ip, result }`。`Send(Timeout)` 表示 2 秒内未确认驱动接受请求；`NoReply` 表示驱动已接受，但随后 5 秒内该 UDP socket 未收到数据报，不足以定位丢包点。无回复、只有其他来源或请求标识不匹配时，换本地端口和 nonce 再试一次，优先用同次 DNS 查询的另一个 IPv4 地址。收到匹配请求的服务器拒绝（`KissOfDeath`）、未同步或无效时间戳时不重试。自检不校时。
 - 只有串口收到 `SELF: PASS` 时主机才判定成功；超时、固件报错或未收到该行均非零退出。`--self-check` 仅可与 `probe` 的 `--wifi-ssid`、`--capture-ms` 同用，并与 `--expect`、`--net-check`、`--reset-sdio` 互斥。
 - 自检会按指定目标发起 DNS、明文 HTTP HEAD 和 NTP 请求，并向 DHCP 网关发起 ICMP；主机只使用串口，不调用 `ip`/`ping`。仅在确需验证外网连通性时显式启用，普通 `just wifi` 不访问这些目标。
 
@@ -138,9 +139,9 @@ just lan '你的网络名称' 5 45000
 
 ### 断线恢复
 
-串口下发的 SSID 和 PMK 仅在 RAM 中保留到示例停止重试或复位。未发现匹配 AP、收到断线或受保护换钥请求、连续 60 秒无 DHCP 地址、发送额度阻塞超过 1 秒时，依次等待 1、2、4、8、16 秒，最多重试 5 次；连续在线 60 秒后重置重试次数。每次重新接管 FullMAC、扫描、生成新 SNonce 与 IP 随机种子、完整认证并重建 IP 会话，不保留旧租约和待发帧。不对开放 AP 自动重连；认证校验失败、SDIO 传输错误、无法排空旧队列或管理重启失败时停止，不在未知 FIFO 位置重试。
+串口下发的 SSID 和 PMK 仅在 RAM 中保留到示例停止重试或复位。只有已配网的 WPA2 普通模式会自动重连：扫描未见匹配 AP、收到断线或 `ConnectionLost`、受保护的换钥请求（`RekeyUnsupported`）、连续 60 秒无 DHCP 地址、发送额度阻塞超过 1 秒时，依次等待 1、2、4、8、16 秒。连续在线 60 秒后该次会话被标记为稳定，结束时调用 `Reconnect::mark_stable()` 重置次数；曾稳定的目标长期消失时，预算耗尽后仍按 `rescan_ms=60_000` 继续重扫，但重新出现后的关联失败仍受有限预算限制。其他认证/协议错误、SDIO 传输错误、其他扫描错误或 `radio.restart()` 失败立即停止；扫描期间的 `Disconnected`/`ConnectionLost` 仍计入预算重试。开放测试 AP、`just lan` 和 `just net` 单次关联，不自动重连。
 
-IP 循环每 10 秒报告状态和本次会话累计 `rx`、`tx`、`arp_rx`、`arp_tx`。`rx` 是通过链路层过滤的以太网帧，`tx` 是已提交给模组的帧，不代表对端收到。
+每次重试等待后先 `radio.restart()`，再重新扫描并关联；每次关联重新生成 SNonce、IP `seed` 和诊断 cookie，重建 `Network`/`Stack`。旧租约、IP 状态、待发帧、流和查询全部丢弃，不跨会话重放。普通模式的示例在首次取得地址后，每 10 秒或租约变化时通过 `Network::progress()` 报告本次会话累计 `rx`、`tx`、`arp_rx`、`arp_tx`；`rx` 是通过链路层过滤的以太网帧，`tx` 是已提交给模组的帧，不代表对端收到。
 
 ### 大块聚合读取与 CRC 排查
 
@@ -164,31 +165,76 @@ just reset-sdio
 - `SDIO F1 re-enabled` 不代表无线固件正常。只有排空旧队列、验证 `MM_VERSION`、完成 FullMAC 管理复位并再次得到有效版本后才打印 `AIC: SDIO recovery verified`，工具才成功退出。`VersionTimeout` 中 `Attach` 表示首次查询超时，`AfterManagementReset` 表示管理复位后的查询超时。失败不强覆盖补丁。
 - P4 v3.2 实测：一次大块 RX 错误后，原整卡 `RES` 方案反复在 `CMD5(0)` 超时；独立 F1 停用/启用在 4 位 20 MHz 和 1 位 400 kHz 下均能恢复到链路校验通过，但 FullMAC 仍未回复版本。若 `Attach` 持续超时，需完全断电，不要循环重试。
 
-## IP 协议栈（`crates/network`）
+## IP 协议栈与异步应用（`crates/network`）
 
-[`network::run`](../crates/network/src/runner.rs) 驱动一个实现 `network::Device` 的异步以太网设备。`smoltcp` 仍通过同步的 `Port` 处理不含 FCS 的帧，设备 I/O 在 `poll` 之外等待，不需要额外任务或堆分配。
+[`network::run_with`](../crates/network/src/runner.rs) 驱动实现 `network::Device` 的异步以太网设备，并在同一任务中轮询应用 future；不需要额外执行器任务或堆分配。`smoltcp` 仍通过同步 `Port` 处理不含 FCS 的帧，设备 I/O 在 `poll` 之外等待。
 
-- [示例适配器](../firmware/examples/aic8800_boot/ipv4.rs)转发 MAC 查询、收发和等待操作。设备空闲时须让出执行权并及时返回 `Ok(None)`，不能等到下一帧才返回，否则 DHCP 和 socket 定时器无法推进。
-- `transmit` 返回 `Ok(false)` 表示设备未接收该帧。运行器保留同一待发帧，期间最多暂存一帧输入；成功发送后才调用 `tx_done()`。设备错误直接返回给调用方，不在未知链路状态下重试。
-- 示例提供单调时钟和轮询回调，记录地址变化、帧计数及持续在线时间。回调可操作 socket，不应自行调用 `poll` 或 `tx_done`。Wi-Fi 断开与重连仍由示例决定。
+### 使用 `Wifi::run`
+
+[`firmware::wifi::Wifi`](../firmware/src/wifi.rs) 接管已授权的 `Association`，用 DHCPv4 驱动一个 `Network` 应用。调用方须为每个关联提供新的不可预测 `seed` 和可复用的 `Buffers` 存储；`run` 消费 link，应用正常返回后断开（链路已断或传输不可用时除外）。假设已取得 `link`、`seed`、`storage`：
+
+```rust
+use espp4_a::sdio::Channel;
+use firmware::wifi::{Exit, Wifi};
+use network::{Buffers, IoError, Network};
+use wireless::aic8800::sta::Association;
+
+async fn app(
+    link: Association<'_, Channel<'_>>,
+    seed: u64,
+    storage: &mut Buffers,
+    response: &mut [u8],
+) -> Result<Result<usize, IoError>, Exit> {
+    Wifi::new(link)
+        .run(seed, storage, async |net: &Network<'_>| {
+            net.wait_online().await;
+            net.timeout(10_000, async {
+                let ip = net.resolve("example.com").await?;
+                let mut stream = net.tcp_connect(ip, 80).await?;
+                stream.write_all(b"HEAD / HTTP/1.0\r\nHost: example.com\r\n\r\n").await?;
+                stream.read(response).await // 只读取首段，不保证包含完整响应头
+            }).await
+        })
+        .await
+}
+```
+
+`Result` 有两层：外层 `Result<R, Exit>` 是会话结果（`Exit::Link` 为链路或断开错误，`Exit::Stack` 为协议栈错误，`Exit::DhcpTimeout` 为 60 秒未取得地址，`Exit::TxBlocked` 为发送阻塞超过 1 秒）；内层 `Result<T, IoError>` 是单次操作结果（`Offline`、`LeaseChanged`、`Busy`、`NoDns`、`InvalidName`、`NoAnswer`、`InvalidEndpoint`、`Closed`、`Truncated`、`Timeout`）。`IoError` 由应用处理，不会自动结束会话；链路错误直接结束会话并丢弃应用 future。`Network` 提供 `wait_online`、`wait_for_update`、`state`、`config`、`progress`、`timeout`、`resolve`、`tcp_connect` 和 `udp_bind`；`TcpStream`/`UdpSocket` 是本次会话的唯一槽位，生命周期不能超过 `Network`。运行器在每轮设备操作后轮询应用 future，应用勿阻塞，也不要自行调用 `Stack::poll` 或 `tx_done`。
+
+- **设备与生命周期**：`run_with` 在栈上创建 `Slots` 和 `Stack`，只借用调用方的 `Buffers`。会话正常返回或出错时，栈、socket、流和查询一起销毁；`Buffers` 可复用，但旧流、查询、租约和帧不得带入下一会话，每个新关联使用新 `seed`。`Wifi::run`/`run_raw` 结束时会尝试 `Association::disconnect()`（链路已报 `Disconnected`、`ConnectionLost` 或 `Transport` 时除外），断开失败转为 `Exit::Link`；外部取消不经过此路径。设备 `receive` 必须及时返回 `Ok(None)` 并让出执行权；`transmit` 返回 `Ok(false)` 时运行器保留同一帧并在 1 秒内重试，设备错误立即以 `Exit::Link` 结束。
+- **发送和重试**：`TcpStream::write_all` 等待全部数据入队，`flush` 等待 TCP 确认；丢弃流会中止连接。`udp_bind(0)` 选择临时端口，`UdpSocket::send_to` 等待驱动接收该帧，不保证对端收到。建议用 `timeout` 限制等待时间。超时不回滚已排队的数据，不要在同一流上盲目重发；重连后不自动重放请求。
+- **取消**：`Network::timeout` 在超时或租约变化时丢弃被包装的操作并返回 `IoError::Timeout` 或 `IoError::LeaseChanged`，不取消底层设备 I/O。丢弃查询、流或套接字会释放对应槽位。外部直接取消整个运行器则不会正常断开，在途设备操作可能未完成，必须丢弃该链路。
+- **诊断接口**：`network::diagnostics::SelfCheck::new(http, ntp, nonce)` 复用同一 `Network` API；`run` 等待在线后检查网关 ARP/ICMP、两次 DNS A、HTTP HEAD 和 NTP，失败阶段不跳过后续独立检查，租约变化立即报告并结束检查。它占用本次会话的 ICMP echo 槽位，`nonce` 应为独立于栈 `seed` 的公开随机值；CLI 行为见[板端自检](#板端自检实验性)。
+
+### 手动低层接口
+
+- `Wifi::run_raw(seed, storage, |stack, progress| ...)` 供需要直接访问 socket 的应用/响应器使用：底层为 `network::run`，回调每个轮询周期调用一次，可操作 `Stack` 的 UDP/TCP/DNS 接口，但不能调用 `poll`/`tx_done`，也不能跨会话保存借用；该路径只在链路或协议栈错误、DHCP 或发送超时、future 被取消时结束。
+- 需要自定义 `Config`、设备或时钟时直接调用 `network::run_with`，或保留的回调式 `network::run`；更低层可直接使用 `Stack::new`、`poll`、`tx`/`tx_done`、`poll_at`，同时自行管理 `Slots`、`Buffers`、状态和重试策略。
 
 ### 直接使用 Stack
 
 - `Stack::state() -> network::State` 报告 IP 状态：`Configuring` 或 `Online(Ipv4Addr)`；`Online` 只表示已有 IPv4 地址，不代表可访问外网。`Config::Dhcp` 或 `Config::Static { address, gateway, dns }`，静态配置校验单播地址；DHCPv4 租约生效后以 `Static` 由 `Stack::config()` 返回，失效清除。
 - `Stack::new(mac, seed, now, config, &mut Slots, &mut Buffers) -> Result<Stack, Error>`：要求非全零单播 MAC，调用方提供每会话重新生成的随机 `seed`、`Instant` 时间源和外部缓冲区。`Slots` 固定 5 个槽位（DHCP 可选，DNS、ICMP echo、UDP、TCP 各 1）；`Buffers` 固定容纳 1514 字节输出帧、TCP 收发各 2920 字节、UDP 收发各 1472 字节、ICMP echo 收发各 16 字节、2 个 UDP 元数据和 2 个 DNS 查询。常见错误：`InvalidMac`、`InvalidAddress`、`InvalidFrame`、`TxPending`、`RouteFull`。
 - `Stack::poll(now, rx)` 每次至多收一帧、发一帧；接收帧长 14–1514 字节。上一发送帧未交还时，新接收帧以 `TxPending` 拒绝并保留原帧。`Stack::poll_at(now)` 给出协议定时器截止时间；收帧、发送完成或 socket 活动后也应调用 `poll`。
-- `Stack::tx()` 借用待发帧，交给下层后调用 `tx_done()`；`udp()`、`tcp()`、`dns()` 返回对应 socket 与 `Context`；重导出 `Instant`、`Ipv4Cidr`、`DnsQueryType` 及 `dns`/`tcp`/`udp` 模块。链路层默认支持 ARP、ICMP echo 自动应答、DHCPv4、DNS、UDP 和 TCP。
+- `Stack::tx()` 借用待发帧，交给下层后调用 `tx_done()`；`udp()` 返回 UDP socket，`tcp()` 和 `dns()` 各返回对应 socket 与 `Context`；重导出 `Instant`、`Ipv4Cidr`、`DnsQueryType` 及 `dns`/`tcp`/`udp` 模块。链路层默认支持 ARP、ICMP echo 自动应答、DHCPv4、DNS、UDP 和 TCP。
 
-断线后丢弃当前 `Stack` 和 `Slots`，下一次连接只复用 `Buffers` 的存储空间。
+### 迁移
 
-**迁移**：移除 `Association::set_ipv4`、`wireless::station::State::Online` 及 `Event::GotIpv4`/`Event::LostIpv4`。改用 `Stack::state()` 查询地址，不再把 DHCP 结果写回无线层。
+- 从直接 `Stack::poll`/`tx`/`tx_done` 管理迁移到 `Wifi::run(seed, storage, async |net| ...)` 或 `network::run_with`：用 `Network` 异步接口取代手动 socket 轮询，只保留 `Buffers` 作为可复用存储；会话结束或取消后不要保存 `Network`/流/查询，下一次关联生成新 `seed`。保留手动 socket 需求时改用 `Wifi::run_raw` 或直接 `Stack` 接口。
+- IP 状态迁移仍适用：不再使用 `Association::set_ipv4`、`wireless::station::State::Online`、`Event::GotIpv4`/`Event::LostIpv4`，改由 `Network::state()` 或 `Stack::state()`/`config()` 查询；无线层只负责关联状态（`Stopped`/`Disconnected`/`Connecting`/`Associated`）和调用方提供的 `Reconnect` 计数。
 
 ## 协议与主机测试
 
 - `wireless::sdio::read_card_id`：枚举选卡后传入 F0 单字节读取函数（CMD52，含超时和 R5 检查），从公共 CIS MANFID 读取厂商/产品 ID；`Ok(None)` 表示正常结束但无该元组；最多检查 256 个元组，不访问私有寄存器。
-- `wireless::station::State`：`on_event` 按序处理 STA 事件，只跟踪到关联阶段（`Stopped`、`Disconnected`、`Connecting`、`Associated`）；凭据、超时和重连策略由调用方决定，IP 状态由 `network::Stack::state()` 查询。
+- `wireless::station::{State, Event, Reconnect}`：`State::on_event` 按序处理 STA 事件，只跟踪到关联阶段（`Stopped`、`Disconnected`、`Connecting`、`Associated`），忽略重复/乱序事件；`Reconnect` 只做调用方提供的延迟和重扫计数，不决定哪些错误可重试。`aic8800_boot` 的 `session.rs` 决定可恢复错误、稳定判定和 `mark_stable`。
 
-主机测试不需要开发板，但不能模拟真实电气时序、射频链路或真实网络，**不能替代实板验证**：`fifo` 向聚合每段注入 CRC、超时、I/O 错误和中途取消，验证不续读；`aic8800` 和 `boot` 覆盖错卡、复位失败、重枚举失败、聚合截断和 TX 故障；`network` 通过两个 `Stack` 互发帧或构造报文，覆盖 ARP/UDP、TCP、DNS A、DHCP 配置与过期、ICMP echo、待发帧保留及超长帧拒绝，并运行 `SelfCheck` 状态机（含 ICMP 回复丢失后继续但最终失败）；`provision` 覆盖 `P4W`/`P4N`/`P4S`/`P4T`/`P4R` v1 标签、校验和、两个域名的格式与长度边界；`p4flash` 在 Unix 上用伪终端测试复位和自检配网握手（未封装 `SELF: PASS` 不生效），测试 `--self-check` 与 `--http-host`/`--ntp-host` 的参数约束，以及局域网检查的日志解析、主机/板端双重确认、LAN 路由/邻居匹配和 UDP/TCP 响应校验。入口：
+主机测试不需要开发板，**不能替代实板验证**。主要覆盖：
+
+- `wireless`：聚合分段 CRC、超时、I/O 失败和中途取消后禁止续读；错卡、复位与重枚举失败；固定测试向量下连续 32 次模拟断线、管理重启和重新关联；退避与长期缺失 AP 的重扫策略；配网帧及目标域名校验。
+- `network`：两栈间 ARP、ICMP、DNS、TCP、UDP 和自检；丢弃 ICMP 应答后继续自检但最终失败；大于发送缓冲区的 TCP 写入、零长度 UDP 与发送背压、DHCP 超时和续租、租约变更、取消后复用槽位以及跨 32 位毫秒边界的计时。
+- `p4flash`：CLI 参数约束、伪终端握手、拒绝未封装的成功标记、LAN 路由与邻居检查、UDP/TCP 响应及板端计数核对。
+
+入口：
 
 ```sh
 just test wireless --test fifo --test aic8800 --test boot
@@ -215,6 +261,8 @@ just test
 ## 验证状态汇总
 
 **实板联网基线（已提交版 `69f62f2`，P4 v3.2）**：`just net` 通过。日志显示 `resumed=true`、4 位 20 MHz、FullMAC `0x06090101`；扫描、WPA2-PSK/CCMP 配网和 DHCPv4 成功，网关 ARP/Ping 为 true，两次 DNS A 成功，`example.com` HTTP HEAD 返回 200，`time.cloudflare.com` NTP 为 true，最终 `SELF: PASS`。结果仅适用于该版本，未验证跨客户端 LAN、长稳、重连或整芯片复位。
+
+**异步客户端复测（P4 v3.2，加入 NTP 分项诊断和重试之前）**：一次 `just net` 从配网到 HTTP 200、NTP 域名解析均通过，随后 `Ntp(false)`。旧日志无法区分未发送、无回复或回包校验失败。新增重试路径尚待实板验证。
 
 **F1 恢复复测（P4 v3.2，LMAC `0x06090101`）**：完全断电重接后，4 次 P4 热启动扫描均成功，随后 3 轮 `just reset-sdio`（1 位 400 kHz）→ `just probe wifi 12000 'AIC: passive scan complete'`（4 位 20 MHz）均通过。首次热接管排空 1 次 1024 字节传输，启动日志出现一次 WDT 提示，后续 6 次扫描未再出现。7 次扫描均为 `resumed=true`，未采集到冷启动过程。该结果验证了正常 FullMAC 上的 F1 重启，不证明能从此前持续的 `VersionTimeout` 恢复，也未覆盖联网后的大块 RX。
 
