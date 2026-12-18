@@ -1,0 +1,11 @@
+[package]
+name = "network"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+smoltcp = { version = "0.14", default-features = false, features = [
+    "medium-ethernet", "proto-ipv4", "auto-icmp-echo-reply",
+    "socket-dhcpv4", "socket-dns", "socket-udp", "socket-tcp", "async",
+] }

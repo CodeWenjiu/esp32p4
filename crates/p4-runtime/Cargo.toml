@@ -1,0 +1,15 @@
+[package]
+name = "p4-runtime"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+bench = false
+doctest = false
+
+[dependencies]
+embassy-executor.workspace = true
+esp-hal = { workspace = true, features = ["unstable"] }
+static_cell = "2"

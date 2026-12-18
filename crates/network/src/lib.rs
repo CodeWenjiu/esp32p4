@@ -1,0 +1,267 @@
+//! Heapless IPv4 over one Ethernet interface. Use [`run`] with an asynchronous
+//! [`Device`], or drive [`Stack`] directly. Drop the session on link loss.
+#![no_std]
+#![forbid(unsafe_code)]
+
+mod port;
+mod runner;
+
+pub use runner::{Counters, Device, Exit, Progress, run};
+
+use core::net::Ipv4Addr;
+use port::{Output, Port};
+use smoltcp::{
+    iface::{self, Context, Interface, SocketHandle, SocketSet, SocketStorage},
+    socket::dhcpv4,
+    wire::{EthernetAddress, IpAddress, IpCidr},
+};
+pub use smoltcp::{
+    socket::{dns, tcp, udp},
+    time::Instant,
+    wire::{DnsQueryType, Ipv4Cidr},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Config {
+    Dhcp,
+    Static {
+        address: Ipv4Cidr,
+        gateway: Option<Ipv4Addr>,
+        dns: Option<Ipv4Addr>,
+    },
+}
+
+/// Address assignment, not a guarantee of reachability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Configuring,
+    Online(Ipv4Addr),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidMac,
+    InvalidAddress,
+    InvalidFrame,
+    TxPending,
+    RouteFull,
+}
+
+pub struct Slots<'a>([SocketStorage<'a>; 4]);
+
+impl Slots<'_> {
+    pub const fn new() -> Self {
+        Self([const { SocketStorage::EMPTY }; 4])
+    }
+}
+
+impl Default for Slots<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Backing storage lives outside the stack to avoid self-references.
+pub struct Buffers {
+    output: Output,
+    queries: [Option<dns::DnsQuery>; 2],
+    tcp_rx: [u8; 2920],
+    tcp_tx: [u8; 2920],
+    udp_rx: [u8; 1472],
+    udp_tx: [u8; 1472],
+    rx_meta: [udp::PacketMetadata; 2],
+    tx_meta: [udp::PacketMetadata; 2],
+}
+
+impl Buffers {
+    pub const fn new() -> Self {
+        Self {
+            output: Output::new(),
+            queries: [const { None }; 2],
+            tcp_rx: [0; 2920],
+            tcp_tx: [0; 2920],
+            udp_rx: [0; 1472],
+            udp_tx: [0; 1472],
+            rx_meta: [udp::PacketMetadata::EMPTY; 2],
+            tx_meta: [udp::PacketMetadata::EMPTY; 2],
+        }
+    }
+}
+impl Default for Buffers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct Stack<'a> {
+    iface: Interface,
+    sockets: SocketSet<'a>,
+    dhcp: Option<SocketHandle>,
+    udp: SocketHandle,
+    tcp: SocketHandle,
+    dns: SocketHandle,
+    output: &'a mut Output,
+    active: Option<Config>,
+}
+
+impl<'a> Stack<'a> {
+    /// Use a fresh unpredictable seed for each real session. The caller owns
+    /// the time source, link and retry policy.
+    pub fn new(
+        mac: [u8; 6],
+        seed: u64,
+        now: Instant,
+        config: Config,
+        slots: &'a mut Slots<'a>,
+        buffers: &'a mut Buffers,
+    ) -> Result<Self, Error> {
+        let mac = EthernetAddress(mac);
+        if !mac.is_unicast() || mac.0 == [0; 6] {
+            return Err(Error::InvalidMac);
+        }
+        let mut settings = iface::Config::new(mac.into());
+        settings.random_seed = seed;
+        buffers.output.len = 0;
+        buffers.queries.fill_with(|| None);
+        let iface = Interface::new(
+            settings,
+            &mut Port {
+                rx: None,
+                tx: &mut buffers.output,
+            },
+            now,
+        );
+        let mut sockets = SocketSet::new(&mut slots.0[..]);
+        let dhcp = (config == Config::Dhcp).then(|| sockets.add(dhcpv4::Socket::new()));
+        let dns = sockets.add(dns::Socket::new(&[], &mut buffers.queries[..]));
+        let udp = sockets.add(udp::Socket::new(
+            udp::PacketBuffer::new(&mut buffers.rx_meta[..], &mut buffers.udp_rx[..]),
+            udp::PacketBuffer::new(&mut buffers.tx_meta[..], &mut buffers.udp_tx[..]),
+        ));
+        let tcp = sockets.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(&mut buffers.tcp_rx[..]),
+            tcp::SocketBuffer::new(&mut buffers.tcp_tx[..]),
+        ));
+        let mut stack = Self {
+            iface,
+            sockets,
+            dhcp,
+            udp,
+            tcp,
+            dns,
+            output: &mut buffers.output,
+            active: None,
+        };
+        if config != Config::Dhcp {
+            stack.apply(Some(config))?;
+        }
+        Ok(stack)
+    }
+
+    fn apply(&mut self, config: Option<Config>) -> Result<(), Error> {
+        if config == self.active {
+            return Ok(());
+        }
+        if self.active.is_some() {
+            self.sockets.get_mut::<tcp::Socket>(self.tcp).abort();
+            self.udp().close();
+            self.output.len = 0;
+        }
+        self.active = None;
+        self.iface.update_ip_addrs(|ips| ips.clear());
+        self.iface.routes_mut().remove_default_ipv4_route();
+        self.dns().0.update_servers(&[]);
+        if let Some(Config::Static {
+            address,
+            gateway,
+            dns,
+        }) = config
+        {
+            if !IpAddress::Ipv4(address.address()).is_unicast()
+                || gateway
+                    .into_iter()
+                    .chain(dns)
+                    .any(|ip| !IpAddress::Ipv4(ip).is_unicast())
+            {
+                return Err(Error::InvalidAddress);
+            }
+            if let Some(router) = gateway {
+                self.iface
+                    .routes_mut()
+                    .add_default_ipv4_route(router)
+                    .map_err(|_| Error::RouteFull)?;
+            }
+            self.iface.update_ip_addrs(|ips| {
+                ips.push(IpCidr::Ipv4(address)).expect("one IPv4 slot");
+            });
+            if let Some(ip) = dns {
+                self.dns().0.update_servers(&[IpAddress::Ipv4(ip)]);
+            }
+            self.active = config;
+        }
+        Ok(())
+    }
+
+    /// At most one incoming and one outgoing frame per call. A rejected RX
+    /// stays with the caller until the current TX has been handed off.
+    pub fn poll(&mut self, now: Instant, rx: Option<&[u8]>) -> Result<(), Error> {
+        if let Some(frame) = rx {
+            if !(14..=port::MTU).contains(&frame.len()) {
+                return Err(Error::InvalidFrame);
+            }
+            if self.output.len != 0 {
+                return Err(Error::TxPending);
+            }
+        }
+        self.iface.poll(
+            now,
+            &mut Port {
+                rx,
+                tx: self.output,
+            },
+            &mut self.sockets,
+        );
+        if let Some(handle) = self.dhcp {
+            let config = match self.sockets.get_mut::<dhcpv4::Socket>(handle).poll() {
+                None => return Ok(()),
+                Some(dhcpv4::Event::Deconfigured) => None,
+                Some(dhcpv4::Event::Configured(lease)) => Some(Config::Static {
+                    address: lease.address,
+                    gateway: lease.router,
+                    dns: lease.dns_servers.first().copied(),
+                }),
+            };
+            self.apply(config)?;
+        }
+        Ok(())
+    }
+
+    /// Next protocol timer deadline. Also poll on RX, TX completion or socket activity.
+    pub fn poll_at(&mut self, now: Instant) -> Option<Instant> {
+        self.iface.poll_at(now, &self.sockets)
+    }
+    pub fn config(&self) -> Option<Config> {
+        self.active
+    }
+    pub fn state(&self) -> State {
+        match self.active {
+            Some(Config::Static { address, .. }) => State::Online(address.address()),
+            _ => State::Configuring,
+        }
+    }
+    pub fn tx(&self) -> Option<&[u8]> {
+        (self.output.len != 0).then(|| &self.output.bytes[..self.output.len])
+    }
+    pub fn tx_done(&mut self) {
+        self.output.len = 0;
+    }
+    pub fn udp(&mut self) -> &mut udp::Socket<'a> {
+        self.sockets.get_mut(self.udp)
+    }
+    pub fn tcp(&mut self) -> (&mut tcp::Socket<'a>, &mut Context) {
+        (self.sockets.get_mut(self.tcp), self.iface.context())
+    }
+    pub fn dns(&mut self) -> (&mut dns::Socket<'a>, &mut Context) {
+        (self.sockets.get_mut(self.dns), self.iface.context())
+    }
+}

@@ -1,21 +1,12 @@
-//! Verify the AIC8800D40LN data lines using only public CIS bytes, never the FIFOs.
+//! Verify the data lines with public CIS bytes, then sample V3 status without FIFO access.
 #![no_std]
 #![no_main]
 
-#[path = "async_probe/executor.rs"]
-mod executor;
-
-use esp_hal::{
-    interrupt,
-    timer::{
-        OneShotTimer,
-        timg::{Timer, TimerGroup},
-    },
-};
 use espp4_a::{
     Board,
     sdio::{Progress, WirelessHost, link::Event},
 };
+use firmware::runtime;
 
 #[esp_hal::main]
 fn main() -> ! {
@@ -27,25 +18,37 @@ fn main() -> ! {
             firmware::monitor_boot(board.boot)
         }
     };
-    let timers = TimerGroup::new(board.timg0);
-    let spawner = executor::start(board.from_cpu_intr2);
-    spawner.spawn(probe(host, timers.timer0, timers.timer1).expect("probe already spawned"));
-    loop {
-        interrupt::wait_for_interrupt();
-    }
+    runtime::run(board.from_cpu_intr2, board.timg0, |spawner, timers| {
+        spawner.spawn(probe(host, timers).expect("probe already spawned"));
+    })
 }
 
 #[embassy_executor::task]
-async fn probe(mut host: WirelessHost, delay: Timer<'static>, timeout: Timer<'static>) {
-    let mut delay = OneShotTimer::new(delay).into_async();
-    let timeout = OneShotTimer::new(timeout).into_async();
+async fn probe(mut host: WirelessHost, timers: runtime::Timers) {
+    let (mut delay, timeout) = timers.into_one_shots();
     defmt::info!("AIC: async SDIO slot 1, 400 kHz, 1-bit");
-    match host.init_aic8800(&mut delay, timeout, progress).await {
-        Ok(device) => defmt::info!(
-            "AIC: link verified, SMB={=bool}; F1 FIFO not tested",
-            device.link().multi_block
+    let mut device = match host.init_aic8800(&mut delay, timeout, progress).await {
+        Ok(device) => device,
+        Err(err) => {
+            defmt::error!("AIC: {}", defmt::Debug2Format(&err));
+            return;
+        }
+    };
+    defmt::info!(
+        "AIC: link verified, SMB={=bool}; F1 FIFO not tested",
+        device.link().multi_block
+    );
+    match device.read_status().await {
+        Ok(status) => defmt::info!(
+            "AIC: V3 status pending={=u8:#04x} Q1={=u8:#04x} misc={=u8:#04x} data_credits={=u8} soft_irq={=bool} other_irq={=bool}",
+            status.pending,
+            status.q1,
+            status.misc,
+            status.data_credits(),
+            status.is_soft_irq_pending(),
+            status.has_other_irq()
         ),
-        Err(err) => defmt::error!("AIC: {}", defmt::Debug2Format(&err)),
+        Err(err) => defmt::error!("AIC: F1 status read failed: {}", defmt::Debug2Format(&err)),
     }
 }
 

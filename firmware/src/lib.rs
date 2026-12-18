@@ -5,6 +5,8 @@ use core::{hint::spin_loop, panic::PanicInfo};
 use esp_hal::time::{Duration, Instant};
 use espp4_a::BootButton;
 
+pub use p4_runtime as runtime;
+
 esp_bootloader_esp_idf::esp_app_desc!();
 
 pub fn monitor_boot(boot: BootButton) -> ! {

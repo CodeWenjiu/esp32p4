@@ -1,5 +1,8 @@
 //! Slot 1: read-only identification and asynchronous AIC8800 transport.
 
+mod radio;
+pub use radio::{Channel, RadioError, RxBuffer};
+
 use aligned::{A4, Aligned};
 use core::mem::DropGuard;
 use embassy_futures::select::{Either, select};
@@ -16,7 +19,11 @@ use sdio::{
 };
 pub use wireless::sdio::link;
 use wireless::{
-    aic8800,
+    aic8800::{
+        self,
+        control::{self, Identity, IdentityWord},
+        fifo::{self, Fifo},
+    },
     sdio::{self as protocol, Card, Command, ProbeError},
 };
 
@@ -30,6 +37,8 @@ pub enum Error {
     Probe(ProbeError<BlockingError>),
     SlotTaken,
     InitBus(MmcError),
+    Recovery(aic8800::Error<MmcError>),
+    ResetSdio(aic8800::Error<MmcError>),
     Aic8800(aic8800::Error<MmcError>),
     Cmd5TimeoutRecovery(aic8800::Error<MmcError>),
     Link(link::Error<MmcError>),
@@ -105,14 +114,11 @@ impl WirelessHost {
         })
     }
 
-    /// Take Slot 1 and verify F1 and the data link. An error or cancellation
-    /// consumes this slot too: the card may be only partially configured.
-    pub async fn init_aic8800(
+    async fn take_bus(
         &mut self,
         delay: &mut OneShotTimer<'_, Async>,
         timeout: OneShotTimer<'static, Async>,
-        mut report: impl FnMut(Progress<'_>),
-    ) -> Result<Aic8800<'_>, Error> {
+    ) -> Result<Bus<'_>, Error> {
         let slot = wireless_slot(&self.controller, self.pins.take().ok_or(Error::SlotTaken)?)?;
         delay.delay_millis_async(10).await;
         // Turn off the controller-wide interrupt on every exit, including cancellation.
@@ -125,6 +131,35 @@ impl WirelessHost {
         timed(&mut bus.timeout, TIMEOUT_MS, bus.slot.init_idle(INIT_HZ))
             .await
             .map_err(Error::InitBus)?;
+        Ok(bus)
+    }
+
+    /// Explicit recovery for a selected D40LN, before any F0 CMD53 checks.
+    /// Never used as an automatic fallback for an ambiguous boot failure.
+    pub async fn reset_aic8800_sdio(
+        &mut self,
+        delay: &mut OneShotTimer<'_, Async>,
+        timeout: OneShotTimer<'static, Async>,
+    ) -> Result<Aic8800<'_>, Error> {
+        let mut bus = self.take_bus(delay, timeout).await?;
+        let info = aic8800::reset_sdio(
+            async |cmd, arg| bus.command(cmd, arg).await,
+            async |ms| delay.delay_millis_async(ms).await,
+        )
+        .await
+        .map_err(Error::ResetSdio)?;
+        bus.verify(info, |_| {}).await
+    }
+
+    /// Take Slot 1 and verify F1 and the data link. An error or cancellation
+    /// consumes this slot too: the card may be only partially configured.
+    pub async fn init_aic8800(
+        &mut self,
+        delay: &mut OneShotTimer<'_, Async>,
+        timeout: OneShotTimer<'static, Async>,
+        mut report: impl FnMut(Progress<'_>),
+    ) -> Result<Aic8800<'_>, Error> {
+        let mut bus = self.take_bus(delay, timeout).await?;
         let mut issue = async |cmd, arg| bus.command(cmd, arg).await;
         let info =
             match aic8800::init(&mut issue, async |ms| delay.delay_millis_async(ms).await).await {
@@ -138,15 +173,15 @@ impl WirelessHost {
                 result => result.map_err(Error::Aic8800)?,
             };
         report(Progress::FunctionReady(&info));
-        let link = link::negotiate(&mut bus, |event| report(Progress::Link(event)))
+        if info.enumeration.is_none() {
+            aic8800::finish_interrupted_transfer(&mut issue, async |ms| {
+                delay.delay_millis_async(ms).await
+            })
             .await
-            .map_err(Error::Link)?;
-        Ok(Aic8800 {
-            bus,
-            info,
-            link,
-            usable: true,
-        })
+            .map_err(Error::Recovery)?;
+        }
+        bus.verify(info, |event| report(Progress::Link(event)))
+            .await
     }
 }
 
@@ -168,7 +203,23 @@ async fn timed<T>(
     }
 }
 
-impl Bus<'_> {
+impl<'a> Bus<'a> {
+    async fn verify(
+        mut self,
+        info: aic8800::Info,
+        report: impl FnMut(link::Event),
+    ) -> Result<Aic8800<'a>, Error> {
+        let link = link::negotiate(&mut self, report)
+            .await
+            .map_err(Error::Link)?;
+        Ok(Aic8800 {
+            bus: self,
+            info,
+            link,
+            fifo: Fifo::new(),
+        })
+    }
+
     async fn command(&mut self, cmd: Command, arg: u32) -> Result<u32, MmcError> {
         timed(
             &mut self.timeout,
@@ -222,7 +273,31 @@ pub enum TransferError {
     LinkLost,
     BlockModeUnsupported,
     InvalidCount(usize),
-    Cmd53(MmcError),
+    UnexpectedStatus(aic8800::Status),
+    Status(protocol::CommandError<MmcError>),
+    Read {
+        status: Option<aic8800::Status>,
+        total_blocks: usize,
+        offset_blocks: usize,
+        blocks: usize,
+        hz: u32,
+        source: MmcError,
+    },
+    Write {
+        blocks: usize,
+        hz: u32,
+        source: MmcError,
+    },
+}
+
+#[derive(Debug)]
+pub enum IdentityError {
+    NotIdle(aic8800::Status),
+    Configure(protocol::CommandError<MmcError>),
+    Transfer(TransferError),
+    Frame(IdentityWord, control::Error),
+    UnexpectedRx(IdentityWord, u8),
+    Timeout(IdentityWord),
 }
 
 /// Verified SDIO transport, not a running radio. The caller must establish
@@ -231,7 +306,7 @@ pub struct Aic8800<'a> {
     bus: Bus<'a>,
     info: aic8800::Info,
     link: link::Link,
-    usable: bool,
+    fifo: Fifo,
 }
 
 impl Aic8800<'_> {
@@ -243,65 +318,177 @@ impl Aic8800<'_> {
         self.link
     }
 
-    fn begin_transfer(&mut self, count: usize) -> Result<u32, TransferError> {
-        if !self.usable {
+    /// Read the V3 interrupt and data flow-control registers without touching the FIFOs.
+    pub async fn read_status(&mut self) -> Result<aic8800::Status, TransferError> {
+        if !self.fifo.is_usable() {
             return Err(TransferError::LinkLost);
         }
-        if !self.link.multi_block {
-            return Err(TransferError::BlockModeUnsupported);
-        }
-        // A zero nine-bit count means an open-ended block transfer.
-        if !(1..=511).contains(&count) {
-            return Err(TransferError::InvalidCount(count));
-        }
-        let lanes = if self.link.config.four_bit { 4 } else { 1 };
-        let bits = count as u32 * u32::from(aic8800::BLOCK_SIZE) * 8;
-        let wire_ms = bits.div_ceil(self.link.config.hz / 1000 * lanes);
-        // HAL aborts DMA on cancellation, but cannot restore the FIFO cursor.
-        self.usable = false;
-        Ok(TIMEOUT_MS + wire_ms * 2)
+        aic8800::read_status(async |cmd, arg| self.bus.command(cmd, arg).await)
+            .await
+            .map_err(TransferError::Status)
     }
 
-    /// Read complete blocks from the fixed V3 RX port. CMD53 must not issue CMD12.
-    pub async fn read_blocks(&mut self, buf: &mut [Block]) -> Result<(), TransferError> {
-        let ms = self.begin_transfer(buf.len())?;
-        let cmd = Cmd53BlockRead {
+    /// Query the ROM before loading firmware. Consume the session so a failed
+    /// or cancelled transaction cannot leave a stale confirmation for reuse.
+    pub async fn identify(
+        mut self,
+        delay: &mut OneShotTimer<'_, Async>,
+    ) -> Result<Identity, IdentityError> {
+        self.query_identity(delay).await
+    }
+
+    async fn query_identity(
+        &mut self,
+        delay: &mut OneShotTimer<'_, Async>,
+    ) -> Result<Identity, IdentityError> {
+        if !self.link.multi_block {
+            return Err(IdentityError::Transfer(TransferError::BlockModeUnsupported));
+        }
+        let status = self.read_status().await.map_err(IdentityError::Transfer)?;
+        if status.misc != 0 || status.pending & 0x11 != 0x10 {
+            return Err(IdentityError::NotIdle(status));
+        }
+        control::prepare(async |cmd, arg| self.bus.command(cmd, arg).await)
+            .await
+            .map_err(IdentityError::Configure)?;
+        let chip = self.identity_word(IdentityWord::Chip, delay).await?;
+        let sub = self.identity_word(IdentityWord::Sub, delay).await?;
+        Ok(Identity {
+            chip_word: chip,
+            sub_word: sub,
+        })
+    }
+
+    async fn identity_word(
+        &mut self,
+        word: IdentityWord,
+        delay: &mut OneShotTimer<'_, Async>,
+    ) -> Result<u32, IdentityError> {
+        let mut block = [EMPTY_BLOCK];
+        word.request(&mut block[0])
+            .map_err(|e| IdentityError::Frame(word, e))?;
+        self.write_blocks(&block)
+            .await
+            .map_err(IdentityError::Transfer)?;
+        for _ in 0..100 {
+            delay.delay_millis_async(1).await;
+            let status = self.read_status().await.map_err(IdentityError::Transfer)?;
+            match status.misc {
+                0 => continue,
+                // One block, either ordinary or V3's secondary queue encoding.
+                1 | 0x71 | 0x79 => (),
+                other => return Err(IdentityError::UnexpectedRx(word, other)),
+            }
+            self.read_fifo(&mut block, Some(status))
+                .await
+                .map_err(IdentityError::Transfer)?;
+            return word
+                .confirm(&block[0])
+                .map_err(|e| IdentityError::Frame(word, e));
+        }
+        Err(IdentityError::Timeout(word))
+    }
+
+    fn deadline_ms(config: link::Config, count: usize) -> u32 {
+        let lanes = if config.four_bit { 4 } else { 1 };
+        let bits = count as u32 * u32::from(aic8800::BLOCK_SIZE) * 8;
+        TIMEOUT_MS + bits.div_ceil(config.hz / 1000 * lanes) * 2
+    }
+
+    fn rx_command(buf: &mut [Block]) -> Cmd53BlockRead<'_, 512> {
+        Cmd53BlockRead {
             function: 1,
             increment: false,
             addr: aic8800::RX_FIFO,
             buf,
-        };
-        timed(
-            &mut self.bus.timeout,
-            ms,
-            self.bus.slot.read_blocks(cmd, false),
-        )
-        .await
-        .and_then(|r5| r5.to_result())
-        .map_err(TransferError::Cmd53)?;
-        self.usable = true;
-        Ok(())
+        }
+    }
+
+    /// Read complete blocks from the fixed V3 RX port. CMD53 must not issue CMD12.
+    pub async fn read_blocks(&mut self, buf: &mut [Block]) -> Result<(), TransferError> {
+        self.read_fifo(buf, None).await
+    }
+
+    async fn read_fifo(
+        &mut self,
+        buf: &mut [Block],
+        status: Option<aic8800::Status>,
+    ) -> Result<(), TransferError> {
+        if !self.link.multi_block {
+            return Err(TransferError::BlockModeUnsupported);
+        }
+        // Two 4096-byte payload descriptors per CMD53, leaving room for
+        // bounce segments on callers' buffers not aligned to a cache line.
+        const CHUNK_BLOCKS: usize = 16;
+        let total_blocks = buf.len();
+        let config = self.link.config;
+        let bus = &mut self.bus;
+        self.fifo
+            .transfer(total_blocks, CHUNK_BLOCKS, async |range| {
+                let blocks = range.len();
+                let offset_blocks = range.start;
+                let cmd = Self::rx_command(&mut buf[range]);
+                timed(
+                    &mut bus.timeout,
+                    Self::deadline_ms(config, blocks),
+                    bus.slot.read_blocks(cmd, false),
+                )
+                .await
+                .and_then(|r5| r5.to_result())
+                .map_err(|source| TransferError::Read {
+                    status,
+                    total_blocks,
+                    offset_blocks,
+                    blocks,
+                    hz: config.hz,
+                    source,
+                })
+            })
+            .await
+            .map_err(TransferError::from)
     }
 
     /// Write complete blocks from DMA-accessible RAM to the fixed V3 TX port.
     pub async fn write_blocks(&mut self, buf: &[Block]) -> Result<(), TransferError> {
-        let ms = self.begin_transfer(buf.len())?;
-        let cmd = Cmd53BlockWrite {
-            function: 1,
-            increment: false,
-            addr: aic8800::TX_FIFO,
-            buf,
-        };
-        timed(
-            &mut self.bus.timeout,
-            ms,
-            self.bus.slot.write_blocks(cmd, false),
-        )
-        .await
-        .and_then(|r5| r5.to_result())
-        .map_err(TransferError::Cmd53)?;
-        self.usable = true;
-        Ok(())
+        if !self.link.multi_block {
+            return Err(TransferError::BlockModeUnsupported);
+        }
+        let blocks = buf.len();
+        let config = self.link.config;
+        let bus = &mut self.bus;
+        self.fifo
+            .transfer(blocks, blocks, async |range| {
+                let cmd = Cmd53BlockWrite {
+                    function: 1,
+                    increment: false,
+                    addr: aic8800::TX_FIFO,
+                    buf: &buf[range],
+                };
+                timed(
+                    &mut bus.timeout,
+                    Self::deadline_ms(config, blocks),
+                    bus.slot.write_blocks(cmd, false),
+                )
+                .await
+                .and_then(|r5| r5.to_result())
+                .map_err(|source| TransferError::Write {
+                    blocks,
+                    hz: config.hz,
+                    source,
+                })
+            })
+            .await
+            .map_err(TransferError::from)
+    }
+}
+
+impl From<fifo::Error<TransferError>> for TransferError {
+    fn from(error: fifo::Error<TransferError>) -> Self {
+        match error {
+            fifo::Error::LinkLost => Self::LinkLost,
+            fifo::Error::InvalidCount(n) => Self::InvalidCount(n),
+            fifo::Error::Command(e) => e,
+        }
     }
 }
 

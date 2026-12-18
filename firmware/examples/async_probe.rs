@@ -2,20 +2,13 @@
 #![no_std]
 #![no_main]
 
-#[path = "async_probe/executor.rs"]
-mod executor;
-
 use core::sync::atomic::{AtomicU32, Ordering};
 use esp_hal::{
-    interrupt,
     time::Duration,
-    timer::{
-        OneShotTimer, PeriodicTimer,
-        timg::{Timer, TimerGroup},
-    },
+    timer::{OneShotTimer, PeriodicTimer, timg::Timer},
 };
 use espp4_a::{Board, BootButton};
-use firmware as _; // Link the app descriptor and panic handler.
+use firmware::runtime;
 
 static IDLE_RETURNS: AtomicU32 = AtomicU32::new(0);
 
@@ -23,16 +16,19 @@ static IDLE_RETURNS: AtomicU32 = AtomicU32::new(0);
 fn main() -> ! {
     let peripherals = esp_hal::init(Default::default());
     let board = Board::new(peripherals);
-    let timers = TimerGroup::new(board.timg0);
-    let spawner = executor::start(board.from_cpu_intr2);
-    spawner.spawn(heartbeat(timers.timer0).expect("heartbeat already spawned"));
-    spawner.spawn(monitor_boot(board.boot, timers.timer1).expect("BOOT monitor already spawned"));
-
-    // Even if an IRQ arrives just before WFI, dispatch runs independently of this loop.
-    loop {
-        interrupt::wait_for_interrupt();
-        IDLE_RETURNS.fetch_add(1, Ordering::Relaxed);
-    }
+    runtime::run_with_idle_hook(
+        board.from_cpu_intr2,
+        board.timg0,
+        |spawner, timers| {
+            spawner.spawn(heartbeat(timers.timer0).expect("heartbeat already spawned"));
+            spawner.spawn(
+                monitor_boot(board.boot, timers.timer1).expect("BOOT monitor already spawned"),
+            );
+        },
+        || {
+            IDLE_RETURNS.fetch_add(1, Ordering::Relaxed);
+        },
+    )
 }
 
 #[embassy_executor::task]

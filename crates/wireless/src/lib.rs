@@ -3,5 +3,6 @@
 #![forbid(unsafe_code)]
 
 pub mod aic8800;
+pub mod provision;
 pub mod sdio;
 pub mod station;

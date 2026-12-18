@@ -141,6 +141,64 @@ fn security_rejects_secure_boot_download_and_encryption() {
 }
 
 #[test]
+fn wifi_only_on_explicit_bounded_probe() {
+    for action in ["probe", "monitor", "flash", "check"] {
+        let args = Args::try_parse_from([
+            "p4flash",
+            action,
+            "app.elf",
+            "--capture-ms",
+            "5000",
+            "--wifi-ssid",
+            "Test",
+        ])
+        .unwrap();
+        assert_eq!(args.validate().is_ok(), action == "probe");
+    }
+    assert!(Args::try_parse_from(["p4flash", "probe", "app.elf", "--wifi-ssid", "Test"]).is_err());
+    for ssid in ["", &"x".repeat(33)] {
+        let args = Args::try_parse_from([
+            "p4flash",
+            "probe",
+            "app.elf",
+            "--capture-ms",
+            "5000",
+            "--wifi-ssid",
+            ssid,
+        ])
+        .unwrap();
+        assert!(args.validate().is_err());
+    }
+}
+
+#[test]
+fn sdio_reset_requires_explicit_bounded_probe_without_credentials() {
+    for action in ["probe", "monitor", "flash", "check"] {
+        let args = Args::try_parse_from([
+            "p4flash",
+            action,
+            "app.elf",
+            "--capture-ms",
+            "5000",
+            "--reset-sdio",
+        ])
+        .unwrap();
+        assert_eq!(args.validate().is_ok(), action == "probe");
+    }
+    let reset = ["p4flash", "probe", "app.elf", "--reset-sdio"];
+    assert!(Args::try_parse_from(reset).is_err());
+    for extra in [["--wifi-ssid", "Test"], ["--expect", "ready"]] {
+        let args = Args::try_parse_from(
+            reset
+                .into_iter()
+                .chain(["--capture-ms", "5000"])
+                .chain(extra),
+        );
+        assert!(!args.is_ok_and(|args| args.validate().is_ok()));
+    }
+}
+
+#[test]
 fn args_parse_monitor_capture_and_expect() {
     let args = Args::try_parse_from([
         "p4flash",

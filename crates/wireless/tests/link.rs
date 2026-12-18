@@ -1,11 +1,9 @@
 #![forbid(unsafe_code)]
 
-use core::{
-    future::Future,
-    pin::pin,
-    task::{Context, Poll, Waker},
-};
 use wireless::sdio::link::{Bus, Config, Event, negotiate};
+
+mod common;
+use common::ready;
 
 const WIDTH: u32 = 0x07;
 const CAPS: u32 = 0x08;
@@ -127,15 +125,6 @@ impl Bus for Sim {
         }
         Ok(())
     }
-}
-
-fn ready<T>(future: impl Future<Output = T>) -> T {
-    let mut future = pin!(future);
-    let mut cx = Context::from_waker(Waker::noop());
-    let Poll::Ready(value) = future.as_mut().poll(&mut cx) else {
-        panic!("simulated bus futures must be ready");
-    };
-    value
 }
 
 fn assert_chunks(sim: &Sim, config: Config, start: u32, max_block: usize) {

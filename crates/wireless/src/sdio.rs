@@ -2,8 +2,8 @@
 
 mod enumeration;
 pub mod link;
-pub(crate) use enumeration::f0;
 pub use enumeration::{Card, Command, CommandError, ProbeError, probe, probe_async};
+pub(crate) use enumeration::{f0, send};
 
 // The blocking adapters only supply synchronous callbacks. Run the same protocol
 // once; never spin on a pending hardware future or require an executor.

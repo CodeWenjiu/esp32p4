@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 defmt = "1"
+embassy-executor = "0.10"
 esp-hal = { version = "1.3", features = ["esp32p4"] }
 espp4-a = { path = "crates/espp4-a" }
 wireless = { path = "crates/wireless" }

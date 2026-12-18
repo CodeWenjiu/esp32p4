@@ -1,0 +1,258 @@
+//! Serial command channel for the D80N SDIO FullMAC ABI (non-TL4).
+use super::{
+    boot::{Stage, U02c},
+    control::{self, Identity},
+    data::{self, Packet},
+};
+
+/// One complete SDIO transfer per call. No outstanding DMA on return.
+pub trait Transport {
+    type Error;
+    /// Board-derived local unicast address for a module with a blank MAC.
+    fn fallback_mac(&self) -> Option<[u8; 6]> {
+        None
+    }
+    fn send(&mut self, frame: &[u8]) -> impl Future<Output = Result<(), Self::Error>>;
+    /// Read one aggregate into transport-owned storage. Zero means FIFO empty.
+    fn receive(&mut self) -> impl Future<Output = Result<usize, Self::Error>>;
+    /// The prefix of the length returned by `receive` stays valid across sends
+    /// until the next receive. Only this prefix belongs to the current transfer.
+    fn rx_buffer(&mut self) -> &[u8];
+    fn wait_ms(&mut self, ms: u32) -> impl Future<Output = ()>;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error<E> {
+    Transport(E),
+    Frame(control::Error),
+    Timeout(u16),
+    InvalidReply(u16, usize),
+    Rejected(u16, u16),
+    Disconnected(u16),
+    /// MM_CONNECTION_LOSS_IND carries a VIF index, not a reason code.
+    ConnectionLost(u8),
+    Unsupported(Identity),
+    PatchPresent,
+    NotReady(u32),
+    Readback(u32),
+    Write(u32, u32),
+    InvalidMac([u8; 6]),
+    InvalidNetwork,
+    Authentication(super::AuthenticationError),
+    RxNotIdle,
+    SessionClosed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Info {
+    pub mac: [u8; 6],
+    pub lmac: u32,
+    pub features: u32,
+    pub max_stations: u16,
+    pub max_interfaces: u8,
+    pub boot_status: Option<u32>,
+    /// Whole RX transfers discarded before a warm attach, not packet count.
+    pub stale_rx: u8,
+    pub stale_bytes: usize,
+}
+
+/// Only returned once the running MAC has answered MM_VERSION. Receive and
+/// transmit buffers are independent: an indication can follow its CFM in the
+/// same transfer, and may still be pending when the next request is sent.
+pub struct Radio<T> {
+    pub(super) io: T,
+    pub(super) mac: [u8; 6],
+    pub(super) claimed: bool,
+
+    offset: usize,
+    end: usize,
+}
+
+impl<T: Transport> Radio<T> {
+    fn new(io: T) -> Self {
+        Self {
+            io,
+            mac: [0; 6],
+            claimed: false,
+
+            offset: 0,
+            end: 0,
+        }
+    }
+
+    /// A nonempty credit counter is only a hint. Probe a running MAC without
+    /// issuing any ROM command or attempting an upload on failure.
+    pub async fn attach(io: T) -> Result<(Self, Info), Error<T::Error>> {
+        let mut radio = Self::new(io);
+        let (stale_rx, stale_bytes) = radio.drain_previous_session().await?;
+        radio.version().await?;
+        let mut info = radio.management(None).await?;
+        info.stale_rx = stale_rx;
+        info.stale_bytes = stale_bytes;
+        radio.mac = info.mac;
+        Ok((radio, info))
+    }
+
+    /// Rebuild management after a clean link loss, not a failed bus transfer.
+    /// Consuming the old radio invalidates both its interface and any aggregate
+    /// tail. Only a fresh version probe and confirmed MM_RESET allow a new scan.
+    pub async fn restart(self) -> Result<Self, Error<T::Error>> {
+        let (radio, _) = Self::attach(self.io).await?;
+        Ok(radio)
+    }
+
+    pub async fn wait_ms(&mut self, ms: u32) {
+        self.io.wait_ms(ms).await;
+    }
+
+    // Confirmations have no session ID. Never let an old MM_VERSION_CFM
+    // satisfy our first request. Require two idle samples one millisecond apart.
+    async fn drain_previous_session(&mut self) -> Result<(u8, usize), Error<T::Error>> {
+        let mut discarded = 0;
+        let mut bytes = 0;
+        let mut idle = false;
+        loop {
+            let len = self.io.receive().await.map_err(Error::Transport)?;
+            if len > self.io.rx_buffer().len() {
+                return Err(Error::Frame(control::Error::Truncated));
+            }
+            if len == 0 {
+                if idle {
+                    return Ok((discarded, bytes));
+                }
+                idle = true;
+            } else {
+                if discarded == 16 {
+                    return Err(Error::RxNotIdle);
+                }
+                discarded += 1;
+                bytes += len;
+                idle = false;
+            }
+            self.io.wait_ms(1).await;
+        }
+    }
+
+    pub async fn boot(
+        io: T,
+        identity: Identity,
+        images: U02c<'_>,
+        report: impl FnMut(Stage),
+    ) -> Result<(Self, Info), Error<T::Error>> {
+        let mut radio = Self::new(io);
+        let boot_status = radio.load(identity, images, report).await?;
+        let info = radio.management(Some(boot_status)).await?;
+        radio.mac = info.mac;
+        Ok((radio, info))
+    }
+
+    async fn version(&mut self) -> Result<[u8; 28], Error<T::Error>> {
+        let version = self.request::<28>(4, &[]).await?;
+        if version[26] == 0 || version[..4] == [0; 4] {
+            return Err(Error::InvalidReply(5, version.len()));
+        }
+        Ok(version)
+    }
+
+    async fn management(&mut self, boot_status: Option<u32>) -> Result<Info, Error<T::Error>> {
+        self.request::<2>(0x7b, &[1, 0, 0x20, 0]).await?;
+        let mut mac = self.request::<6>(0x73, &1u32.to_le_bytes()).await?;
+        if mac == [0; 6] {
+            mac = self
+                .io
+                .fallback_mac()
+                .filter(|addr| addr[0] & 3 == 2)
+                .ok_or(Error::InvalidMac(mac))?;
+        }
+        if mac[0] & 1 != 0 {
+            return Err(Error::InvalidMac(mac));
+        }
+        self.request::<0>(0, &[]).await?;
+        let version = self.version().await?;
+        let words = version.as_chunks::<4>().0;
+        Ok(Info {
+            mac,
+            lmac: u32::from_le_bytes(words[0]),
+            features: u32::from_le_bytes(words[5]),
+            max_stations: u16::from_le_bytes([version[24], version[25]]),
+            max_interfaces: version[26],
+            boot_status,
+            stale_rx: 0,
+            stale_bytes: 0,
+        })
+    }
+
+    pub(super) async fn send(&mut self, id: u16, params: &[u8]) -> Result<(), Error<T::Error>> {
+        let mut out = zeroize::Zeroizing::new([0; 1536]);
+        let len = control::encode(&mut out[..], id, id >> 10, params).map_err(Error::Frame)?;
+        self.io.send(&out[..len]).await.map_err(Error::Transport)
+    }
+
+    pub(super) async fn next(&mut self) -> Result<Packet<'_>, Error<T::Error>> {
+        let pending = self
+            .io
+            .rx_buffer()
+            .get(self.offset..self.end)
+            .ok_or(Error::Frame(control::Error::Truncated))?;
+        if pending.is_empty() || pending.starts_with(&[0, 0]) {
+            self.io.wait_ms(1).await;
+            self.end = self.io.receive().await.map_err(Error::Transport)?;
+            self.offset = 0;
+            if self.end == 0 {
+                return Ok(Packet::Other);
+            }
+        }
+        let bytes = self
+            .io
+            .rx_buffer()
+            .get(self.offset..self.end)
+            .ok_or(Error::Frame(control::Error::Truncated))?;
+        let (packet, count) = data::split(bytes).map_err(Error::Frame)?;
+        self.offset += count;
+        match packet {
+            Packet::Message(control::Response {
+                id: 0x1805,
+                params: [lo, hi, ..],
+            }) => Err(Error::Disconnected(u16::from_le_bytes([*lo, *hi]))),
+            Packet::Message(control::Response {
+                id: 0x43,
+                params: [vif],
+            }) => Err(Error::ConnectionLost(*vif)),
+            // Channel/survey/RSSI, late scan acknowledgement and TX queue
+            // notifications. SDIO data credits come from Q1, not the TXQ delta.
+            Packet::Message(control::Response {
+                id: 68 | 69 | 79 | 87 | 0x1009 | 0x140b,
+                ..
+            }) => Ok(Packet::Other),
+            _ => Ok(packet),
+        }
+    }
+
+    pub(super) async fn request<const N: usize>(
+        &mut self,
+        id: u16,
+        params: &[u8],
+    ) -> Result<[u8; N], Error<T::Error>> {
+        self.send(id, params).await?;
+        // START_APP can run calibration synchronously before confirming.
+        let polls = if id == 0x40d { 6000 } else { 250 };
+        for _ in 0..polls {
+            match self.next().await? {
+                Packet::Other | Packet::ScanResult(_) => continue,
+                Packet::Message(reply) if reply.id == id + 1 => {
+                    return reply
+                        .params
+                        .try_into()
+                        .map_err(|_| Error::InvalidReply(reply.id, reply.params.len()));
+                }
+                Packet::Message(reply) => {
+                    return Err(Error::Frame(control::Error::UnexpectedId(reply.id)));
+                }
+                // Data can race with key installation or teardown; never deliver it here.
+                Packet::Data(_) if matches!(id, 0x24 | 0x1404 | 0x1803) => continue,
+                Packet::Data(bytes) => return Err(Error::InvalidReply(id, bytes.len())),
+            }
+        }
+        Err(Error::Timeout(id))
+    }
+}

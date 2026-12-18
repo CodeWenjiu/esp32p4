@@ -7,29 +7,35 @@ pub mod sdio;
 use esp_hal::{
     gpio::{Input, InputConfig, Pull},
     peripherals::{
-        FROM_CPU_INTR2, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO35, GPIO54,
-        Peripherals, SDHOST, TIMG0,
+        ADC1, FROM_CPU_INTR2, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO35, GPIO54,
+        Peripherals, RNG, SDHOST, TIMG0,
     },
 };
 
 pub struct Board {
     pub boot: BootButton,
+    pub debug_rx: esp_hal::uart::UartRx<'static, esp_hal::Blocking>,
     pub timg0: TIMG0<'static>,
     pub from_cpu_intr2: FROM_CPU_INTR2<'static>,
     pub wireless: WirelessPins,
+    pub rng: RNG<'static>,
+    pub adc1: ADC1<'static>,
     pub sdhost: SDHOST<'static>,
 }
 
 impl Board {
     /// Installs the UART-DEBUG console and configures BOOT, leaving SDHOST idle.
     pub fn new(p: Peripherals) -> Self {
-        console::init(p.UART0, p.GPIO37, p.GPIO38);
+        let debug_rx = console::init(p.UART0, p.GPIO37, p.GPIO38);
 
         Self {
             boot: BootButton::new(p.GPIO35),
+            debug_rx,
             timg0: p.TIMG0,
             from_cpu_intr2: p.FROM_CPU_INTR2,
             sdhost: p.SDHOST,
+            rng: p.RNG,
+            adc1: p.ADC1,
             wireless: WirelessPins {
                 clk: p.GPIO18,
                 cmd: p.GPIO19,

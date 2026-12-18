@@ -1,4 +1,4 @@
-//! ESPP4-A application updater. No erase-all, arbitrary offsets or provisioning.
+//! ESPP4-A application updater. No erase-all, arbitrary offsets or persistent provisioning.
 
 use std::{
     fs, io,
@@ -24,6 +24,7 @@ use serialport::{SerialPortInfo, SerialPortType};
 mod capture;
 #[cfg(test)]
 mod tests;
+mod wifi;
 
 const MIN_REV: u16 = 300;
 const FLASH: FlashSize = FlashSize::_16Mb;
@@ -63,6 +64,12 @@ struct Args {
     /// Stop on this literal log substring; fail if absent at the capture deadline.
     #[arg(long, requires = "capture_ms", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     expect: Option<String>,
+    /// Probe only: prompt on a TTY and send a volatile WPA2 profile over trusted UART.
+    #[arg(long, requires = "capture_ms")]
+    wifi_ssid: Option<String>,
+    /// Probe only: ask aic8800_boot to reset SDIO and verify the running FullMAC.
+    #[arg(long, requires = "capture_ms", conflicts_with = "wifi_ssid")]
+    reset_sdio: bool,
 }
 
 impl Args {
@@ -71,6 +78,23 @@ impl Args {
             !matches!(self.action, Action::Check) || self.capture_ms.is_none(),
             "check is local only; use flash, probe or monitor with --capture-ms"
         );
+        if self.reset_sdio {
+            ensure!(
+                matches!(self.action, Action::Probe),
+                "--reset-sdio is only valid for probe"
+            );
+            ensure!(
+                self.expect.is_none(),
+                "--reset-sdio has a mandatory completion marker; omit --expect"
+            );
+        }
+        if let Some(ssid) = &self.wifi_ssid {
+            ensure!(
+                matches!(self.action, Action::Probe),
+                "--wifi-ssid is only valid for probe"
+            );
+            ensure!((1..=32).contains(&ssid.len()), "SSID must be 1–32 bytes");
+        }
         ensure!(
             !self.no_monitor || matches!(self.action, Action::Flash),
             "--no-monitor applies only to flash"
@@ -301,6 +325,11 @@ fn main() -> Result<()> {
         );
     }
     let transport = transport(&port, args.baud)?;
+    let profile = if args.reset_sdio {
+        Some(wireless::provision::sdio_reset())
+    } else {
+        args.wifi_ssid.as_deref().map(wifi::prompt).transpose()?
+    };
     progress.log(format_args!(
         "connecting to {port} via ROM, baud {}",
         args.baud
@@ -309,6 +338,14 @@ fn main() -> Result<()> {
     progress.log("connected; checking chip and security");
     preflight(&mut device, &image, &progress)?;
     progress.log("factory partition table verified");
+    let profile = if let Some(frame) = profile {
+        let actual = device.checksum_md5(FACTORY, image.app.size())?;
+        let checked = wifi::verify(frame, image.app.data(), actual)?;
+        progress.log("application matches local ELF");
+        Some(checked)
+    } else {
+        None
+    };
     if matches!(args.action, Action::Flash) {
         progress.log("checking existing application");
         write_app(device.connection(), image.app, &mut progress)
@@ -320,8 +357,18 @@ fn main() -> Result<()> {
     connection.reset()?;
     progress.log("reset complete");
     if let Some((mut parser, duration)) = capture {
+        let mut serial = connection.into_serial();
+        if let Some(profile) = profile {
+            return wifi::run(
+                &mut serial,
+                parser,
+                profile,
+                duration,
+                args.expect.as_deref(),
+            );
+        }
         return capture::run(
-            &mut connection.into_serial(),
+            &mut serial,
             &mut parser,
             duration,
             args.expect.as_deref(),

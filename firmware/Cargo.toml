@@ -16,11 +16,14 @@ doctest = false
 
 [dependencies]
 defmt.workspace = true
+embassy-executor.workspace = true
 esp-bootloader-esp-idf = { version = "0.7", default-features = false, features = ["esp32p4"] }
 esp-hal.workspace = true
 espp4-a.workspace = true
+p4-runtime = { path = "../crates/p4-runtime" }
 
 [dev-dependencies]
-# async_probe supplies its own software-interrupt pender for the raw executor.
-embassy-executor = "0.10"
+zeroize = { version = "1.8", default-features = false }
+wireless.workspace = true
+network = { path = "../crates/network" }
 static_cell = "2"

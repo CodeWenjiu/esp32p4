@@ -1,18 +1,24 @@
 #![forbid(unsafe_code)]
 
 use core::{
-    future::{Future, poll_fn},
+    future::poll_fn,
     pin::pin,
     task::{Context, Poll, Waker},
 };
 use wireless::{
-    aic8800::{Error, Info, init, resume_selected},
+    aic8800::{
+        D40LN, Error, Info, Status, finish_interrupted_transfer, init, read_status, reset_sdio,
+        resume_selected,
+    },
     sdio::{
-        CardId,
+        Card, CardId,
         Command::{self, *},
-        CommandError,
+        CommandError, ProbeError,
     },
 };
+
+mod common;
+use common::ready;
 
 const OCR: u32 = 0x90ff_ff00;
 const CIS_PTR: u32 = 0x1000;
@@ -27,6 +33,9 @@ struct Sim {
     r5_error_at: Option<u32>,
     r5_5000_at: Option<(u32, usize)>,
     corrupt_high_byte: bool,
+    cmd5_fails_after_reset: bool,
+    cis_after_reset: Option<Vec<u8>>,
+    reset_done: bool,
 }
 
 impl Sim {
@@ -42,6 +51,9 @@ impl Sim {
             r5_error_at: None,
             r5_5000_at: None,
             corrupt_high_byte: false,
+            cmd5_fails_after_reset: false,
+            cis_after_reset: None,
+            reset_done: false,
         }
     }
 
@@ -49,6 +61,7 @@ impl Sim {
         match cmd {
             Cmd0 => return Ok(0),
             Cmd3 => return Ok(0x1234_0500),
+            Cmd5 if self.cmd5_fails_after_reset && self.reset_done => return Err(()),
             Cmd5 => return Ok(self.ocr),
             Cmd7 => return Ok(0x700),
             Cmd52 => {}
@@ -71,6 +84,14 @@ impl Sim {
         if write {
             self.writes.push((addr, value));
             self.regs[addr as usize] = value;
+            if addr == 0x06 && value == 0x08 {
+                self.reset_done = true;
+                self.regs[0x02] = 0;
+                self.regs[0x110..=0x111].fill(0);
+                if let Some(cis) = self.cis_after_reset.take() {
+                    self.cis = cis;
+                }
+            }
             return Ok(0x1000);
         }
         let byte = match addr {
@@ -96,12 +117,16 @@ fn active_sim() -> Sim {
 }
 
 fn resume(sim: &mut Sim) -> Result<Info, Error<()>> {
-    let mut future = pin!(resume_selected(async |cmd, arg| sim.handle(cmd, arg)));
-    let mut cx = Context::from_waker(Waker::noop());
-    match future.as_mut().poll(&mut cx) {
-        Poll::Ready(result) => result,
-        Poll::Pending => panic!("resume_selected suspended"),
-    }
+    ready(resume_selected(async |cmd, arg| sim.handle(cmd, arg)))
+}
+
+fn reset(sim: &mut Sim) -> (Result<Info, Error<()>>, Vec<u32>) {
+    let mut delays = Vec::new();
+    let result = ready(reset_sdio(
+        async |cmd, arg| sim.handle(cmd, arg),
+        async |ms: u32| delays.push(ms),
+    ));
+    (result, delays)
 }
 
 fn drive(sim: &mut Sim) -> (Result<Info, Error<()>>, Vec<u32>, usize) {
@@ -134,6 +159,227 @@ fn drive(sim: &mut Sim) -> (Result<Info, Error<()>>, Vec<u32>, usize) {
         }
     };
     (result, delays, pending)
+}
+
+type RecoveryTrace = (Result<(), Error<()>>, Vec<(Command, u32)>, Vec<u32>);
+
+fn finish(responses: &[u32]) -> RecoveryTrace {
+    let mut calls = Vec::new();
+    let mut delays = Vec::new();
+    let mut responses = responses.iter();
+    let result = ready(finish_interrupted_transfer(
+        async |cmd: Command, arg: u32| -> Result<u32, ()> {
+            calls.push((cmd, arg));
+            responses.next().copied().ok_or(())
+        },
+        async |ms: u32| delays.push(ms),
+    ));
+    (result, calls, delays)
+}
+
+#[test]
+fn reads_status_registers_in_f1_order() {
+    let mut calls = Vec::new();
+    let result: Result<Status, CommandError<()>> = ready(read_status(
+        async |cmd: Command, arg: u32| -> Result<u32, ()> {
+            calls.push((cmd, arg));
+            Ok(match arg {
+                0x1000_0200 => 0x1000 | 0x01,
+                0x1000_0600 => 0x1000 | 0x03,
+                0x1000_0800 => 0x1000 | 0x80,
+                _ => panic!("unexpected arg {arg:#x}"),
+            })
+        },
+    ));
+    let status = result.unwrap();
+    assert_eq!(
+        calls,
+        [
+            (Cmd52, 0x1000_0200),
+            (Cmd52, 0x1000_0600),
+            (Cmd52, 0x1000_0800),
+        ]
+    );
+    assert_eq!(
+        status,
+        Status {
+            pending: 0x01,
+            q1: 0x03,
+            misc: 0x80,
+        }
+    );
+    assert!(status.is_soft_irq_pending());
+    assert!(status.has_other_irq());
+    assert_eq!(status.data_credits(), 1);
+}
+
+#[test]
+fn status_r5_error_stops_remaining_reads() {
+    let mut calls = Vec::new();
+    let result: Result<Status, CommandError<()>> = ready(read_status(
+        async |cmd: Command, arg: u32| -> Result<u32, ()> {
+            calls.push((cmd, arg));
+            Ok(match arg {
+                0x1000_0200 => 0x1000,
+                0x1000_0600 => 0x0800,
+                _ => panic!("unexpected arg {arg:#x}"),
+            })
+        },
+    ));
+    assert_eq!(
+        result,
+        Err(CommandError::Status {
+            cmd: Cmd52,
+            arg: 0x1000_0600,
+            response: 0x0800,
+        })
+    );
+    assert_eq!(calls, [(Cmd52, 0x1000_0200), (Cmd52, 0x1000_0600)]);
+}
+
+#[test]
+fn status_host_error_stops_remaining_reads() {
+    let mut calls = Vec::new();
+    let result: Result<Status, CommandError<()>> = ready(read_status(
+        async |cmd: Command, arg: u32| -> Result<u32, ()> {
+            calls.push((cmd, arg));
+            match arg {
+                0x1000_0200 => Ok(0x1000),
+                0x1000_0600 => Err(()),
+                _ => panic!("unexpected arg {arg:#x}"),
+            }
+        },
+    ));
+    assert_eq!(
+        result,
+        Err(CommandError::Host {
+            cmd: Cmd52,
+            arg: 0x1000_0600,
+            source: (),
+        })
+    );
+    assert_eq!(calls, [(Cmd52, 0x1000_0200), (Cmd52, 0x1000_0600)]);
+}
+
+#[test]
+fn status_data_credits_saturate_without_truncating() {
+    for (q1, credits) in [(0_u8, 0_u8), (1, 0), (2, 0), (3, 1), (0x80, 0x7e)] {
+        let status = Status {
+            pending: 0,
+            q1,
+            misc: 0,
+        };
+        assert_eq!(status.data_credits(), credits, "q1={q1:#x}");
+    }
+}
+
+#[test]
+fn status_rx_blocks_decodes_d80n_status_byte() {
+    for (misc, blocks) in [
+        (0x00, Some(0)),
+        (0x2a, Some(42)),
+        (0x70, Some(0x70)),
+        (0x71, Some(1)),
+        (0x76, Some(6)),
+        (0x79, Some(1)),
+        (0x7e, Some(6)),
+        (0x77, None),
+        (0x78, None),
+        (0x7f, None),
+        (0x80, Some(0)),
+        (0x87, Some(7)),
+        (0xf3, Some(3)),
+        (0xff, Some(7)),
+    ] {
+        let status = Status {
+            pending: 0,
+            q1: 0,
+            misc,
+        };
+        assert_eq!(status.rx_blocks(), blocks, "misc={misc:#x}");
+    }
+}
+
+#[test]
+fn status_reports_soft_and_other_interrupt_bits() {
+    for (pending, soft, misc, other) in [
+        (0x00, false, 0x00, false),
+        (0x01, true, 0x80, true),
+        (0xfe, false, 0x7f, false),
+    ] {
+        let status = Status {
+            pending,
+            q1: 0,
+            misc,
+        };
+        assert_eq!(status.is_soft_irq_pending(), soft);
+        assert_eq!(status.has_other_irq(), other);
+    }
+}
+
+#[test]
+fn finish_interrupted_transfer_only_aborts_trn_transfer() {
+    assert_eq!(finish(&[0x1006]), (Ok(()), vec![(Cmd52, 0x0600)], vec![]));
+    assert_eq!(
+        finish(&[0x2006, 0x1000, 0x1002]),
+        (
+            Ok(()),
+            vec![(Cmd52, 0x0600), (Cmd52, 0x8000_0c01), (Cmd52, 0x0600),],
+            vec![1],
+        )
+    );
+}
+
+#[test]
+fn finish_interrupted_transfer_rejects_incomplete_cleanup() {
+    assert_eq!(
+        finish(&[0x2006, 0x1000, 0x2002]),
+        (
+            Err(Error::TransferStillActive(0x2002)),
+            vec![(Cmd52, 0x0600), (Cmd52, 0x8000_0c01), (Cmd52, 0x0600),],
+            vec![1],
+        )
+    );
+    assert_eq!(
+        finish(&[0x2006, 0x1000, 0x1000]),
+        (
+            Err(Error::FunctionNotReady),
+            vec![(Cmd52, 0x0600), (Cmd52, 0x8000_0c01), (Cmd52, 0x0600),],
+            vec![1],
+        )
+    );
+}
+
+#[test]
+fn finish_interrupted_transfer_propagates_r5_errors() {
+    let cases = [
+        (vec![0x0800], vec![(Cmd52, 0x0600)], vec![]),
+        (
+            vec![0x2006, 0x0800],
+            vec![(Cmd52, 0x0600), (Cmd52, 0x8000_0c01)],
+            vec![],
+        ),
+        (
+            vec![0x2006, 0x1000, 0x0800],
+            vec![(Cmd52, 0x0600), (Cmd52, 0x8000_0c01), (Cmd52, 0x0600)],
+            vec![1],
+        ),
+    ];
+    for (responses, calls, delays) in cases {
+        let arg = calls.last().unwrap().1;
+        assert_eq!(
+            finish(&responses),
+            (
+                Err(Error::Command(CommandError::Status {
+                    cmd: Cmd52,
+                    arg,
+                    response: 0x0800,
+                })),
+                calls,
+                delays,
+            )
+        );
+    }
 }
 
 #[test]
@@ -219,6 +465,113 @@ fn resume_retries_first_pointer_r5_5000_only_once() {
     assert!(resume(&mut sim).is_err());
     assert_eq!(sim.reads.iter().filter(|&&addr| addr == 0x0a).count(), 1);
     assert!(sim.writes.is_empty());
+}
+
+#[test]
+fn reset_sdio_resets_once_and_reenumerates_fresh_card() {
+    let mut sim = active_sim();
+    let (result, delays) = reset(&mut sim);
+    let info = result.unwrap();
+    let card = info.enumeration.as_ref().unwrap();
+    assert_eq!((card.rca, card.id), (0x1234, Some(D40LN)));
+    assert_eq!(info.block_size, 0x0200);
+    assert_eq!(
+        sim.writes,
+        [(0x06, 0x08), (0x02, 2), (0x110, 0), (0x111, 2)]
+    );
+    assert_eq!(delays, [10, 1]);
+}
+
+#[test]
+fn stuck_transfer_never_escalates_to_card_reset() {
+    let mut sim = active_sim();
+    let result = ready(reset_sdio(
+        async |cmd, arg| {
+            if cmd == Cmd52 && arg == 0x03 << 9 {
+                return Ok(0x2002);
+            }
+            sim.handle(cmd, arg)
+        },
+        async |_| {},
+    ));
+    assert_eq!(result, Err(Error::TransferStillActive(0x2002)));
+    assert_eq!(sim.writes, [(0x06, 1)]);
+}
+
+#[test]
+fn reset_sdio_rejects_wrong_card_and_block_size_without_writes() {
+    let mut sim = active_sim();
+    sim.cis[4] = 0x86;
+    let (result, delays) = reset(&mut sim);
+    assert_eq!(
+        result,
+        Err(Error::ResumeIdentity(Some(CardId {
+            manufacturer: 0xc8a1,
+            product: 0x9086,
+        })))
+    );
+    assert!(sim.writes.is_empty());
+    assert!(delays.is_empty());
+
+    sim = active_sim();
+    sim.regs[0x111] = 3;
+    let (result, delays) = reset(&mut sim);
+    assert_eq!(result, Err(Error::BlockSizeMismatch(0x0300)));
+    assert!(sim.writes.is_empty());
+    assert!(delays.is_empty());
+}
+
+#[test]
+fn reset_sdio_r5_error_does_not_enumerate() {
+    let mut sim = active_sim();
+    sim.r5_error_at = Some(0x06);
+    let (result, delays) = reset(&mut sim);
+    assert_eq!(
+        result,
+        Err(Error::Command(CommandError::Status {
+            cmd: Cmd52,
+            arg: (1 << 31) | (0x06 << 9) | 0x08,
+            response: 0x0800,
+        }))
+    );
+    assert!(sim.writes.is_empty());
+    assert!(delays.is_empty());
+    assert_eq!(sim.reads.iter().filter(|&&addr| addr == CIS_PTR).count(), 1);
+}
+
+#[test]
+fn reset_sdio_does_not_fall_back_after_cmd5_failure_or_identity_change() {
+    let mut sim = active_sim();
+    sim.cmd5_fails_after_reset = true;
+    let (result, delays) = reset(&mut sim);
+    assert_eq!(
+        result,
+        Err(Error::Probe(ProbeError::Command(CommandError::Host {
+            cmd: Cmd5,
+            arg: 0,
+            source: (),
+        })))
+    );
+    assert_eq!(sim.writes, [(0x06, 0x08)]);
+    assert_eq!(delays, [10, 1]);
+
+    sim = active_sim();
+    sim.cis_after_reset = Some(vec![0x20, 4, 0xa1, 0xc8, 0x86, 0x90]);
+    let (result, delays) = reset(&mut sim);
+    assert_eq!(
+        result,
+        Err(Error::UnsupportedCard(Card {
+            ocr: OCR,
+            functions: 1,
+            rca: 0x1234,
+            id: Some(CardId {
+                manufacturer: 0xc8a1,
+                product: 0x9086,
+            }),
+        }))
+    );
+    assert_eq!(sim.writes, [(0x06, 0x08)]);
+    assert_eq!(delays, [10, 1]);
 }
 
 #[test]
