@@ -1,4 +1,4 @@
-//! Exercise the real ROM transport over a pseudo-terminal, without a board.
+//! Exercise ROM and stub writes over a pseudo-terminal, without a board.
 use std::{
     io::{BufRead, BufReader, Write},
     thread,
@@ -14,16 +14,25 @@ const SPI_ATTACH: u8 = 0x0d;
 const FLASH_MD5: u8 = 0x13;
 const FLASH_BEGIN: u8 = 0x02;
 const FLASH_DATA: u8 = 0x03;
+const FLASH_DEFL_BEGIN: u8 = 0x10;
+const FLASH_DEFL_DATA: u8 = 0x11;
+const FLASH_DEFL_END: u8 = 0x12;
 const BLOCK: usize = 1024;
+const STUB_BLOCK: usize = 0x4000;
+// 16 bytes containing both SLIP escape bytes.
+const BAD_DIGEST: u128 = 0xc0db_c0db_c0db_c0db_c0db_c0db_c0db_c0db;
 
-struct Rom(BufReader<TTYPort>);
+struct Rom {
+    port: BufReader<TTYPort>,
+    stub: bool,
+}
 
 impl Rom {
     fn exchange(&mut self, command: u8, reply: &[u8]) -> Vec<u8> {
         let mut frame = Vec::new();
-        assert_eq!(self.0.read_until(0xc0, &mut frame).unwrap(), 1);
+        assert_eq!(self.port.read_until(0xc0, &mut frame).unwrap(), 1);
         frame.clear();
-        self.0.read_until(0xc0, &mut frame).unwrap();
+        self.port.read_until(0xc0, &mut frame).unwrap();
         assert_eq!(frame.pop(), Some(0xc0));
         let mut bytes = frame.into_iter();
         let mut packet = Vec::new();
@@ -43,16 +52,32 @@ impl Rom {
             packet.len() - 8
         );
 
-        // Empty success or ASCII MD5: neither needs SLIP escaping.
-        let mut response = vec![0xc0, 1, command, (reply.len() + 4) as u8, 0, 0, 0, 0, 0];
+        // Stub responses carry 2 status bytes; ROM carries 4.
+        let status_len = if self.stub { 2 } else { 4 };
+        let mut response = vec![1, command, (reply.len() + status_len) as u8, 0];
+        response.extend_from_slice(&[0; 4]);
         response.extend_from_slice(reply);
-        response.extend_from_slice(&[0, 0, 0, 0, 0xc0]);
-        self.0.get_mut().write_all(&response).unwrap();
+        response.resize(response.len() + status_len, 0);
+        let mut wire = vec![0xc0];
+        for byte in response {
+            match byte {
+                0xc0 => wire.extend([0xdb, 0xdc]),
+                0xdb => wire.extend([0xdb, 0xdd]),
+                _ => wire.push(byte),
+            }
+        }
+        wire.push(0xc0);
+        self.port.get_mut().write_all(&wire).unwrap();
         packet.split_off(8)
     }
 
     fn checksum(&mut self, len: usize, digest: u128) {
-        let body = self.exchange(FLASH_MD5, format!("{digest:032x}").as_bytes());
+        let reply = if self.stub {
+            digest.to_be_bytes().to_vec()
+        } else {
+            format!("{digest:032x}").into_bytes()
+        };
+        let body = self.exchange(FLASH_MD5, &reply);
         assert_eq!(&body[..4], &FACTORY.to_le_bytes());
         assert_eq!(&body[4..8], &(len as u32).to_le_bytes());
     }
@@ -65,7 +90,7 @@ enum Case {
     Corrupt,
 }
 
-fn simulate(case: Case) -> Result<()> {
+fn simulate(case: Case, use_stub: bool) -> Result<()> {
     let (client, mut server) = TTYPort::pair().unwrap();
     server.set_timeout(Duration::from_secs(2)).unwrap();
     let mut connection = Connection::new(
@@ -85,56 +110,96 @@ fn simulate(case: Case) -> Result<()> {
     thread::scope(|scope| {
         let data = &app;
         let peer = scope.spawn(move || {
-            let mut rom = Rom(BufReader::new(server));
+            let mut rom = Rom {
+                port: BufReader::new(server),
+                stub: use_stub,
+            };
             let digest = u128::from_be_bytes(Md5::digest(data).into());
-            rom.exchange(SPI_ATTACH, &[]);
+            let attach = rom.exchange(SPI_ATTACH, &[]);
+            assert_eq!(attach.len(), if use_stub { 4 } else { 8 });
+            assert!(attach.iter().all(|&byte| byte == 0));
             if case == Case::Unchanged {
                 rom.checksum(data.len(), digest);
                 return rom;
             }
-            rom.checksum(data.len(), 0);
-            let begin = rom.exchange(FLASH_BEGIN, &[]);
-            let expected = [24 * 4096, 94, BLOCK as u32, FACTORY, 0];
-            assert_eq!(begin, expected.map(u32::to_le_bytes).as_flattened());
-            for (index, chunk) in data.chunks(BLOCK).enumerate() {
-                let body = rom.exchange(FLASH_DATA, &[]);
-                assert_eq!(&body[4..8], &(index as u32).to_le_bytes());
-                assert_eq!(body.len(), 16 + BLOCK);
-                assert_eq!(&body[16..16 + chunk.len()], chunk);
-                assert!(body[16 + chunk.len()..].iter().all(|&b| b == 0xff));
+            rom.checksum(data.len(), BAD_DIGEST);
+            if use_stub {
+                let begin = rom.exchange(FLASH_DEFL_BEGIN, &[]);
+                assert_eq!(
+                    begin,
+                    [data.len() as u32, 1, STUB_BLOCK as u32, FACTORY]
+                        .map(u32::to_le_bytes)
+                        .as_flattened()
+                );
+                let body = rom.exchange(FLASH_DEFL_DATA, &[]);
+                assert_eq!(&body[4..8], &0u32.to_le_bytes());
+                assert_eq!(&body[8..16], &[0; 8]);
+                let size = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+                assert_eq!(body.len(), 16 + size);
+                assert!(size < data.len());
+                assert_eq!(body[16], 0x78);
+            } else {
+                let begin = rom.exchange(FLASH_BEGIN, &[]);
+                let expected = [24 * 4096, 94, BLOCK as u32, FACTORY, 0];
+                assert_eq!(begin, expected.map(u32::to_le_bytes).as_flattened());
+                for (index, chunk) in data.chunks(BLOCK).enumerate() {
+                    let body = rom.exchange(FLASH_DATA, &[]);
+                    assert_eq!(&body[4..8], &(index as u32).to_le_bytes());
+                    assert_eq!(body.len(), 16 + BLOCK);
+                    assert_eq!(&body[16..16 + chunk.len()], chunk);
+                    assert!(body[16 + chunk.len()..].iter().all(|&b| b == 0xff));
+                }
             }
-            rom.checksum(data.len(), if case == Case::Corrupt { 0 } else { digest });
+            rom.checksum(
+                data.len(),
+                if case == Case::Corrupt {
+                    BAD_DIGEST
+                } else {
+                    digest
+                },
+            );
+            if use_stub && case == Case::Update {
+                let end = rom.exchange(FLASH_DEFL_END, &[]);
+                assert_eq!(end, 1u32.to_le_bytes());
+            }
             rom
         });
         let result = write_app(
             &mut connection,
             Segment::new(FACTORY, &app),
-            &mut Progress(Instant::now()),
+            use_stub,
+            &mut Progress::new(),
         );
-        // Keep the PTY open until the last response is consumed. No FLASH_END
-        // or other command is permitted after the last checksum.
+        // Keep the PTY open until the last response is consumed. No further
+        // end or other command is permitted after the peer finishes.
         let rom = peer.join().unwrap();
-        assert!(rom.0.buffer().is_empty());
-        assert_eq!(rom.0.get_ref().bytes_to_read().unwrap(), 0);
+        assert!(rom.port.buffer().is_empty());
+        assert_eq!(rom.port.get_ref().bytes_to_read().unwrap(), 0);
         result
     })
 }
 
 #[test]
-fn partial_sector_is_verified_without_flash_end() {
-    simulate(Case::Update).unwrap();
+fn partial_sector_is_verified_and_only_stub_is_finalized() {
+    for use_stub in [false, true] {
+        simulate(Case::Update, use_stub).unwrap();
+    }
 }
 
 #[test]
 fn unchanged_application_skips_erase_and_write() {
-    simulate(Case::Unchanged).unwrap();
+    for use_stub in [false, true] {
+        simulate(Case::Unchanged, use_stub).unwrap();
+    }
 }
 
 #[test]
 fn bad_final_checksum_fails_update() {
-    let error = simulate(Case::Corrupt).unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<espflash::Error>(),
-        Some(espflash::Error::VerifyFailed)
-    ));
+    for use_stub in [false, true] {
+        let error = simulate(Case::Corrupt, use_stub).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<espflash::Error>(),
+            Some(espflash::Error::VerifyFailed)
+        ));
+    }
 }

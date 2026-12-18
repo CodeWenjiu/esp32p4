@@ -1,4 +1,4 @@
-//! Explicit, one-shot provisioning on a trusted UART. No credentials in argv or ELF.
+//! Explicit, one-shot provisioning on a trusted UART. No credentials in the ELF.
 use console::Term;
 use espflash::cli::monitor::parser::InputParser;
 use miette::{IntoDiagnostic, Result, ensure};
@@ -24,20 +24,31 @@ pub(super) enum Check {
     Board(Frame),
 }
 
-pub(super) fn prompt(ssid: &str, check: Option<&Check>) -> Result<Frame> {
+fn prompt() -> Result<String> {
     let term = Term::stderr();
     ensure!(
         term.is_term() && io::stdin().is_terminal(),
-        "Wi-Fi provisioning requires an interactive terminal"
+        "Wi-Fi provisioning requires an interactive terminal or --wifi-password"
     );
+    term.write_str("WPA2 passphrase (hidden; use only a trusted UART): ")
+        .into_diagnostic()?;
+    term.read_secure_line().into_diagnostic()
+}
+
+pub(super) fn profile(
+    ssid: &str,
+    password: Option<String>,
+    check: Option<&Check>,
+) -> Result<Frame> {
     if let Some(Check::Board(targets)) = check
         && let Some((http, ntp)) = provision::decode_targets(targets)
     {
         eprintln!("[net] board will query DNS, HTTP {http}:80 and NTP {ntp}:123");
     }
-    term.write_str("WPA2 passphrase (hidden; use only a trusted UART): ")
-        .into_diagnostic()?;
-    let password = Zeroizing::new(term.read_secure_line().into_diagnostic()?);
+    let password = Zeroizing::new(match password {
+        Some(value) => value,
+        None => prompt()?,
+    });
     let mut profile = derive(ssid.as_bytes(), password.as_bytes())?;
     let valid = match check {
         Some(Check::Lan(_)) => provision::enable_net_check(&mut profile),

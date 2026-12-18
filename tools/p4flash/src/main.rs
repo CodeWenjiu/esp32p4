@@ -1,7 +1,8 @@
 //! ESPP4-A application updater. No erase-all, arbitrary offsets or persistent provisioning.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, IsTerminal},
     num::NonZeroU32,
     path::PathBuf,
     time::{Duration, Instant},
@@ -33,6 +34,15 @@ const FLASH: FlashSize = FlashSize::_16Mb;
 const TABLE: u32 = 0x8000;
 const FACTORY: u32 = 0x10000;
 const FACTORY_SIZE: usize = 0xfa0000;
+// Heuristic for UART-DEBUG: the initial stub upload is still at 115200 baud.
+const STUB_THRESHOLD: u32 = 128 * 1024;
+
+#[derive(Clone, Copy, ValueEnum)]
+enum FlashMode {
+    Auto,
+    Rom,
+    Stub,
+}
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Action {
@@ -47,7 +57,7 @@ enum Action {
 }
 
 #[derive(Parser)]
-#[command(about = "ESPP4-A 16 MiB factory app updater (ROM UART, no stub)")]
+#[command(about = "ESPP4-A 16 MiB factory app updater (UART ROM or RAM stub)")]
 struct Args {
     #[arg(value_enum)]
     action: Action,
@@ -57,6 +67,9 @@ struct Args {
     port: Option<String>,
     #[arg(long, env = "ESPFLASH_BAUD", default_value_t = 921600)]
     baud: u32,
+    /// Flash transport (also previewed by check). Probe always uses the ROM.
+    #[arg(long, value_enum, env = "P4FLASH_MODE", default_value = "auto")]
+    flash_mode: FlashMode,
     /// Exit after resetting the board instead of starting the defmt monitor.
     #[arg(long, conflicts_with = "capture_ms")]
     no_monitor: bool,
@@ -66,9 +79,12 @@ struct Args {
     /// Stop on this literal log substring; fail if absent at the capture deadline.
     #[arg(long, requires = "capture_ms", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     expect: Option<String>,
-    /// Probe only: prompt on a TTY and send a volatile WPA2 profile over trusted UART.
+    /// Probe only: send a volatile WPA2 profile over trusted UART.
     #[arg(long, requires = "capture_ms")]
     wifi_ssid: Option<String>,
+    /// WPA2 passphrase (visible in argv and shell history). Omit for a hidden prompt.
+    #[arg(long, requires = "wifi_ssid")]
+    wifi_password: Option<String>,
     /// Linux: check the board's LAN neighbor, ping and UDP/TCP replies for 1–30 rounds.
     #[arg(long, requires = "wifi_ssid", conflicts_with = "expect", value_parser = clap::value_parser!(u8).range(1..=30))]
     net_check: Option<u8>,
@@ -87,6 +103,17 @@ struct Args {
 }
 
 impl Args {
+    fn use_stub(&self, app_size: u32) -> bool {
+        if !matches!(self.action, Action::Flash | Action::Check) {
+            return false;
+        }
+        match self.flash_mode {
+            FlashMode::Auto => app_size >= STUB_THRESHOLD,
+            FlashMode::Rom => false,
+            FlashMode::Stub => true,
+        }
+    }
+
     fn diagnostics(&self) -> Result<Option<wifi::Check>> {
         if self.self_check {
             let targets = wireless::provision::targets(
@@ -130,7 +157,7 @@ impl Args {
 }
 
 // Build espflash's non-exhaustive argument types without exposing its erase,
-// reset, stub or chip overrides to the runner.
+// reset or chip overrides to the runner.
 #[derive(Parser)]
 struct Transport {
     #[command(flatten)]
@@ -221,27 +248,52 @@ fn preflight(device: &mut Flasher, image: &Image<'_>, progress: &Progress) -> Re
     Ok(())
 }
 
-struct Progress(Instant);
+struct Progress {
+    start: Instant,
+    bar: Option<cli::EspflashProgress>,
+}
 
 impl Progress {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            bar: None,
+        }
+    }
+
     fn log(&self, message: impl std::fmt::Display) {
-        eprintln!("[{:>5} ms] {message}", self.0.elapsed().as_millis());
+        eprintln!("[{:>5} ms] {message}", self.start.elapsed().as_millis());
     }
 }
 
 impl ProgressCallbacks for Progress {
     fn init(&mut self, addr: u32, total: usize) {
         self.log(format_args!("writing {total} blocks at {addr:#x}"));
+        if io::stderr().is_terminal() {
+            let mut bar = cli::EspflashProgress::default();
+            bar.init(addr, total);
+            bar.update(0);
+            self.bar = Some(bar);
+        }
     }
     fn update(&mut self, current: usize) {
-        if current.is_multiple_of(128) {
+        if let Some(bar) = &mut self.bar {
+            bar.update(current);
+        } else if current.is_multiple_of(128) {
             self.log(format_args!("{current} blocks written"));
         }
     }
     fn verifying(&mut self) {
-        self.log("verifying application MD5");
+        if let Some(bar) = &mut self.bar {
+            bar.verifying();
+        } else {
+            self.log("verifying application MD5");
+        }
     }
     fn finish(&mut self, skipped: bool) {
+        if let Some(mut bar) = self.bar.take() {
+            bar.finish(skipped);
+        }
         self.log(if skipped {
             "application unchanged"
         } else {
@@ -253,14 +305,17 @@ impl ProgressCallbacks for Progress {
 fn write_app(
     connection: &mut espflash::connection::Connection,
     app: Segment<'_>,
+    use_stub: bool,
     progress: &mut Progress,
 ) -> Result<()> {
-    // ROM only, verify and skip unchanged contents. Do not call finish():
-    // v4.7 sends FLASH_END even after a verified ROM write. Use the hardware
-    // reset directly on success, as in esp-rs/espflash#1119.
-    let mut target = Chip::Esp32p4.flash_target(SpiAttachParams::default(), false, true, true);
+    let mut target = Chip::Esp32p4.flash_target(SpiAttachParams::default(), use_stub, true, true);
     target.begin(connection)?;
     target.write_segment(connection, app, progress)?;
+    // Finalize the stub without rebooting. On ROM, espflash 4.7's FLASH_END
+    // can fail after a verified write (esp-rs/espflash#1119). Reset below instead.
+    if use_stub {
+        target.finish(connection, false)?;
+    }
     Ok(())
 }
 
@@ -283,9 +338,9 @@ fn auto_port(ports: Vec<SerialPortInfo>) -> Result<String> {
     }
 }
 
-fn transport(port: &str, baud: u32) -> Result<Transport> {
+fn transport(port: &str, baud: u32, use_stub: bool) -> Result<Transport> {
     ensure!(baud >= 115200, "baud must be at least 115200");
-    Transport::try_parse_from([
+    let mut transport = Transport::try_parse_from([
         "p4flash",
         "--chip",
         "esp32p4",
@@ -293,18 +348,19 @@ fn transport(port: &str, baud: u32) -> Result<Transport> {
         port,
         "--baud",
         &baud.to_string(),
-        "--no-stub",
         "--non-interactive",
         "--log-format",
         "defmt",
         "--monitor-baud",
         "115200",
     ])
-    .into_diagnostic()
+    .into_diagnostic()?;
+    transport.connect.no_stub = !use_stub;
+    Ok(transport)
 }
 
 fn main() -> Result<()> {
-    let mut progress = Progress(Instant::now());
+    let mut progress = Progress::new();
     let args = Args::parse();
     let diagnostics = args.validate()?;
     if matches!(diagnostics, Some(wifi::Check::Lan(_))) {
@@ -320,7 +376,10 @@ fn main() -> Result<()> {
         image.min_rev / 100,
         image.min_rev % 100
     ));
+    let use_stub = args.use_stub(image.app.size());
+    let loader = if use_stub { "RAM stub" } else { "ROM" };
     if matches!(args.action, Action::Check) {
+        progress.log(format_args!("flash transport: {loader}"));
         return Ok(());
     }
 
@@ -353,17 +412,17 @@ fn main() -> Result<()> {
             io::stdout().lock(),
         );
     }
-    let transport = transport(&port, args.baud)?;
+    let transport = transport(&port, args.baud, use_stub)?;
     let profile = if args.reset_sdio {
         Some(wireless::provision::sdio_reset())
     } else {
         args.wifi_ssid
             .as_deref()
-            .map(|ssid| wifi::prompt(ssid, diagnostics.as_ref()))
+            .map(|ssid| wifi::profile(ssid, args.wifi_password, diagnostics.as_ref()))
             .transpose()?
     };
     progress.log(format_args!(
-        "connecting to {port} via ROM, baud {}",
+        "connecting to {port} via {loader}, baud {}",
         args.baud
     ));
     let mut device = cli::connect(&transport.connect, &Default::default(), false, false)?;
@@ -380,7 +439,7 @@ fn main() -> Result<()> {
     };
     if matches!(args.action, Action::Flash) {
         progress.log("checking existing application");
-        write_app(device.connection(), image.app, &mut progress)
+        write_app(device.connection(), image.app, use_stub, &mut progress)
             .wrap_err("application update failed; not requesting a boot")?;
     }
     progress.log("resetting to normal boot at 115200 baud");

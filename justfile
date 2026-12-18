@@ -8,8 +8,8 @@ ssid_default := env('WIFI_SSID', '')
 host := '-p network -p wireless -p p4flash --target host-tuple'
 
 [private]
-default:
-    @just --list --unsorted
+_default:
+    @just --list
 
 # 编译默认固件或示例：async / sdio / aic / wifi，也接受示例全名
 build app='firmware': (_app 'build' app)
@@ -66,20 +66,18 @@ monitor app='firmware' ms='15000' expect='': (_app 'monitor' app ms expect)
 # 复位并校验芯片和分区，不烧录；可追加采集时长和期望日志
 probe app='firmware' ms='' expect='': (_app 'probe' app ms expect)
 
-# 复位并配网；密码在终端隐藏输入
-wifi ssid=ssid_default ms='30000': (_wifi ssid ms)
+# 复位并配网；省略密码时隐藏输入
+wifi ssid=ssid_default password='' ms='30000': (_wifi ssid password ms)
 
 # 板端自检：网关 ARP/Ping、DNS、HTTP、UDP/NTP，电脑只用串口
-net ssid=ssid_default http='example.com' ntp='time.cloudflare.com' ms='90000':
-    @{{ assert(ssid != '', '请指定网络名称，例如 just net <SSID>，或设置 WIFI_SSID') }}
-    @cargo p4flash probe {{ quote(wifi_elf) }} --wifi-ssid={{ quote(ssid) }} --capture-ms={{ quote(ms) }} --self-check --http-host={{ quote(http) }} --ntp-host={{ quote(ntp) }}
+net ssid=ssid_default password='' http='example.com' ntp='time.cloudflare.com' ms='90000': (_wifi ssid password ms '--self-check' ('--http-host=' + http) ('--ntp-host=' + ntp))
 
 # Linux 同一局域网双向检查：ARP / Ping / UDP / TCP
-lan ssid=ssid_default rounds='5' ms='45000': (_wifi ssid ms rounds)
+lan ssid=ssid_default password='' rounds='5' ms='45000': (_wifi ssid password ms '--net-check' rounds)
 
-_wifi ssid ms rounds='':
+_wifi ssid password ms *options:
     @{{ assert(ssid != '', '请指定网络名称或设置 WIFI_SSID') }}
-    @cargo p4flash probe {{ quote(wifi_elf) }} --wifi-ssid={{ quote(ssid) }} --capture-ms={{ quote(ms) }} {{ if rounds == '' { '' } else { '--net-check=' + quote(rounds) } }}
+    @shift 3; cargo --quiet p4flash probe {{ quote(wifi_elf) }} --wifi-ssid={{ quote(ssid) }} --capture-ms={{ quote(ms) }} {{ if password == '' { '' } else { '--wifi-password=' + quote(password) } }} "$@"
 
 # 复位 P4、重启 SDIO F1 并检查 FullMAC，会中断无线连接
 reset-sdio ms='15000':

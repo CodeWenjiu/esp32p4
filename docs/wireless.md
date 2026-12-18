@@ -94,11 +94,14 @@ just monitor wifi
 
 ### WPA2-PSK/CCMP 配网（实验性）
 
-先用 `just flash wifi` 烧录 `aic8800_boot`，再运行 `just wifi '你的网络名称'`（默认 30000 ms；底层 `cargo p4flash probe <匹配 ELF> --wifi-ssid=… --capture-ms=30000` 会复位 P4、不写 Flash；密码在本机终端隐藏输入，不经参数、环境变量或编译传入）：
+先用 `just flash wifi` 烧录 `aic8800_boot`，再运行 `just wifi '你的网络名称'`（默认 30000 ms；底层 `cargo p4flash probe <匹配 ELF> --wifi-ssid=… --capture-ms=30000` 会复位 P4、不写 Flash；默认在本机终端隐藏输入密码）：
 
 ```sh
 just wifi '你的网络名称'
+just wifi '你的网络名称' '你的密码'
 ```
+
+`just wifi`、`just net` 和 `just lan` 均可在 SSID 后直接传入密码（底层 `--wifi-password=…`），无需交互式终端。**明文参数可能出现在 shell 历史和进程列表中**。省略密码则隐藏输入；若还需指定后续参数，用 `''` 占据密码位置。两种方式均不把密码编入固件。
 
 主机按 SSID（1–32 字节）和口令（8–63 字节）用 PBKDF2-HMAC-SHA1 派生 PMK。核对芯片、分区表、应用 MD5 并收到固件的配网就绪 `defmt` 帧后，才把 SSID 和 PMK 发到 UART0。**PMK 与密码同样敏感，串口没有加密，仅用于可信主机、板卡、引导程序和物理连线。** MD5 只检查镜像一致性，不能认证设备；凭据不写入 Flash，复位后需重新配网。普通 `monitor` 只读。
 
@@ -110,11 +113,12 @@ U02C 的 `MM_KEY_ADD_CFM`（`0x0025`）参数为 2 字节（状态、硬件密�
 
 ### 板端自检（实验性）
 
-先烧录本版 `aic8800_boot`，再用同一 ELF 运行（`just net` 默认 HTTP 目标 `example.com`、NTP 目标 `time.cloudflare.com`、90000 ms；底层为 `cargo p4flash probe <匹配 ELF> --wifi-ssid=… --capture-ms=… --self-check --http-host=… --ntp-host=…`）。`probe` 会复位板卡，密码仍在主机终端隐藏输入。
+先烧录本版 `aic8800_boot`，再用同一 ELF 运行（`just net` 默认 HTTP 目标 `example.com`、NTP 目标 `time.cloudflare.com`、90000 ms；底层为 `cargo p4flash probe <匹配 ELF> --wifi-ssid=… --capture-ms=… --self-check --http-host=… --ntp-host=…`）。`probe` 会复位板卡，密码输入方式同普通配网。
 
 ```sh
 just net '你的网络名称'
-just net '你的网络名称' example.org time.cloudflare.com 120000
+just net '你的网络名称' '你的密码'
+just net '你的网络名称' '' example.org time.cloudflare.com 120000
 ```
 
 - 主机先发 73 字节 `P4S` v1 配网帧（由普通 WPA2 配网帧派生，含 SSID/PMK，信任边界同配网 UART）。板端发出 `SELF: targets ready v1` 后，主机再经同一可信串口发 73 字节 `P4T` v1 帧，只携带两个 DNS 域名（不含凭据）。域名须为含点的 ASCII 名称、各自 1–32 字节，不带协议、路径、端口或 IP 字面量；`--http-host`、`--ntp-host` 只能与 `--self-check` 同用。
@@ -125,11 +129,11 @@ just net '你的网络名称' example.org time.cloudflare.com 120000
 
 ### 局域网检查（实验性）
 
-先烧录本版 `aic8800_boot`，再用同一 ELF 在 Linux 上运行（`just lan` 默认 5 轮、45000 ms，底层给 `probe` 传入 `--wifi-ssid`、`--capture-ms` 和 `--net-check`）。`probe` 会复位板卡，密码在主机终端隐藏输入；主机仅在串口发送含 SSID/PMK 的 `P4N` 配网帧，局域网探测走主机网络接口。
+先烧录本版 `aic8800_boot`，再用同一 ELF 在 Linux 上运行（`just lan` 默认 5 轮、45000 ms，底层给 `probe` 传入 `--wifi-ssid`、`--capture-ms` 和 `--net-check`）。`probe` 会复位板卡，密码输入方式同普通配网；主机仅在串口发送含 SSID/PMK 的 `P4N` 配网帧，局域网探测走主机网络接口。
 
 ```sh
-just lan '你的网络名称' 5
-just lan '你的网络名称' 5 45000
+just lan '你的网络名称' '你的密码' 5
+just lan '你的网络名称' '' 5 45000
 ```
 
 - `--net-check` 保持原用法，取值 1–30 轮，仅运行一个会话，不自动重连；只能与 `probe` 的 `--wifi-ssid`、`--capture-ms` 同用，并与 `--expect`、`--self-check` 互斥。主机依赖系统的 `ip`（iproute2）和 `ping`（iputils）。

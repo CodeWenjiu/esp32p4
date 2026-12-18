@@ -27,7 +27,7 @@ just board-info  # 按需下载并运行独立 espflash CLI
 
 芯片版本低于 v3.0 时不要强制烧录。烧录前先**备份需要保留的固件和数据**。默认流程使用 `p4flash`，仅更新已初始化开发板 `0x10000` 处的 factory 应用，不安装引导程序、不写分区表；它比对现有分区表，但不验证已有引导程序，不支持安全启动、安全下载或 Flash 加密。请确认板子使用兼容引导程序和 16 MiB 的 espflash 默认分区布局。
 
-确认上述条件后，`just run` 会构建主机工具和默认固件，通过 ROM 串口更新应用（默认 921600），再复位并以 115200 监视 UART0、解码 `defmt`。按下、松开 BOOT 应看到 `BOOT: pressed`、`BOOT: released`。
+确认上述条件后，`just run` 会构建主机工具和默认固件，通过串口更新应用（默认 921600），再复位并以 115200 监视 UART0、解码 `defmt`。按下、松开 BOOT 应看到 `BOOT: pressed`、`BOOT: released`。
 
 只有一个 USB 串口且 VID:PID 为 `1a86:7523`（CH340X）时可自动选端口；否则用 `--port` 或 `ESPFLASH_PORT=/dev/ttyUSB0` 指定。传输不稳时用 `ESPFLASH_BAUD=460800` 降速，编译期日志级别用 `DEFMT_LOG=debug` 调整。
 
@@ -48,20 +48,23 @@ just monitor async     # 仅读取串口 15 秒，不主动复位
 just flash wifi        # 烧录 aic8800_boot，不启动监视器
 just wifi '网络名称'   # 复位并配网，终端隐藏输入密码
 just net '网络名称'    # 复位、配网并做板端自检
-just lan '网络名称' 5  # Linux 主机 5 轮局域网检查（原 --net-check）
+just net '网络名称' '密码'  # 直接提供密码，跳过提示
+just lan '网络名称' '' 5  # 隐藏输入密码，Linux 主机做 5 轮局域网检查
 ```
 
-`monitor`、`probe`、`wifi`、`net`、`lan`、`reset-sdio` 不重新构建固件，须使用与板上应用匹配的 ELF 和构建配置。可选设置 `WIFI_SSID` 后直接用 `just wifi`、`just net` 或 `just lan`；不要将密码写入配置。
+`monitor`、`probe`、`wifi`、`net`、`lan`、`reset-sdio` 不重新构建固件，须使用与板上应用匹配的 ELF 和构建配置。可选设置 `WIFI_SSID` 后直接用 `just wifi`、`just net` 或 `just lan`。三者的第二个位置参数均为密码（底层 `p4flash probe --wifi-ssid=… --wifi-password=…`）。明文参数可能留在命令历史和进程列表中；省略密码或用 `''` 占位时仍在终端隐藏输入。不要将密码写入配置。
 
 - `check`：只检查本地 ELF，不打开串口，也不接受采集选项。
 - `probe`：连接并校验芯片、Flash 与分区表，不写 Flash，但会复位设备；默认复位后退出。
 - `flash`：写入并校验应用，随后复位；默认交互监视 UART0，`--no-monitor` 仅烧录和复位。
 - `just run`、`just probe`、`just monitor` 在应用名后接受采集时长（毫秒）和可选日志子串，例如 `just monitor async 5000 'ASYNC: heartbeat'`。指定子串后命中即成功退出，超时未命中则非零退出。普通采集未指定子串时，固件报错不会自动判失败。日志写 stdout，进度写 stderr。
-- `just net <SSID> [http=example.com] [ntp=time.cloudflare.com] [ms=90000]` 做板端自检，底层为 `probe --wifi-ssid … --self-check --http-host … --ntp-host … --capture-ms …`。板端经 DHCP 取得配置后检查网关解析、ICMP、两次 DNS A、HTTP HEAD（TCP 80，2xx/3xx）和 NTP（UDP 123）；主机只使用串口，收到 `SELF: PASS` 才成功。仅显式自检会主动访问指定目标，不开放 42424；普通 `just wifi` 不变。见[板端自检](docs/wireless.md#板端自检实验性)。
-- Linux 上的 `--net-check 1..30` 仍保留，由 `just lan <SSID> [rounds=5] [ms=45000]` 封装调用：底层为 `probe --wifi-ssid … --capture-ms … --net-check=<rounds>`，依赖主机 `ip`/`ping`，仅此模式短时开放板端 UDP/TCP 42424，仅限可信局域网。见[局域网检查](docs/wireless.md#局域网检查实验性)。
+- `just net <SSID> [password] [http=example.com] [ntp=time.cloudflare.com] [ms=90000]` 做板端自检，底层为 `probe --wifi-ssid … --self-check --http-host … --ntp-host … --capture-ms …`。板端经 DHCP 取得配置后检查网关解析、ICMP、两次 DNS A、HTTP HEAD（TCP 80，2xx/3xx）和 NTP（UDP 123）；主机只使用串口，收到 `SELF: PASS` 才成功。仅显式自检会主动访问指定目标，不开放 42424；普通 `just wifi` 不变。见[板端自检](docs/wireless.md#板端自检实验性)。
+- Linux 上的 `--net-check 1..30` 仍保留，由 `just lan <SSID> [password] [rounds=5] [ms=45000]` 封装调用：底层为 `probe --wifi-ssid … --capture-ms … --net-check=<rounds>`，依赖主机 `ip`/`ping`，仅此模式短时开放板端 UDP/TCP 42424，仅限可信局域网。见[局域网检查](docs/wireless.md#局域网检查实验性)。
 - `monitor <ELF>` 必须指定 `--capture-ms`，仅在 115200 监听，不主动复位或写入；打开串口可能引起控制线跳变。
 
-各阶段（连接、核对芯片与分区表、写入、校验、复位）输出毫秒累计耗时，从工具启动起算，不含 Cargo 构建时间。`p4flash` 复用 espflash 库的 ROM 传输和 `defmt` 监视器；这块 P4 上 `espflash` 4.7.0 曾在 `--no-stub` 写入校验通过后报 `FlashEnd`，`p4flash` 校验成功后直接硬件复位，不发 `FLASH_END`（[上游修复](https://github.com/esp-rs/espflash/pull/1119)）。该流程已在 ESP32-P4 v3.2 通过 `p4flash` 烧录 `async_probe` 和 `sdio_probe` 验证。单独 `espflash` 不读取 Cargo `[env]`；`espflash --skip-update-check list-ports` 可只检查串口枚举。
+`flash` 默认按 **factory 应用镜像大小** 自动选择传输方式，不计 ELF 调试符号。小于 128 KiB 走 ROM（1 KiB 块），其余使用 espflash 的 RAM stub（16 KiB 块，压缩后更小时采用压缩）。stub 每次连接都要先上传到 RAM，并不写入 Flash；128 KiB 是经验阈值，不是实测的最优分界。`just elf wifi` 可离线预览；需要对比或回退时，用 `P4FLASH_MODE=rom` 或 `P4FLASH_MODE=stub`，也可直接给 `p4flash` 传 `--flash-mode auto|rom|stub`。`probe` 始终走 ROM，`monitor` 不启动下载器。
+
+各阶段输出毫秒累计耗时，从工具启动起算，不含 Cargo 构建时间。实际写入时终端进度条显示已写块数、总块数和校验状态；重定向 stderr 时只输出分行日志。镜像相同则显示 `application unchanged`，不启动进度条。两条路径都保留分区检查、未变化跳过、写后 MD5 校验和硬件复位。stub 写入完成后发送不重启的 `FLASH_DEFL_END`；ROM 路径不发 `FLASH_END`，避免这块 P4 上 `espflash` 4.7.0 校验通过后报 `FlashEnd` 的问题（[上游修复](https://github.com/esp-rs/espflash/pull/1119)）。ROM 路径已在 ESP32-P4 v3.2 上烧录 `async_probe` 和 `sdio_probe` 验证。单独 `espflash` 不读取 Cargo `[env]`；`espflash --skip-update-check list-ports` 可只检查串口枚举。
 
 ## 工作区与工程边界
 

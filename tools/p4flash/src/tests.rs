@@ -25,15 +25,46 @@ fn non_usb_port(name: &str) -> SerialPortInfo {
 mod rom;
 
 #[test]
-fn transport_uses_p4_rom_and_uart_monitor() {
-    let args = transport("test-port", 921_600).unwrap();
-    assert_eq!(args.connect.chip, Some(Chip::Esp32p4));
-    assert_eq!(args.connect.port.as_deref(), Some("test-port"));
-    assert_eq!(args.connect.baud, Some(921_600));
-    assert!(args.connect.no_stub && args.connect.non_interactive);
-    assert_eq!(args.monitor.monitor_baud, 115_200);
-    assert!(transport("test-port", 115_200).is_ok());
-    assert!(transport("test-port", 0).is_err());
+fn flash_mode_uses_app_size_and_never_loads_a_stub_for_probe_or_monitor() {
+    let args = |action: &str, mode: &str| {
+        Args::try_parse_from(["p4flash", action, "app.elf", "--flash-mode", mode]).unwrap()
+    };
+    for action in ["flash", "check"] {
+        let auto = args(action, "auto");
+        assert!(!auto.use_stub(95_696));
+        assert!(!auto.use_stub(STUB_THRESHOLD - 1));
+        assert!(auto.use_stub(STUB_THRESHOLD));
+        assert!(auto.use_stub(507_984));
+        assert!(!args(action, "rom").use_stub(507_984));
+        assert!(args(action, "stub").use_stub(95_696));
+    }
+    assert!(!args("probe", "stub").use_stub(507_984));
+    let monitor = Args::try_parse_from([
+        "p4flash",
+        "monitor",
+        "app.elf",
+        "--flash-mode",
+        "stub",
+        "--capture-ms",
+        "1000",
+    ])
+    .unwrap();
+    assert!(!monitor.use_stub(507_984));
+}
+
+#[test]
+fn transport_uses_selected_loader_and_uart_monitor() {
+    for use_stub in [false, true] {
+        let args = transport("test-port", 921_600, use_stub).unwrap();
+        assert_eq!(args.connect.chip, Some(Chip::Esp32p4));
+        assert_eq!(args.connect.port.as_deref(), Some("test-port"));
+        assert_eq!(args.connect.baud, Some(921_600));
+        assert_eq!(args.connect.no_stub, !use_stub);
+        assert!(args.connect.non_interactive);
+        assert_eq!(args.monitor.monitor_baud, 115_200);
+        assert!(transport("test-port", 115_200, use_stub).is_ok());
+        assert!(transport("test-port", 0, use_stub).is_err());
+    }
 }
 
 #[test]
@@ -169,6 +200,93 @@ fn wifi_only_on_explicit_bounded_probe() {
         .unwrap();
         assert!(args.validate().is_err());
     }
+}
+
+#[test]
+fn wifi_password_requires_ssid_and_probe_capture() {
+    let base = ["p4flash", "probe", "app.elf", "--capture-ms", "5000"];
+    assert!(
+        Args::try_parse_from(
+            base.into_iter()
+                .chain(["--wifi-password", "fictional-pass"])
+        )
+        .is_err()
+    );
+    assert!(
+        Args::try_parse_from(base.into_iter().chain([
+            "--wifi-ssid",
+            "Test",
+            "--wifi-password",
+            "fictional-pass"
+        ]))
+        .is_ok_and(|args| args.validate().is_ok())
+    );
+    for action in ["monitor", "flash", "check"] {
+        let args = Args::try_parse_from([
+            "p4flash",
+            action,
+            "app.elf",
+            "--capture-ms",
+            "5000",
+            "--wifi-ssid",
+            "Test",
+            "--wifi-password",
+            "fictional-pass",
+        ])
+        .unwrap();
+        assert!(args.validate().is_err());
+    }
+}
+
+#[test]
+fn wifi_password_argument_accepts_special_characters_non_interactively() {
+    const PASSWORD: &str = "fict@pss w0rd!#%&'*+-./:=?[]^_`{|}~\"";
+    let args = Args::try_parse_from([
+        "p4flash",
+        "probe",
+        "app.elf",
+        "--capture-ms",
+        "5000",
+        "--wifi-ssid",
+        "Test",
+        "--wifi-password",
+        PASSWORD,
+    ])
+    .unwrap();
+    assert_eq!(args.wifi_password.as_deref(), Some(PASSWORD));
+    assert!(args.validate().is_ok());
+    let frame = wifi::profile("Test", args.wifi_password, None).unwrap();
+    let (ssid, _) = wireless::provision::decode(&frame).unwrap();
+    assert_eq!(ssid, b"Test");
+    assert_eq!(&frame[..4], b"P4W\x01");
+}
+
+#[test]
+fn wifi_profile_selects_expected_frame_markers() {
+    let ordinary = wifi::profile("Test", Some("fictional-pass".into()), None).unwrap();
+    let targets = wireless::provision::targets("example.test", "ntp.test").unwrap();
+    let board = wifi::profile(
+        "Test",
+        Some("fictional-pass".into()),
+        Some(&wifi::Check::Board(targets)),
+    )
+    .unwrap();
+    let lan = wifi::profile(
+        "Test",
+        Some("fictional-pass".into()),
+        Some(&wifi::Check::Lan(2)),
+    )
+    .unwrap();
+    assert_eq!(&ordinary[..4], b"P4W\x01");
+    assert_eq!(&board[..4], b"P4S\x01");
+    assert_eq!(&lan[..4], b"P4N\x01");
+    assert!(wireless::provision::is_self_check(&board));
+    assert!(wireless::provision::is_net_check(&lan));
+    assert!(!wireless::provision::is_self_check(&ordinary));
+    assert!(!wireless::provision::is_net_check(&ordinary));
+    let decoded = wireless::provision::decode(&ordinary).unwrap();
+    assert_eq!(wireless::provision::decode(&board).unwrap(), decoded);
+    assert_eq!(wireless::provision::decode(&lan).unwrap(), decoded);
 }
 
 #[test]
