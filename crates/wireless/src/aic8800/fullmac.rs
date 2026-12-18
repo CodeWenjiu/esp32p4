@@ -21,11 +21,24 @@ pub trait Transport {
     fn wait_ms(&mut self, ms: u32) -> impl Future<Output = ()>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionStage {
+    Attach,
+    AfterManagementReset,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error<E> {
     Transport(E),
+    /// Warm attach failed before the first request. Counts exclude the failed aggregate.
+    Drain {
+        stale_rx: u8,
+        stale_bytes: usize,
+        source: E,
+    },
     Frame(control::Error),
     Timeout(u16),
+    VersionTimeout(VersionStage),
     InvalidReply(u16, usize),
     Rejected(u16, u16),
     Disconnected(u16),
@@ -56,40 +69,54 @@ pub struct Info {
     pub stale_bytes: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Loading,
+    Attaching,
+    Ready,
+    Claimed,
+}
+
 /// Only returned once the running MAC has answered MM_VERSION. Receive and
 /// transmit buffers are independent: an indication can follow its CFM in the
 /// same transfer, and may still be pending when the next request is sent.
 pub struct Radio<T> {
     pub(super) io: T,
     pub(super) mac: [u8; 6],
-    pub(super) claimed: bool,
-
+    phase: Phase,
     offset: usize,
     end: usize,
 }
 
 impl<T: Transport> Radio<T> {
-    fn new(io: T) -> Self {
+    fn new(io: T, phase: Phase) -> Self {
         Self {
             io,
             mac: [0; 6],
-            claimed: false,
+            phase,
 
             offset: 0,
             end: 0,
         }
     }
 
+    pub(super) fn claim(&mut self) -> Result<(), Error<T::Error>> {
+        if self.phase != Phase::Ready {
+            return Err(Error::SessionClosed);
+        }
+        self.phase = Phase::Claimed;
+        Ok(())
+    }
+
     /// A nonempty credit counter is only a hint. Probe a running MAC without
     /// issuing any ROM command or attempting an upload on failure.
     pub async fn attach(io: T) -> Result<(Self, Info), Error<T::Error>> {
-        let mut radio = Self::new(io);
+        let mut radio = Self::new(io, Phase::Attaching);
         let (stale_rx, stale_bytes) = radio.drain_previous_session().await?;
-        radio.version().await?;
+        radio.version(VersionStage::Attach).await?;
         let mut info = radio.management(None).await?;
         info.stale_rx = stale_rx;
         info.stale_bytes = stale_bytes;
-        radio.mac = info.mac;
         Ok((radio, info))
     }
 
@@ -112,7 +139,11 @@ impl<T: Transport> Radio<T> {
         let mut bytes = 0;
         let mut idle = false;
         loop {
-            let len = self.io.receive().await.map_err(Error::Transport)?;
+            let len = self.io.receive().await.map_err(|source| Error::Drain {
+                stale_rx: discarded,
+                stale_bytes: bytes,
+                source,
+            })?;
             if len > self.io.rx_buffer().len() {
                 return Err(Error::Frame(control::Error::Truncated));
             }
@@ -139,15 +170,17 @@ impl<T: Transport> Radio<T> {
         images: U02c<'_>,
         report: impl FnMut(Stage),
     ) -> Result<(Self, Info), Error<T::Error>> {
-        let mut radio = Self::new(io);
+        let mut radio = Self::new(io, Phase::Loading);
         let boot_status = radio.load(identity, images, report).await?;
         let info = radio.management(Some(boot_status)).await?;
-        radio.mac = info.mac;
         Ok((radio, info))
     }
 
-    async fn version(&mut self) -> Result<[u8; 28], Error<T::Error>> {
-        let version = self.request::<28>(4, &[]).await?;
+    async fn version(&mut self, stage: VersionStage) -> Result<[u8; 28], Error<T::Error>> {
+        let version = self.request::<28>(4, &[]).await.map_err(|err| match err {
+            Error::Timeout(_) => Error::VersionTimeout(stage),
+            other => other,
+        })?;
         if version[26] == 0 || version[..4] == [0; 4] {
             return Err(Error::InvalidReply(5, version.len()));
         }
@@ -168,8 +201,10 @@ impl<T: Transport> Radio<T> {
             return Err(Error::InvalidMac(mac));
         }
         self.request::<0>(0, &[]).await?;
-        let version = self.version().await?;
+        let version = self.version(VersionStage::AfterManagementReset).await?;
         let words = version.as_chunks::<4>().0;
+        self.mac = mac;
+        self.phase = Phase::Ready;
         Ok(Info {
             mac,
             lmac: u32::from_le_bytes(words[0]),
@@ -210,6 +245,9 @@ impl<T: Transport> Radio<T> {
         let (packet, count) = data::split(bytes).map_err(Error::Frame)?;
         self.offset += count;
         match packet {
+            // The old VIF can still receive after the idle samples, even in
+            // the same aggregate as a confirmation. No new VIF exists yet.
+            Packet::Data(_) if self.phase == Phase::Attaching => Ok(Packet::Other),
             Packet::Message(control::Response {
                 id: 0x1805,
                 params: [lo, hi, ..],

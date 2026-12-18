@@ -4,7 +4,10 @@
 
 use espp4_a::{
     Board, BootButton,
-    sdio::{Progress, WirelessHost, link::Event},
+    sdio::{
+        Progress, WirelessHost,
+        link::{Event, Speed},
+    },
 };
 use firmware::runtime;
 
@@ -27,7 +30,10 @@ fn main() -> ! {
 async fn probe(mut host: WirelessHost, timers: runtime::Timers, mut button: BootButton) {
     let (mut delay, timeout) = timers.into_one_shots();
     defmt::info!("AIC: async SDIO slot 1, 400 kHz, 1-bit");
-    let mut device = match host.init_aic8800(&mut delay, timeout, progress).await {
+    let mut device = match host
+        .init_aic8800(&mut delay, timeout, Speed::High, progress)
+        .await
+    {
         Ok(device) => device,
         Err(err) => {
             defmt::error!("AIC: {}", defmt::Debug2Format(&err));

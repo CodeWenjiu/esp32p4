@@ -7,8 +7,8 @@ use core::{
 };
 use wireless::{
     aic8800::{
-        D40LN, Error, Info, Status, finish_interrupted_transfer, init, read_status, reset_sdio,
-        resume_selected,
+        D40LN, Error, Info, Status, finish_interrupted_transfer, init, read_status, reset_function,
+        reset_sdio, resume_selected,
     },
     sdio::{
         Card, CardId,
@@ -124,6 +124,18 @@ fn reset(sim: &mut Sim) -> (Result<Info, Error<()>>, Vec<u32>) {
     let mut delays = Vec::new();
     let result = ready(reset_sdio(
         async |cmd, arg| sim.handle(cmd, arg),
+        async |ms: u32| delays.push(ms),
+    ));
+    (result, delays)
+}
+
+fn reset_f1(sim: &mut Sim) -> (Result<Info, Error<()>>, Vec<u32>) {
+    let mut delays = Vec::new();
+    let result = ready(reset_function(
+        async |cmd, arg| {
+            assert_eq!(cmd, Cmd52);
+            sim.handle(cmd, arg)
+        },
         async |ms: u32| delays.push(ms),
     ));
     (result, delays)
@@ -278,6 +290,7 @@ fn status_rx_blocks_decodes_d80n_status_byte() {
     for (misc, blocks) in [
         (0x00, Some(0)),
         (0x2a, Some(42)),
+        (0x34, Some(52)),
         (0x70, Some(0x70)),
         (0x71, Some(1)),
         (0x76, Some(6)),
@@ -587,6 +600,97 @@ fn reset_sdio_does_not_fall_back_after_cmd5_failure_or_identity_change() {
     );
     assert_eq!(sim.writes, [(0x06, 0x08)]);
     assert_eq!(delays, [10, 1]);
+}
+
+#[test]
+fn reset_function_restarts_f1_without_reselection() {
+    let mut sim = active_sim();
+    sim.regs[0x02] = 0x83;
+    let (result, delays) = reset_f1(&mut sim);
+    assert_eq!(
+        result,
+        Ok(Info {
+            enumeration: None,
+            block_size: 0x0200,
+        })
+    );
+    assert_eq!(
+        sim.writes,
+        [(0x02, 0x81), (0x02, 0x83), (0x110, 0), (0x111, 2)]
+    );
+    assert_eq!(delays, [2]);
+}
+
+#[test]
+fn reset_function_finishes_transfer_before_disabling_f1() {
+    let mut sim = active_sim();
+    let mut ready_reads = 0;
+    let mut delays = Vec::new();
+    let result = ready(reset_function(
+        async |cmd, arg| {
+            assert_eq!(cmd, Cmd52);
+            if arg == 0x03 << 9 {
+                ready_reads += 1;
+                if ready_reads == 2 {
+                    return Ok(0x2002);
+                }
+            }
+            sim.handle(cmd, arg)
+        },
+        async |ms: u32| delays.push(ms),
+    ));
+    assert_eq!(
+        result,
+        Ok(Info {
+            enumeration: None,
+            block_size: 0x0200,
+        })
+    );
+    assert_eq!(
+        sim.writes,
+        [(0x06, 1), (0x02, 1), (0x02, 3), (0x110, 0), (0x111, 2)]
+    );
+    assert_eq!(delays, [1, 2]);
+}
+
+#[test]
+fn reset_function_rejects_wrong_card_without_writes() {
+    let mut sim = active_sim();
+    sim.cis[4] = 0x86;
+    let (result, delays) = reset_f1(&mut sim);
+    assert_eq!(
+        result,
+        Err(Error::ResumeIdentity(Some(CardId {
+            manufacturer: 0xc8a1,
+            product: 0x9086,
+        })))
+    );
+    assert!(sim.writes.is_empty());
+    assert!(delays.is_empty());
+}
+
+#[test]
+fn reset_function_stops_when_disable_write_does_not_take_effect() {
+    let mut sim = active_sim();
+    let mut attempted = Vec::new();
+    let mut delays = Vec::new();
+    let result = ready(reset_function(
+        async |cmd, arg| {
+            assert_eq!(cmd, Cmd52);
+            let write = arg >> 31 != 0;
+            let addr = (arg >> 9) & 0x1ffff;
+            if write && addr == 0x02 && (arg as u8) & 2 == 0 {
+                attempted.push((addr, arg as u8));
+                return Ok(0x1000);
+            }
+            sim.handle(cmd, arg)
+        },
+        async |ms: u32| delays.push(ms),
+    ));
+    assert_eq!(result, Err(Error::FunctionStillEnabled(0x03)));
+    assert_eq!(attempted, [(0x02, 1)]);
+    assert!(sim.writes.is_empty());
+    assert_eq!(delays, [2]);
 }
 
 #[test]

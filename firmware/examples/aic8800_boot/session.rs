@@ -16,8 +16,15 @@ const BACKOFF_MS: [u32; 5] = [1000, 2000, 4000, 8000, 16000];
 
 /// No target means scan only. A provisioned target never falls back to open.
 pub enum Target<'a> {
-    Open { ssid: &'static [u8], bssid: [u8; 6] },
-    Wpa2 { ssid: &'a [u8], pmk: &'a [u8; 32] },
+    Open {
+        ssid: &'static [u8],
+        bssid: [u8; 6],
+    },
+    Wpa2 {
+        ssid: &'a [u8],
+        pmk: &'a [u8; 32],
+        mode: ipv4::Mode<'a>,
+    },
 }
 
 impl Target<'_> {
@@ -58,7 +65,7 @@ impl Target<'_> {
         storage: &mut network::Buffers,
     ) -> Option<(ipv4::Exit, bool)> {
         let mut snonce = Zeroizing::new([0; 32]);
-        let Some(seed) = input.session_random(&mut snonce) else {
+        let Some((seed, cookie)) = input.session_random(&mut snonce) else {
             defmt::error!("AIC: TRNG unavailable");
             return None;
         };
@@ -86,7 +93,11 @@ impl Target<'_> {
         if matches!(self, Self::Wpa2 { .. }) {
             defmt::info!("AIC: WPA2 keys installed, controlled port open");
         }
-        Some(ipv4::run(link, seed, storage).await)
+        let mode = match *self {
+            Self::Wpa2 { mode, .. } => mode,
+            Self::Open { .. } => ipv4::Mode::Normal,
+        };
+        Some(ipv4::run(link, seed, storage, mode, cookie).await)
     }
 }
 
@@ -190,7 +201,14 @@ pub async fn run(
             defmt::warn!("AIC: no matching AP with requested security");
             None
         };
-        if !matches!(target, Target::Wpa2 { .. }) {
+        // A diagnostic run measures a single association, never a replacement link.
+        if !matches!(
+            target,
+            Target::Wpa2 {
+                mode: ipv4::Mode::Normal,
+                ..
+            }
+        ) {
             return ended;
         }
         let Some(&delay_ms) = BACKOFF_MS.get(retries) else {

@@ -16,7 +16,7 @@ use wireless::{
     aic8800::{
         boot::{ImageError, Stage, U02c},
         control::{Error as FrameError, Identity},
-        fullmac::{Error, Info, Radio, Transport},
+        fullmac::{Error, Info, Radio, Transport, VersionStage},
         sta::{AccessPoint, Association, DataTransport, Station},
     },
     station::State as StationState,
@@ -99,6 +99,7 @@ struct State {
     calib_flags: u32,
     fail_upload: Option<(u32, u32)>,
     fail_send: bool,
+    fail_receive: bool,
     credits: u8,
     scan_results: Vec<Vec<u8>>,
     domain: Option<Vec<u8>>,
@@ -118,6 +119,9 @@ struct State {
     starts: Vec<(u32, u32)>,
     delays: Vec<u32>,
     zero_lmac_version_after_reset: bool,
+    drop_version_reply: Option<usize>,
+    version_tail: Option<Vec<u8>>,
+    before_reply: Option<(u16, Vec<u8>)>,
     scan_noise: bool,
     replies: VecDeque<Vec<u8>>,
 }
@@ -133,6 +137,7 @@ impl State {
             calib_flags: 0,
             fail_upload: None,
             fail_send: false,
+            fail_receive: false,
             credits: 4,
             scan_results: Vec::new(),
             domain: None,
@@ -152,6 +157,9 @@ impl State {
             starts: Vec::new(),
             delays: Vec::new(),
             zero_lmac_version_after_reset: false,
+            drop_version_reply: None,
+            version_tail: None,
+            before_reply: None,
             scan_noise: false,
             replies: VecDeque::new(),
         }
@@ -367,6 +375,10 @@ impl Sim {
                 {
                     reply[..4].fill(0);
                 }
+                let query = state.requests.iter().filter(|&&id| id == 4).count() - 1;
+                if state.drop_version_reply == Some(query) {
+                    return Ok(());
+                }
                 reply
             }
             6 => {
@@ -391,13 +403,24 @@ impl Sim {
             }
             _ => panic!("unexpected request id {id:#x}"),
         };
-        let reply = response(id, &reply);
+        if let Some((_, frame)) = state.before_reply.take_if(|(request, _)| *request == id) {
+            state.replies.push_back(frame);
+        }
+        let mut reply = response(id, &reply);
+        if id == 4
+            && let Some(tail) = state.version_tail.take()
+        {
+            reply.extend(tail);
+        }
         state.replies.push_back(reply);
         Ok(())
     }
 
     fn receive_now(&mut self) -> Result<usize, ()> {
         let mut state = self.state.borrow_mut();
+        if state.replies.is_empty() && core::mem::take(&mut state.fail_receive) {
+            return Err(());
+        }
         self.rx = state.replies.pop_front().unwrap_or_default();
         Ok(self.rx.len())
     }
@@ -473,6 +496,13 @@ fn assert_no_ir(params: &[u8]) {
         assert_eq!(u16::from_le_bytes([chan[0], chan[1]]), 2412 + 5 * i as u16);
         assert_eq!(chan[3], 1, "CHAN_NO_IR at channel {}", i + 1);
     }
+}
+
+fn data_frame() -> Vec<u8> {
+    let mut frame = vec![0u8; 60 + 114usize.next_multiple_of(4)];
+    frame[..2].copy_from_slice(&114u16.to_le_bytes());
+    frame[2] = 0x01;
+    frame
 }
 
 fn eapol_frame(eapol: &[u8]) -> Vec<u8> {
@@ -623,6 +653,100 @@ fn warm_attach_requires_a_version_and_never_uploads() {
 }
 
 #[test]
+fn attach_ignores_data_tail_after_first_version_confirmation() {
+    let state = Rc::new(RefCell::new(State::new()));
+    state.borrow_mut().version_tail = Some(data_frame());
+    let (_, info) = ready_now(Radio::attach(Sim::new(state.clone()))).unwrap();
+    assert_eq!(info.lmac, LMAC);
+    assert_eq!(state.borrow().requests, [4, 0x7b, 0x73, 0, 4]);
+}
+
+#[test]
+fn attach_ignores_late_data_while_waiting_for_management_confirmations() {
+    for id in [4, 0x7b, 0x73, 0] {
+        let state = Rc::new(RefCell::new(State::new()));
+        state.borrow_mut().before_reply = Some((id, data_frame()));
+        let (_, info) = ready_now(Radio::attach(Sim::new(state.clone()))).unwrap();
+        assert_eq!(info.lmac, LMAC);
+        assert_eq!(state.borrow().requests, [4, 0x7b, 0x73, 0, 4]);
+    }
+}
+
+#[test]
+fn attach_does_not_extend_the_reply_budget_or_accept_truncated_data() {
+    for (frame, expected) in [
+        (data_frame().repeat(250), Error::Timeout(0x7b)),
+        (
+            data_frame()[..60].to_vec(),
+            Error::Frame(FrameError::InvalidLength(114)),
+        ),
+    ] {
+        let state = Rc::new(RefCell::new(State::new()));
+        state.borrow_mut().before_reply = Some((0x7b, frame));
+        assert_eq!(
+            ready_now(Radio::attach(Sim::new(state.clone()))).err(),
+            Some(expected)
+        );
+        assert_eq!(state.borrow().requests, [4, 0x7b]);
+    }
+}
+
+#[test]
+fn data_is_not_silently_dropped_during_cold_boot_or_after_attach() {
+    let state = Rc::new(RefCell::new(State::new()));
+    state.borrow_mut().before_reply = Some((0x7b, data_frame()));
+    assert_eq!(
+        ready_now(Radio::boot(Sim::new(state), IDENTITY, images(), |_| {})).err(),
+        Some(Error::InvalidReply(0x7b, 174))
+    );
+    let state = open_state();
+    let (mut radio, _) = ready_now(Radio::attach(Sim::new(state.clone()))).unwrap();
+    state.borrow_mut().before_reply = Some((0x1400, data_frame()));
+    assert_eq!(
+        ready_now(radio.scan(|_| {})).err(),
+        Some(Error::InvalidReply(0x1400, 174))
+    );
+}
+
+#[test]
+fn attach_rejects_wrong_confirmation_length() {
+    for len in [1usize, 3] {
+        let state = Rc::new(RefCell::new(State::new()));
+        state.borrow_mut().before_reply = Some((0x7b, response(0x7b, &vec![0; len])));
+        assert_eq!(
+            ready_now(Radio::attach(Sim::new(state.clone()))).err(),
+            Some(Error::InvalidReply(0x7c, len))
+        );
+        assert_eq!(state.borrow().requests, [4, 0x7b]);
+    }
+}
+
+#[test]
+fn attach_times_out_waiting_for_first_version() {
+    let state = Rc::new(RefCell::new(State::new()));
+    state.borrow_mut().drop_version_reply = Some(0);
+    assert_eq!(
+        ready_now(Radio::attach(Sim::new(state.clone()))).err(),
+        Some(Error::VersionTimeout(VersionStage::Attach))
+    );
+    let state = state.borrow();
+    assert_eq!(state.requests, [4]);
+    assert!(state.uploads.is_empty());
+    assert!(state.starts.is_empty());
+}
+
+#[test]
+fn attach_times_out_waiting_for_version_after_management_reset() {
+    let state = Rc::new(RefCell::new(State::new()));
+    state.borrow_mut().drop_version_reply = Some(1);
+    assert_eq!(
+        ready_now(Radio::attach(Sim::new(state.clone()))).err(),
+        Some(Error::VersionTimeout(VersionStage::AfterManagementReset))
+    );
+    assert_eq!(state.borrow().requests, [4, 0x7b, 0x73, 0, 4]);
+}
+
+#[test]
 fn warm_attach_discards_stale_scan_and_version() {
     let state = Rc::new(RefCell::new(State::new()));
     let mut stale_scan = message(0x1009, &[]);
@@ -663,6 +787,22 @@ fn attach_rejects_zero_lmac_version_after_reset_without_uploads() {
     assert_eq!(state.requests, [4, 0x7b, 0x73, 0, 4]);
     assert!(state.uploads.is_empty());
     assert!(state.starts.is_empty());
+}
+
+#[test]
+fn failed_drain_reports_complete_aggregates_and_never_sends_version() {
+    let state = Rc::new(RefCell::new(State::new()));
+    state.borrow_mut().replies.push_back(vec![0; 512]);
+    state.borrow_mut().fail_receive = true;
+    assert_eq!(
+        ready_now(Radio::attach(Sim::new(state.clone()))).err(),
+        Some(Error::Drain {
+            stale_rx: 1,
+            stale_bytes: 512,
+            source: ()
+        })
+    );
+    assert!(state.borrow().requests.is_empty());
 }
 
 #[test]

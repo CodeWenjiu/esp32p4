@@ -142,13 +142,13 @@ impl WirelessHost {
         timeout: OneShotTimer<'static, Async>,
     ) -> Result<Aic8800<'_>, Error> {
         let mut bus = self.take_bus(delay, timeout).await?;
-        let info = aic8800::reset_sdio(
+        let info = aic8800::reset_function(
             async |cmd, arg| bus.command(cmd, arg).await,
             async |ms| delay.delay_millis_async(ms).await,
         )
         .await
         .map_err(Error::ResetSdio)?;
-        bus.verify(info, |_| {}).await
+        bus.verify(info, link::Speed::Initial, |_| {}).await
     }
 
     /// Take Slot 1 and verify F1 and the data link. An error or cancellation
@@ -157,6 +157,7 @@ impl WirelessHost {
         &mut self,
         delay: &mut OneShotTimer<'_, Async>,
         timeout: OneShotTimer<'static, Async>,
+        speed: link::Speed,
         mut report: impl FnMut(Progress<'_>),
     ) -> Result<Aic8800<'_>, Error> {
         let mut bus = self.take_bus(delay, timeout).await?;
@@ -180,7 +181,7 @@ impl WirelessHost {
             .await
             .map_err(Error::Recovery)?;
         }
-        bus.verify(info, |event| report(Progress::Link(event)))
+        bus.verify(info, speed, |event| report(Progress::Link(event)))
             .await
     }
 }
@@ -207,9 +208,10 @@ impl<'a> Bus<'a> {
     async fn verify(
         mut self,
         info: aic8800::Info,
+        speed: link::Speed,
         report: impl FnMut(link::Event),
     ) -> Result<Aic8800<'a>, Error> {
-        let link = link::negotiate(&mut self, report)
+        let link = link::negotiate(&mut self, speed, report)
             .await
             .map_err(Error::Link)?;
         Ok(Aic8800 {

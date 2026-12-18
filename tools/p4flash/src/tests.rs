@@ -172,6 +172,137 @@ fn wifi_only_on_explicit_bounded_probe() {
 }
 
 #[test]
+fn self_check_requires_probe_wifi_capture_and_excludes_other_modes() {
+    let base = [
+        "p4flash",
+        "probe",
+        "app.elf",
+        "--self-check",
+        "--wifi-ssid",
+        "Test",
+        "--capture-ms",
+        "5000",
+    ];
+    assert!(Args::try_parse_from(base).is_ok_and(|args| args.validate().is_ok()));
+
+    for action in ["monitor", "flash", "check"] {
+        let mut argv = base.to_vec();
+        argv[1] = action;
+        assert!(!Args::try_parse_from(argv).is_ok_and(|args| args.validate().is_ok()));
+    }
+    assert!(
+        Args::try_parse_from([
+            "p4flash",
+            "probe",
+            "app.elf",
+            "--self-check",
+            "--capture-ms",
+            "5000",
+        ])
+        .is_err()
+    );
+    assert!(
+        Args::try_parse_from([
+            "p4flash",
+            "probe",
+            "app.elf",
+            "--self-check",
+            "--wifi-ssid",
+            "Test",
+        ])
+        .is_err()
+    );
+    for extra in [
+        &["--expect", "Online"][..],
+        &["--net-check", "1"][..],
+        &["--reset-sdio"][..],
+    ] {
+        let argv = base.iter().copied().chain(extra.iter().copied());
+        assert!(
+            Args::try_parse_from(argv).is_err(),
+            "--self-check must conflict with {extra:?}"
+        );
+    }
+}
+
+#[test]
+fn self_check_hosts_require_flag_and_reject_crlf_or_33_byte_targets() {
+    let host = format!("{}.test", "a".repeat(27));
+    let long = format!("{}.test", "x".repeat(28));
+    for flag in ["--http-host", "--ntp-host"] {
+        assert!(
+            Args::try_parse_from(["p4flash", "probe", "app.elf", flag, "host"]).is_err(),
+            "{flag} must require --self-check"
+        );
+        let argv = vec![
+            "p4flash",
+            "probe",
+            "app.elf",
+            "--self-check",
+            "--wifi-ssid",
+            "Test",
+            "--capture-ms",
+            "5000",
+            flag,
+            host.as_str(),
+        ];
+        assert!(
+            Args::try_parse_from(argv).is_ok_and(|args| args.validate().is_ok()),
+            "{flag} should accept a 32-byte target"
+        );
+        for target in ["bad\r\ntarget", long.as_str()] {
+            let argv = vec![
+                "p4flash",
+                "probe",
+                "app.elf",
+                "--self-check",
+                "--wifi-ssid",
+                "Test",
+                "--capture-ms",
+                "5000",
+                flag,
+                target,
+            ];
+            let args = Args::try_parse_from(argv).unwrap();
+            assert!(
+                args.validate().is_err(),
+                "{flag} must reject target {target:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn net_check_requires_bounded_wifi_probe_and_owns_completion() {
+    let base = [
+        "p4flash",
+        "probe",
+        "app.elf",
+        "--capture-ms",
+        "30000",
+        "--net-check",
+    ];
+    for n in ["0", "1", "30", "31"] {
+        let args = Args::try_parse_from(base.into_iter().chain([n, "--wifi-ssid", "Test"]));
+        assert_eq!(
+            args.is_ok_and(|a| a.validate().is_ok()),
+            matches!(n, "1" | "30")
+        );
+    }
+    assert!(Args::try_parse_from(base.into_iter().chain(["1"])).is_err());
+    assert!(
+        Args::try_parse_from(base.into_iter().chain([
+            "1",
+            "--wifi-ssid",
+            "Test",
+            "--expect",
+            "Online"
+        ]))
+        .is_err()
+    );
+}
+
+#[test]
 fn sdio_reset_requires_explicit_bounded_probe_without_credentials() {
     for action in ["probe", "monitor", "flash", "check"] {
         let args = Args::try_parse_from([

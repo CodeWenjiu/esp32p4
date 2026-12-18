@@ -22,6 +22,8 @@ use miette::{Context, IntoDiagnostic, Result, ensure};
 use serialport::{SerialPortInfo, SerialPortType};
 
 mod capture;
+mod lan;
+mod net_check;
 #[cfg(test)]
 mod tests;
 mod wifi;
@@ -67,17 +69,42 @@ struct Args {
     /// Probe only: prompt on a TTY and send a volatile WPA2 profile over trusted UART.
     #[arg(long, requires = "capture_ms")]
     wifi_ssid: Option<String>,
-    /// Probe only: ask aic8800_boot to reset SDIO and verify the running FullMAC.
+    /// Linux: check the board's LAN neighbor, ping and UDP/TCP replies for 1–30 rounds.
+    #[arg(long, requires = "wifi_ssid", conflicts_with = "expect", value_parser = clap::value_parser!(u8).range(1..=30))]
+    net_check: Option<u8>,
+    /// Probe only: have the board check gateway, DNS, HTTP and NTP over Wi-Fi.
+    #[arg(long, requires = "wifi_ssid", conflicts_with_all = ["expect", "net_check", "reset_sdio"])]
+    self_check: bool,
+    /// HTTP HEAD host for --self-check (default: example.com).
+    #[arg(long, requires = "self_check")]
+    http_host: Option<String>,
+    /// NTP host for --self-check (default: time.cloudflare.com).
+    #[arg(long, requires = "self_check")]
+    ntp_host: Option<String>,
+    /// Probe only: ask aic8800_boot to restart SDIO F1 and verify the running FullMAC.
     #[arg(long, requires = "capture_ms", conflicts_with = "wifi_ssid")]
     reset_sdio: bool,
 }
 
 impl Args {
+    fn diagnostics(&self) -> Result<Option<wifi::Check>> {
+        if self.self_check {
+            let targets = wireless::provision::targets(
+                self.http_host.as_deref().unwrap_or("example.com"),
+                self.ntp_host.as_deref().unwrap_or("time.cloudflare.com"),
+            ).ok_or_else(|| miette::miette!("self-check targets must be DNS names up to 32 ASCII bytes, without scheme, port or path"))?;
+            Ok(Some(wifi::Check::Board(targets)))
+        } else {
+            Ok(self.net_check.map(wifi::Check::Lan))
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             !matches!(self.action, Action::Check) || self.capture_ms.is_none(),
             "check is local only; use flash, probe or monitor with --capture-ms"
         );
+        self.diagnostics()?;
         if self.reset_sdio {
             ensure!(
                 matches!(self.action, Action::Probe),
@@ -281,6 +308,9 @@ fn main() -> Result<()> {
     let mut progress = Progress(Instant::now());
     let args = Args::parse();
     args.validate()?;
+    if args.net_check.is_some() {
+        lan::preflight()?;
+    }
     let elf = fs::read(&args.elf)
         .into_diagnostic()
         .wrap_err("read firmware ELF")?;
@@ -304,6 +334,7 @@ fn main() -> Result<()> {
             Ok::<_, miette::Report>((parser, Duration::from_millis(u64::from(ms.get()))))
         })
         .transpose()?;
+    let diagnostics = args.diagnostics()?;
     let port = match args.port {
         Some(port) => port,
         None => auto_port(serialport::available_ports().into_diagnostic()?)?,
@@ -328,7 +359,10 @@ fn main() -> Result<()> {
     let profile = if args.reset_sdio {
         Some(wireless::provision::sdio_reset())
     } else {
-        args.wifi_ssid.as_deref().map(wifi::prompt).transpose()?
+        args.wifi_ssid
+            .as_deref()
+            .map(|ssid| wifi::prompt(ssid, diagnostics.as_ref()))
+            .transpose()?
     };
     progress.log(format_args!(
         "connecting to {port} via ROM, baud {}",
@@ -365,6 +399,7 @@ fn main() -> Result<()> {
                 profile,
                 duration,
                 args.expect.as_deref(),
+                diagnostics,
             );
         }
         return capture::run(

@@ -2,6 +2,8 @@
 #![no_std]
 #![no_main]
 
+#[path = "aic8800_boot/check.rs"]
+mod check;
 #[path = "aic8800_boot/ipv4.rs"]
 mod ipv4;
 #[path = "aic8800_boot/session.rs"]
@@ -15,7 +17,7 @@ use esp_hal::{
 };
 use espp4_a::{
     Board, BootButton,
-    sdio::{RxBuffer, WirelessHost},
+    sdio::{RxBuffer, WirelessHost, link::Speed},
 };
 use firmware::runtime::{self, OneShot, Timers};
 use session::Target;
@@ -32,13 +34,16 @@ struct Provisioning {
 
 impl Provisioning {
     // Release the ADC entropy source before waiting for BOOT or the network.
-    fn session_random(&mut self, snonce: &mut [u8; 32]) -> Option<u64> {
+    fn session_random(&mut self, snonce: &mut [u8; 32]) -> Option<(u64, u64)> {
         let _source = TrngSource::new(self.rng.reborrow(), self.adc.reborrow());
         let rng = Trng::try_new().ok()?;
         let mut seed = [0; 8];
         rng.read(&mut seed);
         rng.read(snonce);
-        Some(u64::from_le_bytes(seed))
+        // The diagnostic cookie is public; never expose the stack seed or SNonce.
+        let mut cookie = [0; 8];
+        rng.read(&mut cookie);
+        Some((u64::from_le_bytes(seed), u64::from_le_bytes(cookie)))
     }
 }
 
@@ -47,16 +52,49 @@ async fn receive_profile(
     delay: &mut OneShot,
     frame: &mut provision::Frame,
 ) -> Result<bool, ()> {
-    let mut used = 0;
+    // The host waits for READY. Only before that boundary can we discard
+    // boot-time input and clear latched UART faults without losing a request.
+    // Bound the drain even if another sender keeps the port busy.
+    const DRAIN_LIMIT: usize = 4;
+    for attempt in 1..=DRAIN_LIMIT {
+        match rx.read_buffered(&mut frame[..]) {
+            Ok(0) => break,
+            Ok(n) => defmt::warn!("AIC: UART discarded {} bytes before ready", n),
+            Err(e) => defmt::warn!("AIC: UART before ready: {:?}", e),
+        }
+        if attempt == DRAIN_LIMIT {
+            defmt::error!("AIC: UART RX not idle before ready");
+            return Err(());
+        }
+    }
     defmt::info!("AIC: Wi-Fi provisioning ready v1");
+    read_frame(rx, delay, frame).await
+}
+
+async fn read_frame(
+    rx: &mut UartRx<'static, Blocking>,
+    delay: &mut OneShot,
+    frame: &mut provision::Frame,
+) -> Result<bool, ()> {
+    let mut used = 0;
     for _ in 0..1000 {
-        used += rx.read_buffered(&mut frame[used..]).map_err(|_| ())?;
+        used += rx.read_buffered(&mut frame[used..]).map_err(|e| {
+            defmt::error!("AIC: UART RX {:?} after {}/{} bytes", e, used, frame.len());
+        })?;
         if used == frame.len() {
             return Ok(true);
         }
         delay.delay_millis_async(2).await;
     }
-    if used == 0 { Ok(false) } else { Err(()) }
+    if used == 0 {
+        return Ok(false);
+    }
+    defmt::error!(
+        "AIC: UART request timed out after {}/{} bytes",
+        used,
+        frame.len()
+    );
+    Err(())
 }
 
 #[esp_hal::main]
@@ -99,7 +137,10 @@ async fn recover_sdio(mut host: WirelessHost, mut delay: OneShot, timeout: OneSh
             return;
         }
     };
-    defmt::info!("AIC: SDIO re-enumerated; checking FullMAC");
+    defmt::info!(
+        "AIC: SDIO F1 re-enabled at {} kHz; checking FullMAC",
+        device.link().config.hz / 1000
+    );
     match device.attach_after_reset(delay, RX.take()).await {
         Ok((_, info)) => {
             defmt::info!(
@@ -123,6 +164,7 @@ async fn boot(
 ) {
     let (mut delay, timeout) = timers.into_one_shots();
     let mut profile = provision::Frame::new([0; provision::SIZE]);
+    let mut targets = provision::Frame::new([0; provision::SIZE]);
     let target = match receive_profile(&mut input.rx, &mut delay, &mut profile).await {
         Ok(false) => Target::open_test(),
         Ok(true) if provision::is_sdio_reset(&profile) => {
@@ -134,15 +176,35 @@ async fn boot(
                 defmt::error!("AIC: invalid Wi-Fi profile");
                 return;
             };
+            let mode = if provision::is_self_check(&profile) {
+                defmt::info!("SELF: targets ready v1");
+                if !matches!(
+                    read_frame(&mut input.rx, &mut delay, &mut targets).await,
+                    Ok(true)
+                ) {
+                    defmt::error!("SELF: missing targets");
+                    return;
+                }
+                let Some((http, ntp)) = provision::decode_targets(&targets) else {
+                    defmt::error!("SELF: invalid targets");
+                    return;
+                };
+                ipv4::Mode::SelfCheck { http, ntp }
+            } else if provision::is_net_check(&profile) {
+                ipv4::Mode::Lan
+            } else {
+                ipv4::Mode::Normal
+            };
             defmt::info!("AIC: Wi-Fi profile received");
-            Some(Target::Wpa2 { ssid, pmk })
+            Some(Target::Wpa2 { ssid, pmk, mode })
         }
-        Err(()) => {
-            defmt::error!("AIC: Wi-Fi UART error or incomplete profile");
-            return;
-        }
+        Err(()) => return,
     };
-    let device = match host.init_aic8800(&mut delay, timeout, |_| {}).await {
+    // Four-byte CIS checks at 40 MHz do not validate sustained F1 DMA reads.
+    let device = match host
+        .init_aic8800(&mut delay, timeout, Speed::Standard, |_| {})
+        .await
+    {
         Ok(device) => device,
         Err(e) => {
             drop(profile);
@@ -152,6 +214,13 @@ async fn boot(
             .await
         }
     };
+    let config = device.link().config;
+    defmt::info!(
+        "AIC: SDIO {}-bit {} kHz, resumed={=bool}",
+        if config.four_bit { 4u8 } else { 1u8 },
+        config.hz / 1000,
+        device.info().enumeration.is_none()
+    );
     let (radio, info) = match device
         .boot(delay, RX.take(), images, |stage| {
             defmt::info!("AIC: U02C {}", defmt::Debug2Format(&stage))

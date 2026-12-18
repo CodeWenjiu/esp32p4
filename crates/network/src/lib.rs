@@ -3,6 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod diagnostics;
 mod port;
 mod runner;
 
@@ -12,7 +13,7 @@ use core::net::Ipv4Addr;
 use port::{Output, Port};
 use smoltcp::{
     iface::{self, Context, Interface, SocketHandle, SocketSet, SocketStorage},
-    socket::dhcpv4,
+    socket::{dhcpv4, icmp},
     wire::{EthernetAddress, IpAddress, IpCidr},
 };
 pub use smoltcp::{
@@ -47,11 +48,11 @@ pub enum Error {
     RouteFull,
 }
 
-pub struct Slots<'a>([SocketStorage<'a>; 4]);
+pub struct Slots<'a>([SocketStorage<'a>; 5]);
 
 impl Slots<'_> {
     pub const fn new() -> Self {
-        Self([const { SocketStorage::EMPTY }; 4])
+        Self([const { SocketStorage::EMPTY }; 5])
     }
 }
 
@@ -65,6 +66,10 @@ impl Default for Slots<'_> {
 pub struct Buffers {
     output: Output,
     queries: [Option<dns::DnsQuery>; 2],
+    echo_rx: [u8; 16],
+    echo_tx: [u8; 16],
+    echo_rx_meta: [icmp::PacketMetadata; 1],
+    echo_tx_meta: [icmp::PacketMetadata; 1],
     tcp_rx: [u8; 2920],
     tcp_tx: [u8; 2920],
     udp_rx: [u8; 1472],
@@ -78,6 +83,10 @@ impl Buffers {
         Self {
             output: Output::new(),
             queries: [const { None }; 2],
+            echo_rx: [0; 16],
+            echo_tx: [0; 16],
+            echo_rx_meta: [icmp::PacketMetadata::EMPTY],
+            echo_tx_meta: [icmp::PacketMetadata::EMPTY],
             tcp_rx: [0; 2920],
             tcp_tx: [0; 2920],
             udp_rx: [0; 1472],
@@ -100,6 +109,7 @@ pub struct Stack<'a> {
     udp: SocketHandle,
     tcp: SocketHandle,
     dns: SocketHandle,
+    echo: Option<SocketHandle>,
     output: &'a mut Output,
     active: Option<Config>,
 }
@@ -134,6 +144,10 @@ impl<'a> Stack<'a> {
         let mut sockets = SocketSet::new(&mut slots.0[..]);
         let dhcp = (config == Config::Dhcp).then(|| sockets.add(dhcpv4::Socket::new()));
         let dns = sockets.add(dns::Socket::new(&[], &mut buffers.queries[..]));
+        let echo = sockets.add(icmp::Socket::new(
+            icmp::PacketBuffer::new(&mut buffers.echo_rx_meta[..], &mut buffers.echo_rx[..]),
+            icmp::PacketBuffer::new(&mut buffers.echo_tx_meta[..], &mut buffers.echo_tx[..]),
+        ));
         let udp = sockets.add(udp::Socket::new(
             udp::PacketBuffer::new(&mut buffers.rx_meta[..], &mut buffers.udp_rx[..]),
             udp::PacketBuffer::new(&mut buffers.tx_meta[..], &mut buffers.udp_tx[..]),
@@ -149,6 +163,7 @@ impl<'a> Stack<'a> {
             udp,
             tcp,
             dns,
+            echo: Some(echo),
             output: &mut buffers.output,
             active: None,
         };

@@ -170,9 +170,7 @@ impl<T: Transport> Radio<T> {
         &mut self,
         mut found: impl FnMut(AccessPoint),
     ) -> Result<Station<'_, T>, Error<T::Error>> {
-        if core::mem::replace(&mut self.claimed, true) {
-            return Err(Error::SessionClosed);
-        }
+        self.claim()?;
         // HT/VHT/HE, aggregation and power save disabled. The aligned capability
         // structs occupy 32 + 12 + 56 bytes before the TX lifetime.
         let mut config = [0; 112];

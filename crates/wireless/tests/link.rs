@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use wireless::sdio::link::{Bus, Config, Event, negotiate};
+use wireless::sdio::link::{Bus, Config, Event, Speed, negotiate};
 
 mod common;
 use common::ready;
@@ -148,6 +148,12 @@ fn assert_chunks(sim: &Sim, config: Config, start: u32, max_block: usize) {
     assert_eq!(at, reads.len());
 }
 
+fn d40ln(speed: u8) -> Sim {
+    let mut sim = Sim::new(3, SMB, speed);
+    sim.cis = vec![0x22, 4, 0, 1, 0, 0x5a, 0xff];
+    sim
+}
+
 fn wrote(sim: &Sim, addrs: &[u32]) -> bool {
     sim.ops.iter().any(|&(w, a, _)| w && addrs.contains(&a))
 }
@@ -157,11 +163,23 @@ fn max_hz(sim: &Sim) -> u32 {
 }
 
 #[test]
+fn recovery_keeps_one_bit_and_initial_clock_on_warm_card() {
+    let mut sim = d40ln(3);
+    sim.width = 0x82;
+    let link = ready(negotiate(&mut sim, Speed::Initial, |_| {})).unwrap();
+    assert_eq!(link.config, BASE);
+    assert!(link.multi_block);
+    assert_eq!(sim.configs, [BASE]);
+    assert_eq!((sim.width, sim.speed), (0x80, 1));
+    assert_chunks(&sim, BASE, FUNCE_DATA, 1);
+}
+
+#[test]
 fn negotiates_four_bit_forty_mhz() {
     let mut sim = Sim::new(3, SMB, 0x81);
     sim.width = 0x80;
     let mut verified = Vec::new();
-    let link = ready(negotiate(&mut sim, |event| {
+    let link = ready(negotiate(&mut sim, Speed::High, |event| {
         if let Event::Verified(config) = event {
             verified.push(config);
         }
@@ -184,7 +202,7 @@ fn restores_one_bit_after_host_reset_and_respects_cis_rate() {
     sim.width = 0x82;
     sim.cis[5] = 0x0a; // 10 MHz
     sim.cis.splice(..0, [0x20, 4, 0xa1, 0xc8, 0x85, 0x90]);
-    let link = ready(negotiate(&mut sim, |_| {})).unwrap();
+    let link = ready(negotiate(&mut sim, Speed::High, |_| {})).unwrap();
     assert_eq!(link.config, F10);
     assert_eq!(sim.configs, [BASE, F400, F10]);
     for &config in &sim.configs {
@@ -199,7 +217,7 @@ fn chunks_reads_by_funce_block_size_and_checks_later_bytes() {
         let mut sim = Sim::new(2, SMB, 0);
         sim.cis[3] = block;
         sim.cis[4] = 0;
-        let link = ready(negotiate(&mut sim, |_: Event| {})).unwrap();
+        let link = ready(negotiate(&mut sim, Speed::High, |_: Event| {})).unwrap();
         assert_eq!(link.config, F20);
         for &config in &sim.configs {
             assert_chunks(&sim, config, FUNCE_DATA, block as usize);
@@ -208,17 +226,16 @@ fn chunks_reads_by_funce_block_size_and_checks_later_bytes() {
         sim.cis[3] = block;
         sim.cis[4] = 0;
         sim.fault = Some(Fault::Corrupt(F10.hz, 3));
-        assert!(ready(negotiate(&mut sim, |_: Event| {})).is_err());
+        assert!(ready(negotiate(&mut sim, Speed::High, |_: Event| {})).is_err());
         assert_eq!(max_hz(&sim), F10.hz);
     }
 }
 
 #[test]
 fn one_byte_funce_allows_forty_mhz_when_high_speed_is_supported() {
-    let mut sim = Sim::new(3, SMB, 0x81);
-    sim.cis = vec![0x22, 4, 0, 1, 0, 90, 0xff];
+    let mut sim = d40ln(0x81);
     let mut rate = None;
-    let link = ready(negotiate(&mut sim, |event| {
+    let link = ready(negotiate(&mut sim, Speed::High, |event| {
         if let Event::Capabilities { max_hz, .. } = event {
             rate = Some(max_hz);
         }
@@ -232,27 +249,36 @@ fn one_byte_funce_allows_forty_mhz_when_high_speed_is_supported() {
     for &config in &sim.configs {
         assert_chunks(&sim, config, FUNCE_DATA, 1);
     }
-    let mut sim = Sim::new(3, SMB, 0x81);
-    sim.cis = vec![0x22, 4, 0, 1, 0, 90, 0xff];
+    let mut sim = d40ln(0x81);
     sim.fault = Some(Fault::Corrupt(F10.hz, 1));
-    assert!(ready(negotiate(&mut sim, |_: Event| {})).is_err());
+    assert!(ready(negotiate(&mut sim, Speed::High, |_: Event| {})).is_err());
     assert_eq!(max_hz(&sim), F10.hz);
 }
 
 #[test]
 fn low_speed_and_invalid_rate_stay_at_400k() {
     let mut sim = Sim::new(2, LSC, 1);
-    let link = ready(negotiate(&mut sim, |_: Event| {})).unwrap();
+    let link = ready(negotiate(&mut sim, Speed::High, |_: Event| {})).unwrap();
     assert_eq!(link.config, BASE);
     assert_eq!(sim.configs, [BASE]);
     assert!(!wrote(&sim, &[WIDTH, SPEED]));
     assert!(!link.multi_block);
     let mut sim = Sim::new(2, LSC | 0x80, 1);
-    assert_eq!(ready(negotiate(&mut sim, |_| {})).unwrap().config, F400);
+    assert_eq!(
+        ready(negotiate(&mut sim, Speed::High, |_| {}))
+            .unwrap()
+            .config,
+        F400
+    );
     for rate in [0, 0xb2, 0x34] {
         let mut sim = Sim::new(2, SMB, 1);
         sim.cis[5] = rate;
-        assert_eq!(ready(negotiate(&mut sim, |_| {})).unwrap().config, F400);
+        assert_eq!(
+            ready(negotiate(&mut sim, Speed::High, |_| {}))
+                .unwrap()
+                .config,
+            F400
+        );
     }
 }
 
@@ -260,7 +286,7 @@ fn low_speed_and_invalid_rate_stay_at_400k() {
 fn old_cards_or_non_shs_speed_bits_stop_at_twenty_mhz() {
     for (revision, speed) in [(1, 1), (2, 0), (3, 0x04)] {
         let mut sim = Sim::new(revision, SMB, speed);
-        let link = ready(negotiate(&mut sim, |_: Event| {})).unwrap();
+        let link = ready(negotiate(&mut sim, Speed::High, |_: Event| {})).unwrap();
         assert_eq!(link.config, F20);
         assert_eq!(max_hz(&sim), F20.hz);
         assert!(!wrote(&sim, &[SPEED]));
@@ -281,7 +307,7 @@ fn rejects_bad_funce_and_cmd52_r5_errors() {
             sim.cis = cis.to_vec();
         }
         sim.fault = r5.map(Fault::R5);
-        assert!(ready(negotiate(&mut sim, |_: Event| {})).is_err());
+        assert!(ready(negotiate(&mut sim, Speed::High, |_: Event| {})).is_err());
         assert!(!wrote(&sim, &[WIDTH, SPEED]));
     }
 }
@@ -299,7 +325,33 @@ fn never_advances_after_a_failed_step() {
     for (fault, max) in cases {
         let mut sim = Sim::new(2, SMB, 1);
         sim.fault = Some(fault);
-        assert!(ready(negotiate(&mut sim, |_: Event| {})).is_err());
+        assert!(ready(negotiate(&mut sim, Speed::High, |_: Event| {})).is_err());
         assert_eq!(max_hz(&sim), max);
     }
+}
+
+#[test]
+fn standard_speed_skips_ehs_on_cold_card() {
+    let mut sim = d40ln(0x01);
+    let link = ready(negotiate(&mut sim, Speed::Standard, |_: Event| {})).unwrap();
+    assert_eq!(link.config, F20);
+    assert_eq!(sim.configs, [BASE, F400, F10, F20]);
+    assert_eq!(sim.speed, 0x01);
+    assert!(!wrote(&sim, &[SPEED]));
+}
+
+#[test]
+fn standard_speed_clears_warm_ehs_and_stops_if_verification_fails() {
+    let mut sim = d40ln(0x03);
+    let link = ready(negotiate(&mut sim, Speed::Standard, |_: Event| {})).unwrap();
+    assert_eq!(link.config, F20);
+    assert_eq!(sim.configs, [BASE, F400, F10, F20]);
+    assert_eq!(sim.speed, 0x01);
+    assert!(wrote(&sim, &[SPEED]));
+
+    let mut sim = d40ln(0x03);
+    sim.fault = Some(Fault::BadWrite(SPEED));
+    assert!(ready(negotiate(&mut sim, Speed::Standard, |_: Event| {})).is_err());
+    assert_eq!(sim.speed, 0x03);
+    assert!(sim.reads.is_empty(), "no CMD53 after failed speed readback");
 }

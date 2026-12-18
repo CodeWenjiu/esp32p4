@@ -31,8 +31,9 @@ fn transfers_ok(count: usize, limit: usize, expected: &[Range<usize>]) {
 }
 
 #[test]
-fn splits_42_blocks_by_16() {
+fn splits_blocks_by_16_with_partial_tail() {
     transfers_ok(42, 16, &[0..16, 16..32, 32..42]);
+    transfers_ok(52, 16, &[0..16, 16..32, 32..48, 48..52]);
 }
 
 #[test]
@@ -51,10 +52,10 @@ fn splits_112_blocks_and_accepts_boundaries() {
 #[test]
 fn reports_first_fault_and_poisons_link() {
     for fault in [Fault::Crc, Fault::Timeout, Fault::Io] {
-        for position in 0..3 {
+        for position in 0..4 {
             let mut fifo = Fifo::new();
             let mut issued = Vec::new();
-            let result = ready(fifo.transfer(42, 16, async |range| {
+            let result = ready(fifo.transfer(52, 16, async |range| {
                 issued.push(range);
                 if issued.len() - 1 == position {
                     Err(fault)

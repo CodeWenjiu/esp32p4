@@ -23,6 +23,17 @@ pub const INITIAL: Config = Config {
     hz: 400_000,
 };
 
+/// Negotiation ceiling, not a guarantee that the card supports the rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Speed {
+    /// Keep one data line at 400 kHz for recovery diagnostics.
+    Initial,
+    /// Stay in default-speed mode (up to 20 MHz on the P4).
+    Standard,
+    /// Also test 40 MHz when the card advertises high-speed support.
+    High,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Link {
     pub config: Config,
@@ -157,6 +168,7 @@ async fn verify<B: Bus>(
 /// change may leave card and host out of sync; do not reuse the link on error.
 pub async fn negotiate<B: Bus>(
     bus: &mut B,
+    ceiling: Speed,
     mut report: impl FnMut(Event),
 ) -> Result<Link, Error<B::Error>> {
     let revision = reg(bus, REVISION, None).await.map_err(Error::Command)? & 0x0f;
@@ -191,14 +203,20 @@ pub async fn negotiate<B: Bus>(
         .await
         .map_err(Error::Command)?;
     select_mode(bus, BUS_INTERFACE, width, 3, 0).await?;
+    // A card can also retain EHS after a host reset. A slower host clock
+    // alone does not restore the card's default-speed timing.
+    let speed_mask = if revision >= 3 { 0x0e } else { EHS };
+    if ceiling != Speed::High && speed & SHS != 0 {
+        select_mode(bus, SPEED, speed, speed_mask, 0).await?;
+    }
     let mut config = INITIAL;
     verify(bus, config, sample, max_block, &mut report).await?;
-    if !low_speed || caps & FOUR_BIT_LOW_SPEED != 0 {
+    if ceiling != Speed::Initial && (!low_speed || caps & FOUR_BIT_LOW_SPEED != 0) {
         select_mode(bus, BUS_INTERFACE, width & !3, 3, 2).await?;
         config.four_bit = true;
         verify(bus, config, sample, max_block, &mut report).await?;
     }
-    if !low_speed {
+    if ceiling != Speed::Initial && !low_speed {
         for hz in [10_000_000, 20_000_000] {
             if hz > max_hz {
                 break;
@@ -208,9 +226,8 @@ pub async fn negotiate<B: Bus>(
         }
         // SHS authorizes high speed beyond the default-mode CIS limit.
         // On CCCR 3.0 select BSS=001, never a UHS/1.8 V mode.
-        if config.hz == 20_000_000 && speed & SHS != 0 {
-            let mask = if revision >= 3 { 0x0e } else { EHS };
-            select_mode(bus, SPEED, speed, mask, EHS).await?;
+        if ceiling == Speed::High && config.hz == 20_000_000 && speed & SHS != 0 {
+            select_mode(bus, SPEED, speed, speed_mask, EHS).await?;
             config.hz = 40_000_000;
             verify(bus, config, sample, max_block, &mut report).await?;
         }

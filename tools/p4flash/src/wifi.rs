@@ -16,16 +16,36 @@ const READY: &str = "AIC: Wi-Fi provisioning ready v1\r\n";
 const RECEIVED: &str = "AIC: Wi-Fi profile received\r\n";
 const RESET_VERIFIED: &str = "AIC: SDIO recovery verified\r\n";
 
-pub(super) fn prompt(ssid: &str) -> Result<Frame> {
+const TARGETS_READY: &str = "SELF: targets ready v1\r\n";
+const PASSED: &str = "SELF: PASS\r\n";
+
+pub(super) enum Check {
+    Lan(u8),
+    Board(Frame),
+}
+
+pub(super) fn prompt(ssid: &str, check: Option<&Check>) -> Result<Frame> {
     let term = Term::stderr();
     ensure!(
         term.is_term() && io::stdin().is_terminal(),
         "Wi-Fi provisioning requires an interactive terminal"
     );
+    if let Some(Check::Board(targets)) = check
+        && let Some((http, ntp)) = provision::decode_targets(targets)
+    {
+        eprintln!("[net] board will query DNS, HTTP {http}:80 and NTP {ntp}:123");
+    }
     term.write_str("WPA2 passphrase (hidden; use only a trusted UART): ")
         .into_diagnostic()?;
     let password = Zeroizing::new(term.read_secure_line().into_diagnostic()?);
-    derive(ssid.as_bytes(), password.as_bytes())
+    let mut profile = derive(ssid.as_bytes(), password.as_bytes())?;
+    let valid = match check {
+        Some(Check::Lan(_)) => provision::enable_net_check(&mut profile),
+        Some(Check::Board(_)) => provision::enable_self_check(&mut profile),
+        None => true,
+    };
+    ensure!(valid, "invalid diagnostic profile");
+    Ok(profile)
 }
 
 fn derive(ssid: &[u8], password: &[u8]) -> Result<Frame> {
@@ -64,6 +84,36 @@ impl<P: InputParser> InputParser for Framed<P> {
     }
 }
 
+impl<P: InputParser> Framed<P> {
+    fn wait_for(
+        &mut self,
+        serial: &mut dyn SerialPort,
+        duration: Duration,
+        marker: &str,
+    ) -> Result<()> {
+        // Framed feeds whole defmt records. Check the entire batch for errors
+        // before trusting READY, even if both arrived in the same serial read.
+        let matched = capture::watch(serial, self, duration, io::stdout(), |chunk| {
+            let decoded = String::from_utf8_lossy(chunk);
+            let text = console::strip_ansi_codes(&decoded);
+            if let Some(reason) = text
+                .lines()
+                .find(|line| line.contains("[ERROR]") || line.contains("AIC: no matching AP"))
+            {
+                miette::bail!("firmware stopped: {reason}");
+            }
+            Ok(text.contains(marker))
+        })?;
+        let stage = if marker == PASSED {
+            "board self-check"
+        } else {
+            marker.trim_end()
+        };
+        ensure!(matched, "capture timed out waiting for {stage}");
+        Ok(())
+    }
+}
+
 pub(super) struct CheckedProfile(Frame);
 
 pub(super) fn verify(profile: Frame, app: &[u8], actual: u128) -> Result<CheckedProfile> {
@@ -81,21 +131,15 @@ pub(super) fn run(
     CheckedProfile(profile): CheckedProfile,
     duration: Duration,
     expect: Option<&str>,
+    check: Option<Check>,
 ) -> Result<()> {
     let mut parser = Framed {
         parser,
         pending: Vec::new(),
     };
-    let mut stdout = io::stdout().lock();
     let start = Instant::now();
     let remaining = || duration.saturating_sub(start.elapsed());
-    capture::run(
-        serial,
-        &mut parser,
-        remaining().min(Duration::from_secs(5)),
-        Some(READY),
-        &mut stdout,
-    )?;
+    parser.wait_for(serial, remaining().min(Duration::from_secs(5)), READY)?;
     serial
         .set_timeout(Duration::from_millis(250))
         .into_diagnostic()?;
@@ -103,22 +147,30 @@ pub(super) fn run(
     serial.write_all(&profile[..]).into_diagnostic()?;
     drop(profile);
     if reset {
-        return capture::run(
-            serial,
-            &mut parser,
-            remaining(),
-            Some(RESET_VERIFIED),
-            stdout,
-        );
+        return parser.wait_for(serial, remaining(), RESET_VERIFIED);
     }
-    capture::run(
-        serial,
-        &mut parser,
-        remaining().min(Duration::from_secs(3)),
-        Some(RECEIVED),
-        &mut stdout,
-    )?;
-    capture::run(serial, &mut parser, remaining(), expect, stdout)
+    match check {
+        Some(Check::Board(targets)) => {
+            parser.wait_for(
+                serial,
+                remaining().min(Duration::from_secs(3)),
+                TARGETS_READY,
+            )?;
+            serial
+                .set_timeout(Duration::from_millis(250))
+                .into_diagnostic()?;
+            serial.write_all(&targets[..]).into_diagnostic()?;
+            parser.wait_for(serial, remaining(), PASSED)?;
+            eprintln!("[net] PASS: board self-check");
+            return Ok(());
+        }
+        Some(Check::Lan(rounds)) => {
+            return crate::net_check::run(serial, &mut parser, remaining(), rounds, RECEIVED);
+        }
+        None => {}
+    }
+    parser.wait_for(serial, remaining().min(Duration::from_secs(3)), RECEIVED)?;
+    capture::run(serial, &mut parser, remaining(), expect, io::stdout())
 }
 
 #[cfg(test)]
@@ -156,6 +208,18 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(unix)]
+    fn checked_self() -> CheckedProfile {
+        use md5::{Digest, Md5};
+        let app = b"application";
+        let mut frame = provision::encode(b"Test", &[5; 32]).unwrap();
+        assert!(provision::enable_self_check(&mut frame));
+        verify(frame, app, u128::from_be_bytes(Md5::digest(app).into())).unwrap()
+    }
+
+    #[cfg(unix)]
+    const FIRMWARE_ERROR: &str = "[\x1b[31mERROR\x1b[0m] AIC: UART RX failed\r\n";
+
     #[test]
     fn refuses_different_application() {
         let frame = provision::encode(b"Test", &[5; 32]).unwrap();
@@ -178,6 +242,7 @@ mod tests {
             checked,
             Duration::from_millis(30),
             None,
+            None,
         )
         .unwrap_err();
         assert!(err.to_string().contains("timed out"));
@@ -188,12 +253,15 @@ mod tests {
     #[test]
     fn sdio_reset_handshake_writes_frame_once_after_framed_ready() {
         let (mut client, mut peer) = serialport::TTYPort::pair().unwrap();
+        // Raw ROM/console text must not abort a valid framed exchange.
+        peer.write_all(FIRMWARE_ERROR.as_bytes()).unwrap();
         peer.write_all(&framed(READY)).unwrap();
         peer.set_timeout(Duration::from_secs(1)).unwrap();
         let responder = std::thread::spawn(move || {
             let mut got = [0; provision::SIZE];
             peer.read_exact(&mut got).unwrap();
             assert_eq!(got, *provision::sdio_reset());
+            peer.write_all(FIRMWARE_ERROR.as_bytes()).unwrap();
             peer.write_all(&framed(RESET_VERIFIED)).unwrap();
             peer
         });
@@ -202,6 +270,7 @@ mod tests {
             Passthrough,
             checked_reset(),
             Duration::from_secs(2),
+            None,
             None,
         )
         .unwrap();
@@ -219,6 +288,7 @@ mod tests {
             Passthrough,
             checked_reset(),
             Duration::from_millis(50),
+            None,
             None,
         )
         .unwrap_err();
@@ -239,10 +309,151 @@ mod tests {
             checked_reset(),
             Duration::from_millis(150),
             None,
+            None,
         )
         .unwrap_err();
         assert!(err.to_string().contains("timed out"));
         assert_eq!(peer.bytes_to_read().unwrap() as usize, provision::SIZE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn framed_firmware_error_in_ready_batch_suppresses_write() {
+        let (mut client, mut peer) = serialport::TTYPort::pair().unwrap();
+        let mut input = framed(READY);
+        input.extend_from_slice(&framed(FIRMWARE_ERROR));
+        peer.write_all(&input).unwrap();
+        let err = run(
+            &mut client,
+            Passthrough,
+            checked_reset(),
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("firmware"), "{message}");
+        assert_eq!(peer.bytes_to_read().unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn framed_firmware_error_after_reset_frame_fails_once() {
+        let (mut client, mut peer) = serialport::TTYPort::pair().unwrap();
+        peer.write_all(&framed(READY)).unwrap();
+        peer.set_timeout(Duration::from_secs(1)).unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut got = [0; provision::SIZE];
+            peer.read_exact(&mut got).unwrap();
+            assert_eq!(got, *provision::sdio_reset());
+            peer.write_all(&framed(FIRMWARE_ERROR)).unwrap();
+            peer
+        });
+        let err = run(
+            &mut client,
+            Passthrough,
+            checked_reset(),
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("firmware"), "{message}");
+        assert!(!message.contains("timed out"), "{message}");
+        assert_eq!(responder.join().unwrap().bytes_to_read().unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn board_self_check_handshake_requires_framed_passed() {
+        let (mut client, mut peer) = serialport::TTYPort::pair().unwrap();
+        let targets = provision::targets("example.test", "ntp.test").unwrap();
+        let expected = targets.clone();
+        peer.write_all(&framed(READY)).unwrap();
+        peer.set_timeout(Duration::from_secs(1)).unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut profile = [0; provision::SIZE];
+            peer.read_exact(&mut profile).unwrap();
+            assert!(provision::is_self_check(&provision::Frame::new(profile)));
+            peer.write_all(&framed(TARGETS_READY)).unwrap();
+            let mut got = [0; provision::SIZE];
+            peer.read_exact(&mut got).unwrap();
+            assert_eq!(got, *expected);
+            peer.write_all(&framed(PASSED)).unwrap();
+            peer
+        });
+        run(
+            &mut client,
+            Passthrough,
+            checked_self(),
+            Duration::from_secs(2),
+            None,
+            Some(Check::Board(targets)),
+        )
+        .unwrap();
+        assert_eq!(responder.join().unwrap().bytes_to_read().unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn board_self_check_firmware_error_fails_after_targets() {
+        let (mut client, mut peer) = serialport::TTYPort::pair().unwrap();
+        let targets = provision::targets("example.test", "ntp.test").unwrap();
+        peer.write_all(&framed(READY)).unwrap();
+        peer.set_timeout(Duration::from_secs(1)).unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut profile = [0; provision::SIZE];
+            peer.read_exact(&mut profile).unwrap();
+            peer.write_all(&framed(TARGETS_READY)).unwrap();
+            let mut got = [0; provision::SIZE];
+            peer.read_exact(&mut got).unwrap();
+            peer.write_all(&framed(FIRMWARE_ERROR)).unwrap();
+            peer
+        });
+        let err = run(
+            &mut client,
+            Passthrough,
+            checked_self(),
+            Duration::from_secs(2),
+            None,
+            Some(Check::Board(targets)),
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("firmware"), "{message}");
+        assert!(!message.contains("timed out"), "{message}");
+        assert_eq!(responder.join().unwrap().bytes_to_read().unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn board_self_check_ignores_unframed_passed() {
+        let (mut client, mut peer) = serialport::TTYPort::pair().unwrap();
+        let targets = provision::targets("example.test", "ntp.test").unwrap();
+        peer.write_all(&framed(READY)).unwrap();
+        peer.set_timeout(Duration::from_secs(1)).unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut profile = [0; provision::SIZE];
+            peer.read_exact(&mut profile).unwrap();
+            peer.write_all(&framed(TARGETS_READY)).unwrap();
+            let mut got = [0; provision::SIZE];
+            peer.read_exact(&mut got).unwrap();
+            peer.write_all(PASSED.as_bytes()).unwrap();
+            peer
+        });
+        let err = run(
+            &mut client,
+            Passthrough,
+            checked_self(),
+            Duration::from_secs(1),
+            None,
+            Some(Check::Board(targets)),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+        assert_eq!(responder.join().unwrap().bytes_to_read().unwrap(), 0);
     }
 
     #[test]

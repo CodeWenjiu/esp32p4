@@ -4,26 +4,30 @@ SmartArduino ESPP4-A DevKit v1.1，ESP32-P4，16 MB Flash。使用 stable Rust �
 
 ## 快速路径
 
-在 x86_64 Linux 上启用 Nix flakes，进入项目根目录后 `nix develop` 或 `direnv allow`。开发 shell 不提供独立 `espflash` CLI；需要时按需用 `nix shell nixpkgs#espflash -c espflash ...`（首次可能下载）。`cargo` 默认 runner 是 `cargo p4flash flash`。
+在 x86_64 Linux 上启用 Nix flakes，进入项目根目录后 `nix develop` 或 `direnv allow`。开发环境提供 Rust、`just` 和[无线固件](docs/wireless.md#固件来源与获取)。日常入口是根目录的 [`justfile`](justfile)：
 
 ```sh
-cargo build --locked                 # 默认只构建 firmware
-cargo build --locked --examples      # 只构建，不访问开发板
+just                   # 列出命令，不操作设备
+just build             # 编译默认固件
+just build wifi        # 只编译无线示例
+just check             # 完整本地验证
 ```
 
-**`cargo run`（包括示例）会烧录设备。** 只做开发和测试时，见[本地验证](#本地验证)。无线固件来源、许可与获取方式见[无线模块参考](docs/wireless.md#固件来源与获取)。
+应用名可以用 `async`、`sdio`、`aic`、`wifi`，也可用[示例全名](#示例用途)。默认使用 debug，发布版在命令前加 `profile=release`，如 `just profile=release build wifi`。
+
+**`just run` 和 `just flash` 都会烧录设备**（底层为 `cargo run`，使用 `p4flash` runner）。`just run` 继续监视串口，`just flash` 复位后退出。操作设备前先完成下节检查。
 
 ## 安全前置：确认版本、备份和分区兼容
 
 **先确认芯片修订版。** [esp-hal 的 P4 支持](https://github.com/esp-rs/esp-hal/blob/esp-hal-v1.3.0/esp-metadata/devices/esp32p4/soc.toml)要求芯片 revision ≥ v3.0，开发板丝印 v1.1 不是芯片版本。数据线接 `UART-DEBUG`（CH340X），运行以下命令（会复位设备）：
 
 ```sh
-nix shell nixpkgs#espflash -c espflash board-info
+just board-info  # 按需下载并运行独立 espflash CLI
 ```
 
 芯片版本低于 v3.0 时不要强制烧录。烧录前先**备份需要保留的固件和数据**。默认流程使用 `p4flash`，仅更新已初始化开发板 `0x10000` 处的 factory 应用，不安装引导程序、不写分区表；它比对现有分区表，但不验证已有引导程序，不支持安全启动、安全下载或 Flash 加密。请确认板子使用兼容引导程序和 16 MiB 的 espflash 默认分区布局。
 
-确认上述条件后，`cargo run` 会构建主机工具和默认固件，通过 ROM 串口更新应用（默认 921600），再复位并以 115200 监视 UART0、解码 `defmt`。按下、松开 BOOT 应看到 `BOOT: pressed`、`BOOT: released`。
+确认上述条件后，`just run` 会构建主机工具和默认固件，通过 ROM 串口更新应用（默认 921600），再复位并以 115200 监视 UART0、解码 `defmt`。按下、松开 BOOT 应看到 `BOOT: pressed`、`BOOT: released`。
 
 只有一个 USB 串口且 VID:PID 为 `1a86:7523`（CH340X）时可自动选端口；否则用 `--port` 或 `ESPFLASH_PORT=/dev/ttyUSB0` 指定。传输不稳时用 `ESPFLASH_BAUD=460800` 降速，编译期日志级别用 `DEFMT_LOG=debug` 调整。
 
@@ -35,19 +39,26 @@ nix shell nixpkgs#espflash -c espflash flash --chip esp32p4 --min-chip-rev 3.0 -
 
 ## 应用更新工具 `p4flash`
 
-`cargo p4flash` 自动选择主机目标并构建工具。`p4flash` 先比对应用 MD5，相同则跳过写入。以 `async_probe` 为例：
+`just` 自动选择 ELF 路径并通过 `cargo p4flash` 构建主机工具。`p4flash` 先比对应用 MD5，相同则跳过写入。以下为独立操作，**不是顺序执行的脚本**：
 
 ```sh
-cargo build --release --locked --example async_probe
-cargo p4flash check target/riscv32imafc-unknown-none-elf/release/examples/async_probe
-# 仅监听，ELF 必须与板上应用匹配
-cargo p4flash monitor target/riscv32imafc-unknown-none-elf/release/examples/async_probe --port /dev/ttyUSB0 --capture-ms 15000
+just elf async         # 编译并核验本地镜像，不访问设备
+just run async         # 烧录并监视，Ctrl+C 退出
+just monitor async     # 仅读取串口 15 秒，不主动复位
+just flash wifi        # 烧录 aic8800_boot，不启动监视器
+just wifi '网络名称'   # 复位并配网，终端隐藏输入密码
+just net '网络名称'    # 复位、配网并做板端自检
+just lan '网络名称' 5  # Linux 主机 5 轮局域网检查（原 --net-check）
 ```
+
+`monitor`、`probe`、`wifi`、`net`、`lan`、`reset-sdio` 不重新构建固件，须使用与板上应用匹配的 ELF 和构建配置。可选设置 `WIFI_SSID` 后直接用 `just wifi`、`just net` 或 `just lan`；不要将密码写入配置。
 
 - `check`：只检查本地 ELF，不打开串口，也不接受采集选项。
 - `probe`：连接并校验芯片、Flash 与分区表，不写 Flash，但会复位设备；默认复位后退出。
 - `flash`：写入并校验应用，随后复位；默认交互监视 UART0，`--no-monitor` 仅烧录和复位。
-- `flash`/`probe` 可加 `--capture-ms <正整数毫秒>` 自动结束采集；再加 `--expect <非空字面子串>` 时命中即成功退出，超时未命中则非零退出。普通采集未指定 `--expect` 时，固件报错不会自动判失败。`--reset-sdio` 使用强制成功标记，不能指定 `--expect`。`--no-monitor` 与采集选项互斥。日志写 stdout，进度写 stderr。
+- `just run`、`just probe`、`just monitor` 在应用名后接受采集时长（毫秒）和可选日志子串，例如 `just monitor async 5000 'ASYNC: heartbeat'`。指定子串后命中即成功退出，超时未命中则非零退出。普通采集未指定子串时，固件报错不会自动判失败。日志写 stdout，进度写 stderr。
+- `just net <SSID> [http=example.com] [ntp=time.cloudflare.com] [ms=90000]` 做板端自检，底层为 `probe --wifi-ssid … --self-check --http-host … --ntp-host … --capture-ms …`。板端经 DHCP 取得配置后检查网关解析、ICMP、两次 DNS A、HTTP HEAD（TCP 80，2xx/3xx）和 NTP（UDP 123）；主机只使用串口，收到 `SELF: PASS` 才成功。仅显式自检会主动访问指定目标，不开放 42424；普通 `just wifi` 不变。见[板端自检](docs/wireless.md#板端自检实验性)。
+- Linux 上的 `--net-check 1..30` 仍保留，由 `just lan <SSID> [rounds=5] [ms=45000]` 封装调用：底层为 `probe --wifi-ssid … --capture-ms … --net-check=<rounds>`，依赖主机 `ip`/`ping`，仅此模式短时开放板端 UDP/TCP 42424，仅限可信局域网。见[局域网检查](docs/wireless.md#局域网检查实验性)。
 - `monitor <ELF>` 必须指定 `--capture-ms`，仅在 115200 监听，不主动复位或写入；打开串口可能引起控制线跳变。
 
 各阶段（连接、核对芯片与分区表、写入、校验、复位）输出毫秒累计耗时，从工具启动起算，不含 Cargo 构建时间。`p4flash` 复用 espflash 库的 ROM 传输和 `defmt` 监视器；这块 P4 上 `espflash` 4.7.0 曾在 `--no-stub` 写入校验通过后报 `FlashEnd`，`p4flash` 校验成功后直接硬件复位，不发 `FLASH_END`（[上游修复](https://github.com/esp-rs/espflash/pull/1119)）。该流程已在 ESP32-P4 v3.2 通过 `p4flash` 烧录 `async_probe` 和 `sdio_probe` 验证。单独 `espflash` 不读取 Cargo `[env]`；`espflash --skip-update-check list-ports` 可只检查串口枚举。
@@ -85,7 +96,7 @@ let board = Board::new(peripherals);
 | `aic8800_probe` | 自动校验 SDIO 链路并读取 F1 状态。看到提示后按 BOOT，才配置易失传输模式并通过 FIFO 查询 ROM 标识。全程不加载无线固件。 |
 | `aic8800_boot` | 原样加载 linux-firmware U02C/D80N 四段固件，支持被动扫描、开放 AP 测试和实验性 WPA2-PSK/CCMP 配网/DHCPv4；通过本地适配器接入 `network::run`，不配置蓝牙、GPIO54 或 eFuse。 |
 
-`cargo run` 默认运行 `firmware/src/main.rs`，选示例用 `cargo run --example <名称>`，无需切换 feature。`esp-hal/unstable` 用于访问 SDMMC 和软件中断等 API，不要求 nightly。
+`just run` 默认运行 `firmware/src/main.rs`，选示例用 `just run <名称>`，无需切换 feature。`esp-hal/unstable` 用于访问 SDMMC 和软件中断等 API，不要求 nightly。
 
 ### 启动异步任务与验证唤醒
 
@@ -107,17 +118,15 @@ runtime::run(board.from_cpu_intr2, board.timg0, |spawner, timers| {
 
 ## 本地验证
 
-在仓库根目录通过 `nix develop` 或 direnv 加载环境。裸机默认面向 RISC-V；主机工具和协议测试显式指定 `--target host-tuple`：
+`just check` 一次执行格式检查、裸机工作区及示例构建、发布构建、主机测试和两端 Clippy。也可以单独执行：
 
 ```sh
-cargo fmt --all -- --check
-cargo build --workspace --exclude p4flash --locked
-cargo build --examples --locked
-cargo build --release --locked --bin firmware --examples
-cargo clippy --workspace --exclude p4flash --bins --lib --examples --locked -- -D warnings
-cargo build --release --locked -p p4flash --target host-tuple
-cargo test --locked -p network -p wireless -p p4flash --target host-tuple
-cargo clippy --locked -p wireless -p network -p p4flash --target host-tuple --all-targets -- -D warnings
+just fmt             # 格式化源码和 justfile，会修改文件
+just examples        # 构建全部示例
+just release         # 发布版固件、示例和 p4flash
+just test            # 全部主机测试
+just test wireless   # 只测指定包
+just lint            # 裸机和主机 Clippy
 ```
 
 以上只验证编译、主机测试和静态检查，不能替代实板验证；需要烧录或访问串口的步骤见上文及无线参考。

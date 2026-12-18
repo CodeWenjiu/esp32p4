@@ -18,7 +18,8 @@ doctest = false
 defmt.workspace = true
 embassy-executor.workspace = true
 esp-bootloader-esp-idf = { version = "0.7", default-features = false, features = ["esp32p4"] }
-esp-hal.workspace = true
+# Preserve the SDMMC error before the HAL collapses several causes into MmcError::Crc.
+esp-hal = { workspace = true, features = ["defmt"] }
 espp4-a.workspace = true
 p4-runtime = { path = "../crates/p4-runtime" }
 

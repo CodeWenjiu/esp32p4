@@ -12,7 +12,11 @@ use wireless::aic8800::{
 pub enum RadioError {
     Identity(IdentityError),
     Busy(Status),
-    VersionTimeout { before: Status, awake: Status },
+    VersionTimeout {
+        stage: fullmac::VersionStage,
+        before: Status,
+        awake: Status,
+    },
     Transfer(TransferError),
     Protocol(fullmac::Error<TransferError>),
 }
@@ -48,7 +52,7 @@ impl<'a> Aic8800<'a> {
         Ok((channel, status))
     }
 
-    /// Restore volatile V3 settings after CCCR reset. Only accept a running
+    /// Restore volatile V3 settings after restarting F1. Only accept a running
     /// FullMAC; Q1 alone does not authorize a ROM upload or prove liveness.
     pub async fn attach_after_reset(
         mut self,
@@ -109,7 +113,11 @@ impl Channel<'_> {
             return Err(RadioError::Busy(awake));
         }
         Radio::attach(self).await.map_err(|error| match error {
-            fullmac::Error::Timeout(4) => RadioError::VersionTimeout { before, awake },
+            fullmac::Error::VersionTimeout(stage) => RadioError::VersionTimeout {
+                stage,
+                before,
+                awake,
+            },
             other => RadioError::Protocol(other),
         })
     }

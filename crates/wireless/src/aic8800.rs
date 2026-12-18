@@ -103,6 +103,7 @@ pub enum Error<E> {
     InactiveFunction { enabled: u8, ready: u8 },
     Command(CommandError<E>),
     FunctionNotReady,
+    FunctionStillEnabled(u8),
     TransferStillActive(u32),
     BlockSizeMismatch(u16),
 }
@@ -192,6 +193,30 @@ pub async fn reset_sdio<E>(
     init(command, delay_ms).await
 }
 
+/// Restart just F1 on an identified, selected D40LN. Unlike whole-card RES,
+/// this keeps the selection valid and never relies on an old RCA after RES.
+pub async fn reset_function<E>(
+    mut command: impl AsyncFnMut(Command, u32) -> Result<u32, E>,
+    mut delay_ms: impl AsyncFnMut(u32),
+) -> Result<Info, Error<E>> {
+    resume_selected(&mut command).await?;
+    finish_interrupted_transfer(&mut command, &mut delay_ms).await?;
+    let enabled = sdio::f0(&mut command, IO_ENABLE, None)
+        .await
+        .map_err(Error::Command)?;
+    sdio::f0(&mut command, IO_ENABLE, Some(enabled & !F1))
+        .await
+        .map_err(Error::Command)?;
+    delay_ms(2).await;
+    let disabled = sdio::f0(&mut command, IO_ENABLE, None)
+        .await
+        .map_err(Error::Command)?;
+    if disabled & F1 != 0 {
+        return Err(Error::FunctionStillEnabled(disabled));
+    }
+    enable_function(command, delay_ms, None).await
+}
+
 /// Enumerate the card before making any writes. Only standard Function 0
 /// registers are changed; this does not start Wi-Fi or load radio firmware.
 /// Supply initial clocks first and a bounded transport for every command.
@@ -207,6 +232,14 @@ pub async fn init<E>(
         return Err(Error::UnsupportedCard(card));
     }
 
+    enable_function(command, delay_ms, Some(card)).await
+}
+
+async fn enable_function<E>(
+    mut command: impl AsyncFnMut(Command, u32) -> Result<u32, E>,
+    mut delay_ms: impl AsyncFnMut(u32),
+    enumeration: Option<Card>,
+) -> Result<Info, Error<E>> {
     let mut f0 = async |addr, write| {
         sdio::f0(&mut command, addr, write)
             .await
@@ -229,7 +262,7 @@ pub async fn init<E>(
     let [lo, hi] = BLOCK_SIZE.to_le_bytes();
     f0(F1_BLOCK_SIZE, Some(lo)).await?;
     f0(F1_BLOCK_SIZE + 1, Some(hi)).await?;
-    verify_block_size(&mut command, Some(card)).await
+    verify_block_size(&mut command, enumeration).await
 }
 
 async fn verify_block_size<E>(
