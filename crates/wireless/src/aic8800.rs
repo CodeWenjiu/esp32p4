@@ -11,7 +11,7 @@ pub mod sta;
 mod wpa2;
 pub use wpa2::Failure as AuthenticationError;
 
-use crate::sdio::{self, Card, CardId, Command, CommandError, ProbeError};
+use crate::sdio::{self, Card, CardId, Command, CommandBus, CommandError, ProbeError};
 
 pub const D40LN: CardId = CardId {
     manufacturer: 0xc8a1,
@@ -44,7 +44,7 @@ impl Status {
     /// Data path only. D80N uses all eight Q1 bits and reserves two buffers;
     /// control messages do not use this credit check. This is not a block count.
     pub fn data_credits(self) -> u8 {
-        self.q1.saturating_sub(2)
+        data_credits(self.q1)
     }
 
     /// D80N aicwf_sdio_hal_irqhandler tests the full status byte before
@@ -71,20 +71,51 @@ impl Status {
     }
 }
 
+async fn read_f1<E>(
+    bus: &mut impl CommandBus<Error = E>,
+    addr: u32,
+) -> Result<u8, CommandError<E>> {
+    let arg = (1 << 28) | (addr << 9); // CMD52, read, function 1, RAW clear
+    sdio::send(bus, Command::Cmd52, arg)
+        .await
+        .map(|r5| r5 as u8)
+}
+
+fn data_credits(q1: u8) -> u8 {
+    q1.saturating_sub(2)
+}
+
+/// TX needs a fresh Q1 sample, not a snapshot of the receive queue.
+pub async fn read_data_credits<E>(
+    bus: &mut impl CommandBus<Error = E>,
+) -> Result<u8, CommandError<E>> {
+    read_f1(bus, FLOW_CTRL_Q1).await.map(data_credits)
+}
+
+/// Poll MISC once. Preserve the original count and collect diagnostic context
+/// only for nonempty queues or interrupts, including IRQs with zero RX blocks.
+pub async fn poll_rx_status<E>(
+    bus: &mut impl CommandBus<Error = E>,
+) -> Result<Option<Status>, CommandError<E>> {
+    let misc = read_f1(bus, MISC_INT_STATUS).await?;
+    if misc == 0 {
+        return Ok(None);
+    }
+    Ok(Some(Status {
+        pending: read_f1(bus, INTR_PENDING).await?,
+        q1: read_f1(bus, FLOW_CTRL_Q1).await?,
+        misc,
+    }))
+}
+
 /// Sample F1 without acknowledging interrupts or consuming FIFO data.
 pub async fn read_status<E>(
-    mut command: impl AsyncFnMut(Command, u32) -> Result<u32, E>,
+    bus: &mut impl CommandBus<Error = E>,
 ) -> Result<Status, CommandError<E>> {
-    let mut read = async |addr: u32| {
-        let arg = (1 << 28) | (addr << 9); // CMD52, read, function 1, RAW clear
-        sdio::send(&mut command, Command::Cmd52, arg)
-            .await
-            .map(|r5| r5 as u8)
-    };
     Ok(Status {
-        pending: read(INTR_PENDING).await?,
-        q1: read(FLOW_CTRL_Q1).await?,
-        misc: read(MISC_INT_STATUS).await?,
+        pending: read_f1(bus, INTR_PENDING).await?,
+        q1: read_f1(bus, FLOW_CTRL_Q1).await?,
+        misc: read_f1(bus, MISC_INT_STATUS).await?,
     })
 }
 
@@ -111,12 +142,9 @@ pub enum Error<E> {
 /// Read-only recovery for a D40LN still selected after a host-only reset.
 /// Used after an initial CMD5(0) timeout or as the preflight for an explicit
 /// reset of the dedicated wireless slot. Never assume the device is selected.
-pub async fn resume_selected<E>(
-    mut command: impl AsyncFnMut(Command, u32) -> Result<u32, E>,
-) -> Result<Info, Error<E>> {
-    let mut read_id = async || {
-        sdio::read_card_id_async(async |addr| sdio::f0(&mut command, addr, None).await).await
-    };
+pub async fn resume_selected<E>(bus: &mut impl CommandBus<Error = E>) -> Result<Info, Error<E>> {
+    let mut read_id =
+        async || sdio::read_card_id(async |addr| sdio::f0(bus, addr, None).await).await;
     // R5 may report an illegal command from the preceding CMD5. Retry
     // this read once before concluding that the CIS is inaccessible.
     let id = match read_id().await {
@@ -131,38 +159,38 @@ pub async fn resume_selected<E>(
     if id != Some(D40LN) {
         return Err(Error::ResumeIdentity(id));
     }
-    let enabled = sdio::f0(&mut command, IO_ENABLE, None)
+    let enabled = sdio::f0(bus, IO_ENABLE, None)
         .await
         .map_err(Error::Command)?;
-    let ready = sdio::f0(&mut command, IO_READY, None)
+    let ready = sdio::f0(bus, IO_READY, None)
         .await
         .map_err(Error::Command)?;
     if enabled & ready & F1 == 0 {
         return Err(Error::InactiveFunction { enabled, ready });
     }
-    verify_block_size(&mut command, None).await
+    verify_block_size(bus, None).await
 }
 
 /// Only after `resume_selected` has verified the D40LN on the dedicated slot.
 /// An interrupted F1 CMD53 can leave DAT active even after a host reset.
 /// Never continue a partial FIFO read or set the CCCR card-reset bit.
 pub async fn finish_interrupted_transfer<E>(
-    mut command: impl AsyncFnMut(Command, u32) -> Result<u32, E>,
+    bus: &mut impl CommandBus<Error = E>,
     mut delay_ms: impl AsyncFnMut(u32),
 ) -> Result<(), Error<E>> {
     const STATE: u32 = 3 << 12;
     const TRN: u32 = 2 << 12;
-    let r5 = sdio::send(&mut command, Command::Cmd52, IO_READY << 9)
+    let r5 = sdio::send(bus, Command::Cmd52, IO_READY << 9)
         .await
         .map_err(Error::Command)?;
     if r5 & STATE != TRN {
         return Ok(());
     }
-    sdio::f0(&mut command, IO_ABORT, Some(1))
+    sdio::f0(bus, IO_ABORT, Some(1))
         .await
         .map_err(Error::Command)?;
     delay_ms(1).await;
-    let after = sdio::send(&mut command, Command::Cmd52, IO_READY << 9)
+    let after = sdio::send(bus, Command::Cmd52, IO_READY << 9)
         .await
         .map_err(Error::Command)?;
     if after & STATE == TRN {
@@ -179,42 +207,42 @@ pub async fn finish_interrupted_transfer<E>(
 /// The host must already be at the initial one-bit clock. Do not fall back to
 /// `resume_selected` after RES: only a fresh RCA and CIS can authorize F1.
 pub async fn reset_sdio<E>(
-    mut command: impl AsyncFnMut(Command, u32) -> Result<u32, E>,
+    bus: &mut impl CommandBus<Error = E>,
     mut delay_ms: impl AsyncFnMut(u32),
 ) -> Result<Info, Error<E>> {
-    resume_selected(&mut command).await?;
-    finish_interrupted_transfer(&mut command, &mut delay_ms).await?;
+    resume_selected(bus).await?;
+    finish_interrupted_transfer(bus, &mut delay_ms).await?;
     // SDIO Simplified Specification 2.0 §4.4: set RES, leave ASx clear.
-    sdio::f0(&mut command, IO_ABORT, Some(1 << 3))
+    sdio::f0(bus, IO_ABORT, Some(1 << 3))
         .await
         .map_err(Error::Command)?;
     // Host settling interval, not a vendor-specific power-on timing.
     delay_ms(10).await;
-    init(command, delay_ms).await
+    init(bus, delay_ms).await
 }
 
 /// Restart just F1 on an identified, selected D40LN. Unlike whole-card RES,
 /// this keeps the selection valid and never relies on an old RCA after RES.
 pub async fn reset_function<E>(
-    mut command: impl AsyncFnMut(Command, u32) -> Result<u32, E>,
+    bus: &mut impl CommandBus<Error = E>,
     mut delay_ms: impl AsyncFnMut(u32),
 ) -> Result<Info, Error<E>> {
-    resume_selected(&mut command).await?;
-    finish_interrupted_transfer(&mut command, &mut delay_ms).await?;
-    let enabled = sdio::f0(&mut command, IO_ENABLE, None)
+    resume_selected(bus).await?;
+    finish_interrupted_transfer(bus, &mut delay_ms).await?;
+    let enabled = sdio::f0(bus, IO_ENABLE, None)
         .await
         .map_err(Error::Command)?;
-    sdio::f0(&mut command, IO_ENABLE, Some(enabled & !F1))
+    sdio::f0(bus, IO_ENABLE, Some(enabled & !F1))
         .await
         .map_err(Error::Command)?;
     delay_ms(2).await;
-    let disabled = sdio::f0(&mut command, IO_ENABLE, None)
+    let disabled = sdio::f0(bus, IO_ENABLE, None)
         .await
         .map_err(Error::Command)?;
     if disabled & F1 != 0 {
         return Err(Error::FunctionStillEnabled(disabled));
     }
-    enable_function(command, delay_ms, None).await
+    enable_function(bus, delay_ms, None).await
 }
 
 /// Enumerate the card before making any writes. Only standard Function 0
@@ -222,29 +250,25 @@ pub async fn reset_function<E>(
 /// Supply initial clocks first and a bounded transport for every command.
 /// Cancellation after enabling F1 may leave the card partially configured.
 pub async fn init<E>(
-    mut command: impl AsyncFnMut(Command, u32) -> Result<u32, E>,
+    bus: &mut impl CommandBus<Error = E>,
     mut delay_ms: impl AsyncFnMut(u32),
 ) -> Result<Info, Error<E>> {
-    let card = sdio::probe_async(&mut command, &mut delay_ms)
+    let card = sdio::probe(bus, &mut delay_ms)
         .await
         .map_err(Error::Probe)?;
     if card.id != Some(D40LN) || card.functions != 1 {
         return Err(Error::UnsupportedCard(card));
     }
 
-    enable_function(command, delay_ms, Some(card)).await
+    enable_function(bus, delay_ms, Some(card)).await
 }
 
 async fn enable_function<E>(
-    mut command: impl AsyncFnMut(Command, u32) -> Result<u32, E>,
+    bus: &mut impl CommandBus<Error = E>,
     mut delay_ms: impl AsyncFnMut(u32),
     enumeration: Option<Card>,
 ) -> Result<Info, Error<E>> {
-    let mut f0 = async |addr, write| {
-        sdio::f0(&mut command, addr, write)
-            .await
-            .map_err(Error::Command)
-    };
+    let mut f0 = async |addr, write| sdio::f0(bus, addr, write).await.map_err(Error::Command);
     let enabled = f0(IO_ENABLE, None).await?;
     if enabled & F1 == 0 {
         f0(IO_ENABLE, Some(enabled | F1)).await?;
@@ -262,18 +286,18 @@ async fn enable_function<E>(
     let [lo, hi] = BLOCK_SIZE.to_le_bytes();
     f0(F1_BLOCK_SIZE, Some(lo)).await?;
     f0(F1_BLOCK_SIZE + 1, Some(hi)).await?;
-    verify_block_size(&mut command, enumeration).await
+    verify_block_size(bus, enumeration).await
 }
 
 async fn verify_block_size<E>(
-    command: &mut impl AsyncFnMut(Command, u32) -> Result<u32, E>,
+    bus: &mut impl CommandBus<Error = E>,
     enumeration: Option<Card>,
 ) -> Result<Info, Error<E>> {
     let block_size = u16::from_le_bytes([
-        sdio::f0(command, F1_BLOCK_SIZE, None)
+        sdio::f0(bus, F1_BLOCK_SIZE, None)
             .await
             .map_err(Error::Command)?,
-        sdio::f0(command, F1_BLOCK_SIZE + 1, None)
+        sdio::f0(bus, F1_BLOCK_SIZE + 1, None)
             .await
             .map_err(Error::Command)?,
     ]);

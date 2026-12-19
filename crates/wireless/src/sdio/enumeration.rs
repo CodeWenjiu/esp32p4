@@ -1,4 +1,4 @@
-use super::{CardId, CisError, immediate, read_card_id_async};
+use super::{CardId, CisError, immediate, read_card_id};
 
 const READY: u32 = 1 << 31;
 const MEMORY_PRESENT: u32 = 1 << 27;
@@ -13,6 +13,25 @@ pub enum Command {
     Cmd5 = 5,
     Cmd7 = 7,
     Cmd52 = 52,
+}
+
+/// Issue one command with a bounded timeout. Return the raw short response
+/// (zero for CMD0); the protocol checks the card's status bits.
+pub trait CommandBus {
+    /// Host transfer failures only. Use `!` for an infallible transport;
+    /// the card can still report a protocol error in its response.
+    type Error;
+
+    fn command(&mut self, cmd: Command, arg: u32)
+    -> impl Future<Output = Result<u32, Self::Error>>;
+}
+
+impl<E, F: AsyncFnMut(Command, u32) -> Result<u32, E>> CommandBus for F {
+    type Error = E;
+
+    async fn command(&mut self, cmd: Command, arg: u32) -> Result<u32, E> {
+        self(cmd, arg).await
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,26 +66,24 @@ pub struct Card {
     pub id: Option<CardId>,
 }
 
-/// Enumerate a single 3.3 V, I/O-only card after the host has supplied the
-/// initial clocks. The transport returns the short response payload (or 0
-/// for CMD0), with a bounded timeout per command. Never writes via CMD52.
-pub fn probe<E>(
+/// Blocking diagnostic adapter for [`probe`]. Both callbacks must complete
+/// synchronously, with a bounded timeout per command.
+pub fn blocking_probe<E>(
     mut command: impl FnMut(Command, u32) -> Result<u32, E>,
     mut delay_ms: impl FnMut(u32),
 ) -> Result<Card, ProbeError<E>> {
-    immediate(probe_async(
-        async |cmd, arg| command(cmd, arg),
-        async |ms| delay_ms(ms),
-    ))
+    let mut bus = async |cmd, arg| command(cmd, arg);
+    immediate(probe(&mut bus, async |ms| delay_ms(ms)))
 }
 
 pub(crate) async fn send<E>(
-    command: &mut impl AsyncFnMut(Command, u32) -> Result<u32, E>,
+    bus: &mut impl CommandBus<Error = E>,
     cmd: Command,
     arg: u32,
 ) -> Result<u32, CommandError<E>> {
     use Command::*;
-    let response = command(cmd, arg)
+    let response = bus
+        .command(cmd, arg)
         .await
         .map_err(|source| CommandError::Host { cmd, arg, source })?;
     let errors = match cmd {
@@ -83,26 +100,22 @@ pub(crate) async fn send<E>(
 
 // Function 0 only, RAW clear. Check R5 even for writes.
 pub(crate) async fn f0<E>(
-    command: &mut impl AsyncFnMut(Command, u32) -> Result<u32, E>,
+    bus: &mut impl CommandBus<Error = E>,
     addr: u32,
     write: Option<u8>,
 ) -> Result<u8, CommandError<E>> {
     let arg = (addr << 9) | write.map_or(0, |byte| (1 << 31) | u32::from(byte));
-    send(command, Command::Cmd52, arg).await.map(|r5| r5 as u8)
+    send(bus, Command::Cmd52, arg).await.map(|r5| r5 as u8)
 }
 
-/// Same read-only enumeration as [`probe`], with asynchronous commands and delays.
-/// The host supplies initial clocks and enforces a deadline for each command.
-pub async fn probe_async<E>(
-    mut command: impl AsyncFnMut(Command, u32) -> Result<u32, E>,
+/// Enumerate a single 3.3 V, I/O-only card after the host supplies initial
+/// clocks. Never writes via CMD52. Delays are in milliseconds.
+pub async fn probe<E>(
+    bus: &mut impl CommandBus<Error = E>,
     mut delay_ms: impl AsyncFnMut(u32),
 ) -> Result<Card, ProbeError<E>> {
     use Command::*;
-    let mut issue = async |cmd, arg| {
-        send(&mut command, cmd, arg)
-            .await
-            .map_err(ProbeError::Command)
-    };
+    let mut issue = async |cmd, arg| send(bus, cmd, arg).await.map_err(ProbeError::Command);
     issue(Cmd0, 0).await?;
     delay_ms(1).await;
     let inquiry = issue(Cmd5, 0).await?;
@@ -138,7 +151,7 @@ pub async fn probe_async<E>(
     }
     issue(Cmd7, u32::from(rca) << 16).await?;
 
-    let id = read_card_id_async(async |addr| f0(&mut command, addr, None).await)
+    let id = read_card_id(async |addr| f0(bus, addr, None).await)
         .await
         .map_err(ProbeError::Cis)?;
     Ok(Card {

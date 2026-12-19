@@ -2,7 +2,7 @@
 //! Keep raw memory operations private and never retry an unconfirmed command.
 use super::{
     control::Identity,
-    fullmac::{Error, Radio, Transport},
+    fullmac::{Error, Poll, Radio, Transport},
 };
 use sha2::{Digest, Sha256};
 
@@ -172,8 +172,11 @@ impl<T: Transport> Radio<T> {
         let mut args = [0; 8];
         args[..4].copy_from_slice(&addr.to_le_bytes());
         args[4..].copy_from_slice(&mode.to_le_bytes());
-        // bootstatus is opaque hardware information, not a success boolean.
-        Ok(u32::from_le_bytes(self.request(0x40d, &args).await?))
+        // START_APP may run calibration synchronously. Its status is opaque.
+        let mut status = [0; 4];
+        self.request_into(0x40d, &args, &mut status, 6000, Poll::Active)
+            .await?;
+        Ok(u32::from_le_bytes(status))
     }
 
     async fn run_once(

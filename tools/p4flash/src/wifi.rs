@@ -15,12 +15,17 @@ use crate::capture;
 const READY: &str = "AIC: Wi-Fi provisioning ready v1\r\n";
 const RECEIVED: &str = "AIC: Wi-Fi profile received\r\n";
 const RESET_VERIFIED: &str = "AIC: SDIO recovery verified\r\n";
+const TIMING_VERIFIED: &str = "AIC: SDIO timing verified\r\n";
 
 const TARGETS_READY: &str = "SELF: targets ready v1\r\n";
 const PASSED: &str = "SELF: PASS\r\n";
+const SDIO40_PASSED: &str = "SELF: PASS SDIO40\r\n";
+const DOWNLOAD_PASSED_SDIO20: &str = "DOWNLOAD: PASS SDIO20\r\n";
+const DOWNLOAD_PASSED_SDIO40: &str = "DOWNLOAD: PASS SDIO40\r\n";
 
 pub(super) enum Check {
     Lan(u8),
+    Bench(u8),
     Board(Frame),
 }
 
@@ -40,10 +45,31 @@ pub(super) fn profile(
     password: Option<String>,
     check: Option<&Check>,
 ) -> Result<Frame> {
-    if let Some(Check::Board(targets)) = check
-        && let Some((http, ntp)) = provision::decode_targets(targets)
-    {
-        eprintln!("[net] board will query DNS, HTTP {http}:80 and NTP {ntp}:123");
+    if let Some(Check::Board(targets)) = check {
+        if let Some(plan) = provision::decode_download(targets) {
+            eprintln!(
+                "[net] board will HTTP GET over TCP {}:{} (up to 16 MiB){}",
+                plan.host,
+                plan.port,
+                if plan.high_speed {
+                    " over SDIO 40 MHz"
+                } else {
+                    ""
+                }
+            );
+        } else if let Some(plan) = provision::decode_plan(targets) {
+            eprintln!(
+                "[net] board will query DNS, HTTP {}:80 and NTP {}:123 for {} round(s){}",
+                plan.http,
+                plan.ntp,
+                plan.rounds,
+                if plan.high_speed {
+                    " over SDIO 40 MHz"
+                } else {
+                    ""
+                }
+            );
+        }
     }
     let password = Zeroizing::new(match password {
         Some(value) => value,
@@ -52,6 +78,7 @@ pub(super) fn profile(
     let mut profile = derive(ssid.as_bytes(), password.as_bytes())?;
     let valid = match check {
         Some(Check::Lan(_)) => provision::enable_net_check(&mut profile),
+        Some(Check::Bench(_)) => provision::enable_bench(&mut profile),
         Some(Check::Board(_)) => provision::enable_self_check(&mut profile),
         None => true,
     };
@@ -95,6 +122,17 @@ impl<P: InputParser> InputParser for Framed<P> {
     }
 }
 
+fn has_marker(text: &str, marker: &str) -> bool {
+    let marker = marker.trim_end_matches(['\r', '\n']);
+    text.lines().any(|line| {
+        line == marker
+            || line
+                .strip_prefix('[')
+                .and_then(|rest| rest.split_once("] "))
+                .is_some_and(|(_, message)| message == marker)
+    })
+}
+
 impl<P: InputParser> Framed<P> {
     fn wait_for(
         &mut self,
@@ -113,10 +151,12 @@ impl<P: InputParser> Framed<P> {
             {
                 miette::bail!("firmware stopped: {reason}");
             }
-            Ok(text.contains(marker))
+            Ok(has_marker(&text, marker))
         })?;
-        let stage = if marker == PASSED {
+        let stage = if marker == PASSED || marker == SDIO40_PASSED {
             "board self-check"
+        } else if marker == DOWNLOAD_PASSED_SDIO20 || marker == DOWNLOAD_PASSED_SDIO40 {
+            "board download"
         } else {
             marker.trim_end()
         };
@@ -155,13 +195,24 @@ pub(super) fn run(
         .set_timeout(Duration::from_millis(250))
         .into_diagnostic()?;
     let reset = provision::is_sdio_reset(&profile);
+    let timing = provision::SdioTiming::decode(&profile).is_some();
     serial.write_all(&profile[..]).into_diagnostic()?;
     drop(profile);
     if reset {
         return parser.wait_for(serial, remaining(), RESET_VERIFIED);
     }
+    if timing {
+        return parser.wait_for(serial, remaining(), TIMING_VERIFIED);
+    }
     match check {
         Some(Check::Board(targets)) => {
+            let download = provision::decode_download(&targets);
+            let high_speed = download
+                .as_ref()
+                .map(|plan| plan.high_speed)
+                .unwrap_or_else(|| {
+                    provision::decode_plan(&targets).is_some_and(|plan| plan.high_speed)
+                });
             parser.wait_for(
                 serial,
                 remaining().min(Duration::from_secs(3)),
@@ -171,12 +222,33 @@ pub(super) fn run(
                 .set_timeout(Duration::from_millis(250))
                 .into_diagnostic()?;
             serial.write_all(&targets[..]).into_diagnostic()?;
-            parser.wait_for(serial, remaining(), PASSED)?;
-            eprintln!("[net] PASS: board self-check");
+            let marker = match (download.is_some(), high_speed) {
+                (true, true) => DOWNLOAD_PASSED_SDIO40,
+                (true, false) => DOWNLOAD_PASSED_SDIO20,
+                (false, true) => SDIO40_PASSED,
+                (false, false) => PASSED,
+            };
+            parser.wait_for(serial, remaining(), marker)?;
+            if let Some(plan) = download {
+                eprintln!(
+                    "[net] PASS: board download {}:{} (up to 16 MiB){}",
+                    plan.host,
+                    plan.port,
+                    if high_speed { " (SDIO 40 MHz)" } else { "" }
+                );
+            } else {
+                eprintln!(
+                    "[net] PASS: board self-check{}",
+                    if high_speed { " (SDIO 40 MHz)" } else { "" }
+                );
+            }
             return Ok(());
         }
         Some(Check::Lan(rounds)) => {
             return crate::net_check::run(serial, &mut parser, remaining(), rounds, RECEIVED);
+        }
+        Some(Check::Bench(rounds)) => {
+            return crate::net_check::bench(serial, &mut parser, remaining(), rounds, RECEIVED);
         }
         None => {}
     }
@@ -195,7 +267,13 @@ mod tests {
     #[cfg(unix)]
     impl InputParser for Passthrough {
         fn feed(&mut self, bytes: &[u8], out: &mut dyn Write) {
-            out.write_all(bytes).unwrap();
+            // Like the real decoder, emit the payload, not the UART envelope.
+            let payload = bytes
+                .strip_prefix(&[0xff, 0])
+                .unwrap()
+                .strip_suffix(&[0])
+                .unwrap();
+            out.write_all(payload).unwrap();
         }
     }
 
@@ -208,14 +286,25 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn checked_reset() -> CheckedProfile {
+    fn checked(frame: provision::Frame) -> CheckedProfile {
         use md5::{Digest, Md5};
         let app = b"application";
-        verify(
-            provision::sdio_reset(),
-            app,
-            u128::from_be_bytes(Md5::digest(app).into()),
-        )
+        verify(frame, app, u128::from_be_bytes(Md5::digest(app).into())).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn checked_reset() -> CheckedProfile {
+        checked(provision::sdio_reset())
+    }
+
+    #[cfg(unix)]
+    fn timing_frame() -> provision::Frame {
+        provision::SdioTiming {
+            mhz: 40,
+            phase: 3,
+            divider: 2,
+        }
+        .encode()
         .unwrap()
     }
 
@@ -226,6 +315,36 @@ mod tests {
         let mut frame = provision::encode(b"Test", &[5; 32]).unwrap();
         assert!(provision::enable_self_check(&mut frame));
         verify(frame, app, u128::from_be_bytes(Md5::digest(app).into())).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn board_exchange(targets: provision::Frame, reply: &[u8], duration: Duration) -> Result<()> {
+        let (mut client, mut peer) = serialport::TTYPort::pair().unwrap();
+        let expected = targets.clone();
+        let reply = reply.to_vec();
+        peer.write_all(&framed(READY)).unwrap();
+        peer.set_timeout(Duration::from_secs(1)).unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut profile = [0; provision::SIZE];
+            peer.read_exact(&mut profile).unwrap();
+            assert!(provision::is_self_check(&provision::Frame::new(profile)));
+            peer.write_all(&framed(TARGETS_READY)).unwrap();
+            let mut got = [0; provision::SIZE];
+            peer.read_exact(&mut got).unwrap();
+            assert_eq!(got, *expected);
+            peer.write_all(&reply).unwrap();
+            peer
+        });
+        let result = run(
+            &mut client,
+            Passthrough,
+            checked_self(),
+            duration,
+            None,
+            Some(Check::Board(targets)),
+        );
+        assert_eq!(responder.join().unwrap().bytes_to_read().unwrap(), 0);
+        result
     }
 
     #[cfg(unix)]
@@ -305,6 +424,61 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("timed out"));
         assert_eq!(peer.bytes_to_read().unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sdio_timing_handshake_writes_frame_once_and_requires_timing_marker() {
+        let (mut client, mut peer) = serialport::TTYPort::pair().unwrap();
+        // Raw ROM/console text must not abort a valid framed exchange.
+        peer.write_all(FIRMWARE_ERROR.as_bytes()).unwrap();
+        peer.write_all(&framed(READY)).unwrap();
+        peer.set_timeout(Duration::from_secs(1)).unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut got = [0; provision::SIZE];
+            peer.read_exact(&mut got).unwrap();
+            assert_eq!(got, *timing_frame());
+            peer.write_all(FIRMWARE_ERROR.as_bytes()).unwrap();
+            peer.write_all(&framed(TIMING_VERIFIED)).unwrap();
+            peer
+        });
+        run(
+            &mut client,
+            Passthrough,
+            checked(timing_frame()),
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(responder.join().unwrap().bytes_to_read().unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sdio_timing_rejects_reset_marker_and_unframed_timing_marker() {
+        let (mut client, mut peer) = serialport::TTYPort::pair().unwrap();
+        peer.write_all(&framed(READY)).unwrap();
+        peer.set_timeout(Duration::from_secs(1)).unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut got = [0; provision::SIZE];
+            peer.read_exact(&mut got).unwrap();
+            assert_eq!(got, *timing_frame());
+            peer.write_all(TIMING_VERIFIED.as_bytes()).unwrap();
+            peer.write_all(&framed(RESET_VERIFIED)).unwrap();
+            peer
+        });
+        let err = run(
+            &mut client,
+            Passthrough,
+            checked(timing_frame()),
+            Duration::from_millis(150),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+        assert_eq!(responder.join().unwrap().bytes_to_read().unwrap(), 0);
     }
 
     #[cfg(unix)]
@@ -459,6 +633,122 @@ mod tests {
             Passthrough,
             checked_self(),
             Duration::from_secs(1),
+            None,
+            Some(Check::Board(targets)),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+        assert_eq!(responder.join().unwrap().bytes_to_read().unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn board_sdio_high_speed_handshake_requires_framed_sdio40_passed() {
+        let (mut client, mut peer) = serialport::TTYPort::pair().unwrap();
+        let targets = provision::high_speed_targets("example.test", "ntp.test", 2).unwrap();
+        let expected = targets.clone();
+        peer.write_all(&framed(READY)).unwrap();
+        peer.set_timeout(Duration::from_secs(1)).unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut profile = [0; provision::SIZE];
+            peer.read_exact(&mut profile).unwrap();
+            assert!(provision::is_self_check(&provision::Frame::new(profile)));
+            peer.write_all(&framed(TARGETS_READY)).unwrap();
+            let mut got = [0; provision::SIZE];
+            peer.read_exact(&mut got).unwrap();
+            assert_eq!(got, *expected);
+            peer.write_all(&framed(SDIO40_PASSED)).unwrap();
+            peer
+        });
+        run(
+            &mut client,
+            Passthrough,
+            checked_self(),
+            Duration::from_secs(2),
+            None,
+            Some(Check::Board(targets)),
+        )
+        .unwrap();
+        assert_eq!(responder.join().unwrap().bytes_to_read().unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn board_download_handshake_requires_matching_framed_marker() {
+        for (high_speed, marker) in [
+            (false, DOWNLOAD_PASSED_SDIO20),
+            (true, DOWNLOAD_PASSED_SDIO40),
+        ] {
+            let targets =
+                provision::download_targets("http://example.test/1MB.zip", high_speed).unwrap();
+            for reply in [framed(marker), framed(&format!("[INFO] {marker}"))] {
+                board_exchange(targets.clone(), &reply, Duration::from_secs(2)).unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn board_download_rejects_wrong_and_unframed_markers() {
+        for (high_speed, marker) in [
+            (false, DOWNLOAD_PASSED_SDIO20),
+            (true, DOWNLOAD_PASSED_SDIO40),
+        ] {
+            let targets =
+                provision::download_targets("http://example.test/1MB.zip", high_speed).unwrap();
+            let wrong = if high_speed {
+                DOWNLOAD_PASSED_SDIO20
+            } else {
+                DOWNLOAD_PASSED_SDIO40
+            };
+            for reply in [
+                framed(wrong),
+                framed(PASSED),
+                framed(SDIO40_PASSED),
+                framed(&format!("x{marker}")),
+                marker.as_bytes().to_vec(),
+            ] {
+                let err = board_exchange(targets.clone(), &reply, Duration::from_millis(150))
+                    .unwrap_err();
+                assert!(err.to_string().contains("timed out"), "{err}");
+            }
+        }
+        let self_targets = provision::targets("example.test", "ntp.test").unwrap();
+        for marker in [DOWNLOAD_PASSED_SDIO20, DOWNLOAD_PASSED_SDIO40] {
+            let err = board_exchange(
+                self_targets.clone(),
+                &framed(marker),
+                Duration::from_millis(150),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("timed out"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn board_sdio_high_speed_rejects_ordinary_pass_and_unframed_marker() {
+        let (mut client, mut peer) = serialport::TTYPort::pair().unwrap();
+        let targets = provision::high_speed_targets("example.test", "ntp.test", 1).unwrap();
+        let expected = targets.clone();
+        peer.write_all(&framed(READY)).unwrap();
+        peer.set_timeout(Duration::from_secs(1)).unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut profile = [0; provision::SIZE];
+            peer.read_exact(&mut profile).unwrap();
+            peer.write_all(&framed(TARGETS_READY)).unwrap();
+            let mut got = [0; provision::SIZE];
+            peer.read_exact(&mut got).unwrap();
+            assert_eq!(got, *expected);
+            peer.write_all(&framed(PASSED)).unwrap();
+            peer.write_all(SDIO40_PASSED.as_bytes()).unwrap();
+            peer
+        });
+        let err = run(
+            &mut client,
+            Passthrough,
+            checked_self(),
+            Duration::from_millis(150),
             None,
             Some(Check::Board(targets)),
         )

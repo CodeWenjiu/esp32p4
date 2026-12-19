@@ -1,6 +1,6 @@
 //! Negotiate a 3.3 V SDIO link, checking the actual data lines at every step.
 
-use super::{CISTPL_FUNCE, CisError, CommandError, f0, read_tuple};
+use super::{CISTPL_FUNCE, CisError, CommandBus, CommandError, f0, read_tuple};
 
 const REVISION: u32 = 0x00;
 const BUS_INTERFACE: u32 = 0x07;
@@ -72,11 +72,9 @@ pub enum Error<E> {
     },
 }
 
-/// Each command must have a deadline. CMD52 returns raw R5; `read_cis`
-/// performs an incrementing F0 CMD53 byte read and checks R5 itself.
-pub trait Bus {
-    type Error;
-    fn cmd52(&mut self, arg: u32) -> impl Future<Output = Result<u32, Self::Error>>;
+/// Link negotiation additionally needs host configuration and a bounded
+/// incrementing F0 CMD53 byte read that checks R5 itself.
+pub trait Bus: CommandBus {
     fn set_bus(&mut self, config: Config) -> Result<(), Self::Error>;
     /// Fill one contiguous chunk of the common FUNCE prefix (1..=4 bytes).
     fn read_cis(
@@ -101,14 +99,6 @@ fn transfer_hz(encoded: u8) -> u32 {
     TENTHS[usize::from(encoded >> 3)] * unit
 }
 
-async fn reg<B: Bus>(
-    bus: &mut B,
-    addr: u32,
-    write: Option<u8>,
-) -> Result<u8, CommandError<B::Error>> {
-    f0(&mut async |_, arg| bus.cmd52(arg).await, addr, write).await
-}
-
 async fn select_mode<B: Bus>(
     bus: &mut B,
     addr: u32,
@@ -120,10 +110,10 @@ async fn select_mode<B: Bus>(
         return Ok(());
     }
     let expected = (old & !mask) | mode;
-    reg(bus, addr, Some(expected))
+    f0(bus, addr, Some(expected))
         .await
         .map_err(Error::Command)?;
-    let actual = reg(bus, addr, None).await.map_err(Error::Command)?;
+    let actual = f0(bus, addr, None).await.map_err(Error::Command)?;
     if actual & mask != mode {
         return Err(Error::Readback {
             addr,
@@ -171,15 +161,15 @@ pub async fn negotiate<B: Bus>(
     ceiling: Speed,
     mut report: impl FnMut(Event),
 ) -> Result<Link, Error<B::Error>> {
-    let revision = reg(bus, REVISION, None).await.map_err(Error::Command)? & 0x0f;
-    let caps = reg(bus, CAPABILITIES, None).await.map_err(Error::Command)?;
+    let revision = f0(bus, REVISION, None).await.map_err(Error::Command)? & 0x0f;
+    let caps = f0(bus, CAPABILITIES, None).await.map_err(Error::Command)?;
     let low_speed = caps & LSC != 0;
     let speed = if !low_speed && revision >= 2 {
-        reg(bus, SPEED, None).await.map_err(Error::Command)?
+        f0(bus, SPEED, None).await.map_err(Error::Command)?
     } else {
         0
     };
-    let sample = read_tuple(CISTPL_FUNCE, async |addr| reg(bus, addr, None).await)
+    let sample = read_tuple(CISTPL_FUNCE, async |addr| f0(bus, addr, None).await)
         .await
         .map_err(Error::Cis)?
         .ok_or(Error::MissingFunce)?;
@@ -199,9 +189,7 @@ pub async fn negotiate<B: Bus>(
 
     // A host-only reset may have left the card in four-bit mode. CMD52
     // still works on the command line, so restore the baseline before CMD53.
-    let width = reg(bus, BUS_INTERFACE, None)
-        .await
-        .map_err(Error::Command)?;
+    let width = f0(bus, BUS_INTERFACE, None).await.map_err(Error::Command)?;
     select_mode(bus, BUS_INTERFACE, width, 3, 0).await?;
     // A card can also retain EHS after a host reset. A slower host clock
     // alone does not restore the card's default-speed timing.

@@ -1,6 +1,7 @@
 set positional-arguments
 
 profile := 'debug'
+sdio := '20'
 release_flag := if profile == 'release' { '--release' } else if profile == 'debug' { '' } else { error('profile must be debug or release') }
 out := env('CARGO_TARGET_DIR', 'target') / 'riscv32imafc-unknown-none-elf' / profile
 wifi_elf := out / 'examples/aic8800_boot'
@@ -67,21 +68,34 @@ monitor app='firmware' ms='15000' expect='': (_app 'monitor' app ms expect)
 probe app='firmware' ms='' expect='': (_app 'probe' app ms expect)
 
 # 复位并配网；省略密码时隐藏输入
-wifi ssid=ssid_default password='' ms='30000': (_wifi ssid password ms)
+wifi ssid=ssid_default password='' ms='30000': (_wifi ssid password ms '20')
+
+# 板端 HTTP 下载测速（默认 5 MiB），用 sdio=40 测试高速模式
+download ssid=ssid_default password='' url='http://speed.cloudflare.com/__down?bytes=5242880' ms='180000': (_wifi ssid password ms sdio '--download' url)
 
 # 板端自检：网关 ARP/Ping、DNS、HTTP、UDP/NTP，电脑只用串口
-net ssid=ssid_default password='' http='example.com' ntp='time.cloudflare.com' ms='90000': (_wifi ssid password ms '--self-check' ('--http-host=' + http) ('--ntp-host=' + ntp))
+net ssid=ssid_default password='' http='example.com' ntp='time.cloudflare.com' ms='90000': (_wifi ssid password ms sdio '--self-check' ('--http-host=' + http) ('--ntp-host=' + ntp))
 
 # Linux 同一局域网双向检查：ARP / Ping / UDP / TCP
-lan ssid=ssid_default password='' rounds='5' ms='45000': (_wifi ssid password ms '--net-check' rounds)
+lan ssid=ssid_default password='' rounds='5' ms='45000': (_wifi ssid password ms '20' '--net-check' rounds)
 
-_wifi ssid password ms *options:
+# Linux 同一局域网吞吐基准：UDP / TCP 往返 1–30 轮
+bench ssid=ssid_default password='' rounds='10' ms='45000': (_wifi ssid password ms '20' '--bench' rounds)
+
+# 板端多轮压力自检：网关、DNS、HTTP 和 NTP 全部通过才输出 PASS
+stress ssid=ssid_default password='' rounds='3' http='example.com' ntp='time.cloudflare.com' ms='': (_wifi ssid password if ms == '' { shell('expr 60000 + 60000 \* "$1"', rounds) } else { ms } sdio '--self-check' ('--stress=' + rounds) ('--http-host=' + http) ('--ntp-host=' + ntp))
+
+_wifi ssid password ms rate *options:
     @{{ assert(ssid != '', '请指定网络名称或设置 WIFI_SSID') }}
-    @shift 3; cargo --quiet p4flash probe {{ quote(wifi_elf) }} --wifi-ssid={{ quote(ssid) }} --capture-ms={{ quote(ms) }} {{ if password == '' { '' } else { '--wifi-password=' + quote(password) } }} "$@"
+    @shift 4; cargo --quiet p4flash probe {{ quote(wifi_elf) }} --wifi-ssid={{ quote(ssid) }} --capture-ms={{ quote(ms) }} {{ if password == '' { '' } else { '--wifi-password=' + quote(password) } }} {{ if rate == '20' { '' } else if rate == '40' { '--sdio-high-speed' } else { error('sdio must be 20 or 40') } }} "$@"
 
 # 复位 P4、重启 SDIO F1 并检查 FullMAC，会中断无线连接
 reset-sdio ms='15000':
     cargo p4flash probe {{ quote(wifi_elf) }} --reset-sdio --capture-ms={{ quote(ms) }}
+
+# 复位并被动扫描，验证 SDIO 大块接收：MHz、相位、模块分频，不配网
+sdio-timing mhz='40' phase='' divider='4' ms='30000':
+    cargo p4flash probe {{ quote(wifi_elf) }} --sdio-timing={{ quote(mhz) }} {{ if phase == '' { '' } else { '--sdio-phase=' + quote(phase) } }} --sdio-divider={{ quote(divider) }} --capture-ms={{ quote(ms) }}
 
 # Keep Cargo's runner responsible for flashing. Other actions use the exact
 # existing ELF, so a rebuild cannot silently change the defmt dictionary.

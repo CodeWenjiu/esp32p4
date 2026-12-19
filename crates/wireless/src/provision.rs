@@ -1,13 +1,19 @@
-//! One volatile WPA2 profile or explicit SDIO reset on a trusted UART. The checksum detects
+//! One volatile WPA2 profile or explicit SDIO diagnostic on a trusted UART. The checksum detects
 //! UART corruption only: the PMK grants network access just like a passphrase.
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 const WIFI: &[u8; 4] = b"P4W\x01";
 const NET: &[u8; 4] = b"P4N\x01";
+const BENCH: &[u8; 4] = b"P4B\x01";
+pub const BENCH_SIZE: usize = 1024;
 const SELF: &[u8; 4] = b"P4S\x01";
 const RESET: &[u8; 4] = b"P4R\x01";
+const TIMING: &[u8; 4] = b"P4D\x01";
 const TARGETS: &[u8; 4] = b"P4T\x01";
+const STRESS: &[u8; 4] = b"P4T\x02";
+const HIGH_SPEED: &[u8; 4] = b"P4T\x03";
+const DOWNLOAD: &[u8; 4] = b"P4U\x01";
 const SSID_START: usize = 5; // Four-byte tag followed by the SSID length.
 const MAX_SSID: usize = 32;
 const PMK_START: usize = SSID_START + MAX_SSID;
@@ -41,6 +47,51 @@ pub fn sdio_reset() -> Frame {
 
 pub fn is_sdio_reset(frame: &Frame) -> bool {
     frame.starts_with(RESET) && frame[..] == sdio_reset()[..]
+}
+
+/// A passive scan plan without credentials. Below 25 MHz the HAL ignores phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SdioTiming {
+    pub mhz: u8,
+    pub phase: u8,
+    pub divider: u8,
+}
+
+impl SdioTiming {
+    /// Shared by the passive diagnostic and opt-in network self-check.
+    pub const HIGH_SPEED: Self = Self {
+        mhz: 40,
+        phase: 1,
+        divider: 4,
+    };
+
+    pub fn encode(self) -> Option<Frame> {
+        let Self {
+            mhz,
+            phase,
+            divider,
+        } = self;
+        if !matches!((mhz, phase), (20, 0) | (40, 0..=3)) || !matches!(divider, 2 | 4) {
+            return None;
+        }
+        let mut frame = Frame::new([0; SIZE]);
+        frame[..4].copy_from_slice(TIMING);
+        frame[4..7].copy_from_slice(&[mhz, phase, divider]);
+        seal(&mut frame);
+        Some(frame)
+    }
+
+    pub fn decode(frame: &Frame) -> Option<Self> {
+        if !frame.starts_with(TIMING) {
+            return None;
+        }
+        let plan = Self {
+            mhz: frame[4],
+            phase: frame[5],
+            divider: frame[6],
+        };
+        (frame[..] == plan.encode()?[..]).then_some(plan)
+    }
 }
 
 pub fn encode(ssid: &[u8], pmk: &[u8; 32]) -> Option<Frame> {
@@ -83,6 +134,14 @@ pub fn is_net_check(frame: &Frame) -> bool {
     is_valid_profile(frame, NET)
 }
 
+pub fn enable_bench(frame: &mut Frame) -> bool {
+    enable_check(frame, BENCH)
+}
+
+pub fn is_bench(frame: &Frame) -> bool {
+    is_valid_profile(frame, BENCH)
+}
+
 /// Turn a valid ordinary Wi-Fi profile into the board-side self-check variant.
 pub fn enable_self_check(frame: &mut Frame) -> bool {
     enable_check(frame, SELF)
@@ -96,6 +155,7 @@ pub fn decode(bytes: &Frame) -> Option<(&[u8], &[u8; 32])> {
     if !is_valid_profile(bytes, WIFI)
         && !is_valid_profile(bytes, NET)
         && !is_valid_profile(bytes, SELF)
+        && !is_bench(bytes)
     {
         return None;
     }
@@ -131,35 +191,218 @@ fn parse_host(slot: &[u8]) -> Option<&str> {
     valid_host(host).then_some(host)
 }
 
-/// Encode two DNS host targets in the independent second frame format.
-pub fn targets(http: &str, ntp: &str) -> Option<Frame> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckPlan<'a> {
+    pub http: &'a str,
+    pub ntp: &'a str,
+    pub rounds: u8,
+    pub high_speed: bool,
+}
+
+fn encode_plan(tag: &[u8; 4], count: u8, http: &str, ntp: &str) -> Option<Frame> {
     if !valid_host(http) || !valid_host(ntp) {
         return None;
     }
     let mut frame = Frame::new([0; SIZE]);
-    frame[..4].copy_from_slice(TARGETS);
+    frame[..4].copy_from_slice(tag);
+    frame[4] = count;
     frame[HOST_START..HOST_START + http.len()].copy_from_slice(http.as_bytes());
     frame[NTP_START..NTP_START + ntp.len()].copy_from_slice(ntp.as_bytes());
     seal(&mut frame);
     Some(frame)
 }
 
+pub fn targets(http: &str, ntp: &str) -> Option<Frame> {
+    encode_plan(TARGETS, 0, http, ntp)
+}
+
+/// Distinct versions prevent older receivers silently dropping the count or speed.
+pub fn stress_targets(http: &str, ntp: &str, rounds: u8) -> Option<Frame> {
+    if !(2..=30).contains(&rounds) {
+        return None;
+    }
+    encode_plan(STRESS, rounds, http, ntp)
+}
+
+pub fn high_speed_targets(http: &str, ntp: &str, rounds: u8) -> Option<Frame> {
+    if !(1..=30).contains(&rounds) {
+        return None;
+    }
+    encode_plan(HIGH_SPEED, rounds, http, ntp)
+}
+
 pub fn decode_targets(frame: &Frame) -> Option<(&str, &str)> {
-    if !frame.starts_with(TARGETS)
-        || frame[4] != 0
+    let plan = decode_plan(frame)?;
+    (plan.rounds == 1 && !plan.high_speed).then_some((plan.http, plan.ntp))
+}
+
+pub fn decode_plan(frame: &Frame) -> Option<CheckPlan<'_>> {
+    let (rounds, high_speed) = match (&frame[..4], frame[4]) {
+        (tag, 0) if tag == TARGETS => (1, false),
+        (tag, n @ 2..=30) if tag == STRESS => (n, false),
+        (tag, n @ 1..=30) if tag == HIGH_SPEED => (n, true),
+        _ => return None,
+    };
+    if checksum(&frame[..CHECK_START]) != frame[CHECK_START..] {
+        return None;
+    }
+    Some(CheckPlan {
+        http: parse_host(&frame[HOST_START..NTP_START])?,
+        ntp: parse_host(&frame[NTP_START..CHECK_START])?,
+        rounds,
+        high_speed,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadPlan<'a> {
+    pub host: &'a str,
+    pub port: u16,
+    pub path: &'a str,
+    pub high_speed: bool,
+}
+
+impl<'a> DownloadPlan<'a> {
+    fn parse(url: &'a str, high_speed: bool) -> Option<Self> {
+        let target = url.strip_prefix("http://")?;
+        let (authority, path) = target.split_at(target.find('/')?);
+        let (host, port) = match authority.split_once(':') {
+            Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => {
+                (name, port.parse().ok()?)
+            }
+            Some(_) => return None,
+            None => (authority, 80),
+        };
+        if port == 0
+            || (!valid_host(host) && host.parse::<core::net::Ipv4Addr>().is_err())
+            || !path
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b'#' | b'\\'))
+        {
+            return None;
+        }
+        Some(Self {
+            host,
+            port,
+            path,
+            high_speed,
+        })
+    }
+}
+
+/// The second frame carries the original URL, not any Wi-Fi credentials.
+pub fn download_targets(url: &str, high_speed: bool) -> Option<Frame> {
+    if url.len() > CHECK_START - HOST_START {
+        return None;
+    }
+    DownloadPlan::parse(url, high_speed)?;
+    let mut frame = Frame::new([0; SIZE]);
+    frame[..4].copy_from_slice(DOWNLOAD);
+    frame[4] = u8::from(high_speed);
+    frame[HOST_START..HOST_START + url.len()].copy_from_slice(url.as_bytes());
+    seal(&mut frame);
+    Some(frame)
+}
+
+pub fn decode_download(frame: &Frame) -> Option<DownloadPlan<'_>> {
+    if !frame.starts_with(DOWNLOAD)
+        || frame[4] > 1
         || checksum(&frame[..CHECK_START]) != frame[CHECK_START..]
     {
         return None;
     }
-    Some((
-        parse_host(&frame[HOST_START..NTP_START])?,
-        parse_host(&frame[NTP_START..CHECK_START])?,
-    ))
+    let url = core::str::from_utf8(&frame[HOST_START..CHECK_START])
+        .ok()?
+        .trim_end_matches('\0');
+    DownloadPlan::parse(url, frame[4] == 1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_is_a_distinct_checked_target() {
+        for speed in [false, true] {
+            let mut frame = download_targets("http://192.168.1.2:8080/data?size=5", speed).unwrap();
+            assert_eq!(
+                decode_download(&frame),
+                Some(DownloadPlan {
+                    host: "192.168.1.2",
+                    port: 8080,
+                    path: "/data?size=5",
+                    high_speed: speed,
+                })
+            );
+            assert!(decode(&frame).is_none() && decode_plan(&frame).is_none());
+            frame[4] ^= 1;
+            assert!(decode_download(&frame).is_none());
+            frame[4] = 2;
+            seal(&mut frame);
+            assert!(decode_download(&frame).is_none());
+            frame[4] = 0;
+            frame[CHECK_START - 1] = b'x';
+            seal(&mut frame);
+            assert!(decode_download(&frame).is_none());
+        }
+        let default =
+            download_targets("http://speed.cloudflare.com/__down?bytes=5242880", false).unwrap();
+        assert_eq!(
+            decode_download(&default),
+            Some(DownloadPlan {
+                host: "speed.cloudflare.com",
+                port: 80,
+                path: "/__down?bytes=5242880",
+                high_speed: false,
+            })
+        );
+        for url in [
+            "http://1.2.3.999/file",
+            "http://a.b:0/",
+            "http://a.b:+1/",
+            "http://a.b:65536/",
+            "http://a.b/a\r\nX:x",
+            "http://a.b/#fragment",
+            "http://a.b/\0",
+        ] {
+            assert!(download_targets(url, false).is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn timing_requires_exact_parameters_and_canonical_padding() {
+        for divider in [2, 4] {
+            for (mhz, phase) in [(20, 0), (40, 0), (40, 1), (40, 2), (40, 3)] {
+                let plan = SdioTiming {
+                    mhz,
+                    phase,
+                    divider,
+                };
+                let mut frame = plan.encode().unwrap();
+                assert_eq!(SdioTiming::decode(&frame), Some(plan));
+                assert!(decode(&frame).is_none());
+                assert!(!is_sdio_reset(&frame));
+                frame[6] ^= 6;
+                assert_eq!(SdioTiming::decode(&frame), None);
+                frame[7] = 1;
+                seal(&mut frame);
+                assert_eq!(SdioTiming::decode(&frame), None);
+            }
+        }
+        for (mhz, phase, divider) in [(20, 1, 4), (10, 0, 4), (40, 4, 4), (40, 0, 3)] {
+            assert!(
+                SdioTiming {
+                    mhz,
+                    phase,
+                    divider
+                }
+                .encode()
+                .is_none()
+            );
+        }
+        assert_eq!(SdioTiming::decode(&sdio_reset()), None);
+        assert_eq!(SdioTiming::decode(&encode(b"AP", &[0; 32]).unwrap()), None);
+    }
 
     #[test]
     fn reset_is_not_a_profile_or_a_fallback_for_bad_input() {
@@ -330,6 +573,66 @@ mod tests {
         ] {
             assert!(targets(bad, ntp).is_none());
             assert!(targets(http, bad).is_none());
+        }
+    }
+
+    #[test]
+    fn bounded_diagnostic_modes_cannot_downgrade() {
+        let mut profile = encode(b"Test", &[9; 32]).unwrap();
+        assert!(enable_bench(&mut profile));
+        assert!(is_bench(&profile));
+        assert!(!is_net_check(&profile) && !is_self_check(&profile));
+        assert_eq!(decode(&profile), Some((&b"Test"[..], &[9; 32])));
+        for n in [0, 1, 2, 30, 31, 255] {
+            let plan = stress_targets("a.test", "b.test", n);
+            assert_eq!(plan.is_some(), matches!(n, 2 | 30));
+            if let Some(mut plan) = plan {
+                assert_eq!(
+                    decode_plan(&plan),
+                    Some(CheckPlan {
+                        http: "a.test",
+                        ntp: "b.test",
+                        rounds: n,
+                        high_speed: false
+                    })
+                );
+                assert!(decode_targets(&plan).is_none());
+                plan[4] ^= 1;
+                assert!(decode_plan(&plan).is_none());
+                plan[4] = 1;
+                seal(&mut plan);
+                assert!(decode_plan(&plan).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn high_speed_plan_never_downgrades_or_accepts_an_invalid_count() {
+        for rounds in [0, 1, 2, 30, 31, 255] {
+            let encoded = high_speed_targets("a.test", "b.test", rounds);
+            if !(1..=30).contains(&rounds) {
+                assert!(encoded.is_none());
+                let mut invalid = high_speed_targets("a.test", "b.test", 1).unwrap();
+                invalid[4] = rounds;
+                seal(&mut invalid);
+                assert_eq!(decode_plan(&invalid), None);
+                continue;
+            }
+            let mut frame = encoded.unwrap();
+            assert_eq!(&frame[..4], b"P4T\x03");
+            assert_eq!(
+                decode_plan(&frame),
+                Some(CheckPlan {
+                    http: "a.test",
+                    ntp: "b.test",
+                    rounds,
+                    high_speed: true
+                })
+            );
+            assert!(decode_targets(&frame).is_none());
+            assert!(decode(&frame).is_none());
+            frame[3] = 2;
+            assert_eq!(decode_plan(&frame), None);
         }
     }
 

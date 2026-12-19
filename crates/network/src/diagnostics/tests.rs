@@ -76,6 +76,38 @@ fn lease_loss_cancels_pending_gateway_probe() {
     assert!(net.stack.borrow().echo.is_none());
 }
 
+#[test]
+fn between_rounds_same_address_reacquired_wakes_wait_and_invalidates_sockets() {
+    let now = Instant::from_millis(0);
+    let mut slots = Slots::new();
+    let mut buffers = crate::Resources::<2, 2>::new();
+    let config = lease(Some(ROUTER), Some(ROUTER));
+    let stack = Stack::new([2; 6], 1, now, config, &mut slots, &mut buffers).unwrap();
+    let net = Network::new(stack, now);
+    let generation = net.generation();
+    let mut cx = Context::from_waker(Waker::noop());
+    let first = net.tcp_listen(80).unwrap();
+    let second = net.tcp_listen(81).unwrap();
+    let udp = net.udp_bind(123).unwrap();
+    let mut wait = pin!(net.wait_for_update(16_000));
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    net.stack.borrow_mut().apply(None).unwrap();
+    net.stack.borrow_mut().apply(Some(config)).unwrap();
+    assert!(wait.poll(&mut cx).is_ready());
+    assert_ne!(generation, net.generation());
+    assert!(matches!(net.udp_bind(123), Err(IoError::Busy)));
+    assert!(matches!(net.tcp_listen(80), Err(IoError::Busy)));
+    for listener in [first, second] {
+        assert!(matches!(
+            pin!(listener.accept()).poll(&mut cx),
+            Poll::Ready(Err(IoError::LeaseChanged))
+        ));
+    }
+    drop(udp);
+    assert!(net.udp_bind(123).is_ok());
+    assert!(net.tcp_listen(80).is_ok());
+}
+
 fn encode_echo(repr: Icmpv4Repr<'_>) -> ([u8; 16], usize) {
     let len = repr.buffer_len();
     assert!(len <= 16);
@@ -91,7 +123,7 @@ fn encode_echo(repr: Icmpv4Repr<'_>) -> ([u8; 16], usize) {
 fn echo_reply_accepts_matching_reply() {
     let data = NONCE.to_be_bytes();
     let repr = Icmpv4Repr::EchoReply {
-        ident: NONCE as u16,
+        ident: ECHO_ID,
         seq_no: 1,
         data: &data,
     };
@@ -104,22 +136,22 @@ fn echo_reply_rejects_mismatches_and_bad_packets() {
     let data = NONCE.to_be_bytes();
     let mismatches: [Icmpv4Repr<'_>; 4] = [
         Icmpv4Repr::EchoReply {
-            ident: NONCE as u16 ^ 1,
+            ident: ECHO_ID ^ 1,
             seq_no: 1,
             data: &data,
         },
         Icmpv4Repr::EchoReply {
-            ident: NONCE as u16,
+            ident: ECHO_ID,
             seq_no: 2,
             data: &data,
         },
         Icmpv4Repr::EchoReply {
-            ident: NONCE as u16,
+            ident: ECHO_ID,
             seq_no: 1,
             data: &data[..7],
         },
         Icmpv4Repr::EchoRequest {
-            ident: NONCE as u16,
+            ident: ECHO_ID,
             seq_no: 1,
             data: &data,
         },
@@ -130,7 +162,7 @@ fn echo_reply_rejects_mismatches_and_bad_packets() {
     }
 
     let (mut bytes, len) = encode_echo(Icmpv4Repr::EchoReply {
-        ident: NONCE as u16,
+        ident: ECHO_ID,
         seq_no: 1,
         data: &data,
     });

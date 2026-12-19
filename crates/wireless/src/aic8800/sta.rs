@@ -2,9 +2,8 @@
 //! from an encrypted service to an open one. See x5-kernel aic8800_fdrv's
 //! lmac_msg.h, lmac_mac.h and rwnx_msg_tx.c (non-TL4, fullmac).
 use super::{
-    control,
-    data::{Ccmp, Link, Packet},
-    fullmac::{Error, Radio, Transport},
+    data::{Ccmp, Link},
+    fullmac::{Error, Poll, Radio, Transport},
     wpa2::{self, Handshake, Reply},
 };
 use crate::station::{Event, State};
@@ -168,7 +167,7 @@ impl<T: Transport> Radio<T> {
     /// configured interface available for a second invocation.
     pub async fn scan(
         &mut self,
-        mut found: impl FnMut(AccessPoint),
+        found: impl FnMut(AccessPoint),
     ) -> Result<Station<'_, T>, Error<T::Error>> {
         self.claim()?;
         // HT/VHT/HE, aggregation and power save disabled. The aligned capability
@@ -183,46 +182,67 @@ impl<T: Transport> Radio<T> {
         let mut start = [0; 72];
         start[68..70].copy_from_slice(&20u16.to_le_bytes());
         self.request::<0>(2, &start).await?;
-        let mut add = [0; 10];
-        add[2..8].copy_from_slice(&self.mac);
-        let [status, vif] = self.request(6, &add).await?;
-        if status != 0 || vif == 0xff {
-            return Err(Error::Rejected(7, status.into()));
-        }
+        let vif = self.add_station().await?;
         let mut state = State::Stopped;
         state.on_event(Event::Started);
+        Station {
+            radio: self,
+            vif,
+            state,
+        }
+        .rescan(0, found)
+        .await
+    }
+}
+
+impl<T: Transport> Station<'_, T> {
+    /// Repeat passive discovery on this VIF. Consuming the station prevents
+    /// association after a cancelled or partially completed scan.
+    pub async fn rescan(
+        self,
+        delay_ms: u32,
+        found: impl FnMut(AccessPoint),
+    ) -> Result<Self, Error<T::Error>> {
+        if delay_ms != 0 {
+            self.radio.wait_ms(delay_ms).await;
+        }
+        self.rescan_buffered(0, found).await
+    }
+
+    /// Delay draining RX *after* submitting the scan to exercise aggregate reads.
+    /// For transport diagnostics only: the module may drop results under load.
+    pub async fn rescan_buffered(
+        self,
+        collect_ms: u16,
+        mut found: impl FnMut(AccessPoint),
+    ) -> Result<Self, Error<T::Error>> {
+        let vif = self.vif;
         let mut scan = [0; 376];
         channels(&mut scan);
         scan[352..358].fill(0xff);
         scan[366] = vif;
         scan[367] = 11;
-        self.send(0x1000, &scan).await?;
-        for _ in 0..6000 {
-            let msg = match self.next().await? {
-                Packet::ScanResult(bytes) => {
-                    if let Some(ap) = AccessPoint::parse(bytes, vif) {
-                        found(ap);
-                    }
-                    continue;
-                }
-                Packet::Message(msg) => msg,
-                Packet::Other | Packet::Data(_) => continue,
-            };
-            match (msg.id, msg.params) {
-                (0x1001, [index, status, _]) if *index == vif => {
-                    if *status != 0 {
-                        return Err(Error::Rejected(msg.id, (*status).into()));
-                    }
-                    return Ok(Station {
-                        radio: self,
-                        vif,
-                        state,
-                    });
-                }
-                _ => return Err(Error::InvalidReply(msg.id, msg.params.len())),
+        let mut reply = [0; 3];
+        let mut result = |bytes: &[u8]| {
+            if let Some(ap) = AccessPoint::parse(bytes, vif) {
+                found(ap);
             }
+        };
+        self.radio.send(0x1000, &scan).await?;
+        if collect_ms != 0 {
+            self.radio.wait_ms(collect_ms.into()).await;
         }
-        Err(Error::Timeout(0x1000))
+        self.radio
+            .wait_reply(0x1000, &mut reply, 6000, Poll::Scan(&mut result))
+            .await?;
+        let [index, status, _] = reply;
+        if index != vif {
+            return Err(Error::InvalidReply(0x1001, 3));
+        }
+        if status != 0 {
+            return Err(Error::Rejected(0x1001, status.into()));
+        }
+        Ok(self)
     }
 }
 
@@ -287,48 +307,48 @@ impl<'a, T: DataTransport> Station<'a, T> {
             return Err(Error::Rejected(0x1801, status.into()));
         }
         self.state.on_event(Event::ConnectSubmitted);
-        for _ in 0..10000 {
-            let Packet::Message(msg) = self.radio.next().await? else {
-                continue;
-            };
-            let p = msg.params;
-            if msg.id != 0x1802 || p.len() != 852 || p[9] != self.vif {
-                return Err(Error::InvalidReply(msg.id, p.len()));
-            }
-            let status = u16::from_le_bytes([p[0], p[1]]);
-            if status != 0 {
-                return Err(Error::Rejected(msg.id, status));
-            }
-            if p[2..8] != ap.bssid
-                || p[8] != 0
-                || p[10] == 0xff
-                || p[822] != 0
-                || p[824..826] != ap.frequency.to_le_bytes()
-            {
-                return Err(Error::InvalidNetwork);
-            }
-            let link = Link {
-                vif: self.vif,
-                peer: p[10],
-                qos: p[12] != 0,
-                mac: self.radio.mac,
-                bssid: ap.bssid,
-            };
-            self.state.on_event(Event::Associated);
-            return Ok(Association {
-                station: self,
-                link,
-                ccmp: None,
-            });
-        }
-        Err(Error::Timeout(0x1802))
+        let mac = self.radio.mac;
+        let vif = self.vif;
+        let link = self
+            .radio
+            .indication(0x1802, 10000, |p| {
+                if p.len() != 852 || p[9] != vif {
+                    return Err(Error::InvalidReply(0x1802, p.len()));
+                }
+                let status = u16::from_le_bytes([p[0], p[1]]);
+                if status != 0 {
+                    return Err(Error::Rejected(0x1802, status));
+                }
+                if p[2..8] != ap.bssid
+                    || p[8] != 0
+                    || p[10] == 0xff
+                    || p[822] != 0
+                    || p[824..826] != ap.frequency.to_le_bytes()
+                {
+                    return Err(Error::InvalidNetwork);
+                }
+                Ok(Link {
+                    vif,
+                    peer: p[10],
+                    qos: p[12] != 0,
+                    mac,
+                    bssid: ap.bssid,
+                })
+            })
+            .await?;
+        self.state.on_event(Event::Associated);
+        Ok(Association {
+            station: self,
+            link,
+            security: None,
+        })
     }
 }
 
 pub struct Association<'a, T> {
     station: Station<'a, T>,
     link: Link,
-    ccmp: Option<Ccmp>,
+    security: Option<(Ccmp, wpa2::GroupKeys)>,
 }
 
 impl<T: DataTransport> Association<'_, T> {
@@ -362,10 +382,8 @@ impl<T: DataTransport> Association<'_, T> {
         let mut sent_second = false;
         let mut credits_left = 250;
         for _ in 0..6000 {
-            let frame = match self.station.radio.next().await? {
-                Packet::Data(frame) => frame,
-                Packet::Other | Packet::ScanResult(_) => continue,
-                Packet::Message(msg) => return Err(Error::InvalidReply(msg.id, msg.params.len())),
+            let Some(frame) = self.station.radio.next_data(Poll::Active).await? else {
+                continue;
             };
             let Some(n) = self.link.ethernet(frame, &mut rx) else {
                 continue;
@@ -398,7 +416,7 @@ impl<T: DataTransport> Association<'_, T> {
                     .radio
                     .request::<0>(0x1404, &[self.link.peer, 1])
                     .await?;
-                self.ccmp = Some(Ccmp::new(keys.index, keys.rsc));
+                self.security = Some((Ccmp::new(keys.index, keys.rsc), keys.into_group()));
                 return Ok(());
             }
         }
@@ -422,6 +440,10 @@ impl<T: DataTransport> Association<'_, T> {
         }
     }
 
+    pub fn transport(&self) -> &T {
+        self.station.radio.transport()
+    }
+
     pub fn mac(&self) -> [u8; 6] {
         self.link.mac
     }
@@ -432,6 +454,38 @@ impl<T: DataTransport> Association<'_, T> {
         self.station.state
     }
 
+    async fn rekey(&mut self, frame: &[u8]) -> Result<Option<usize>, Error<T::Error>> {
+        if frame[..6] != self.link.mac || frame[6..12] != self.link.bssid {
+            return Ok(None);
+        }
+        // A cancelled key install must not leave a reusable association with
+        // mismatched hardware keys and software replay counters.
+        let (mut ccmp, mut group) = self.security.take().ok_or(Error::SessionClosed)?;
+        self.station.state = State::Disconnected;
+        let mut response = [0; 99];
+        if group
+            .handle(&frame[14..], &mut response)
+            .map_err(Error::Authentication)?
+        {
+            self.install(&group.key, Some(group.index)).await?;
+            ccmp.replace_group(group.index, group.rsc);
+        }
+        let mut tx = [0; 14 + 99];
+        tx[..6].copy_from_slice(&self.link.bssid);
+        tx[6..12].copy_from_slice(&self.link.mac);
+        tx[12..14].copy_from_slice(&EAPOL);
+        tx[14..].copy_from_slice(&response);
+        for _ in 0..250 {
+            if self.send_data(&tx).await? {
+                self.security = Some((ccmp, group));
+                self.station.state = State::Associated;
+                return Ok(None);
+            }
+            self.wait_ms(1).await;
+        }
+        Err(Error::Timeout(0x888e))
+    }
+
     /// Poll a single indication/MPDU. A down link closes this association.
     pub async fn receive(
         &mut self,
@@ -440,15 +494,19 @@ impl<T: DataTransport> Association<'_, T> {
         if self.station.state == State::Disconnected {
             return Err(Error::SessionClosed);
         }
-        let result = match self.station.radio.next().await {
-            Ok(Packet::Data(bytes)) => match self.link.decode(bytes, out, self.ccmp.as_mut()) {
-                Some(_) if self.ccmp.is_some() && out[12..14] == EAPOL => {
-                    Err(Error::Authentication(wpa2::Failure::RekeyUnsupported))
+        let result = match self.station.radio.next_data(Poll::IdleBackoff).await {
+            Ok(Some(bytes)) => {
+                match self
+                    .link
+                    .decode(bytes, out, self.security.as_mut().map(|s| &mut s.0))
+                {
+                    Some(n) if self.security.is_some() && out[12..14] == EAPOL => {
+                        self.rekey(&out[..n]).await
+                    }
+                    n => Ok(n),
                 }
-                n => Ok(n),
-            },
-            Ok(Packet::Other | Packet::ScanResult(_)) => Ok(None),
-            Ok(Packet::Message(reply)) => Err(Error::Frame(control::Error::UnexpectedId(reply.id))),
+            }
+            Ok(None) => Ok(None),
             Err(e) => Err(e),
         };
         if result.is_err() {
@@ -462,7 +520,7 @@ impl<T: DataTransport> Association<'_, T> {
         if self.station.state == State::Disconnected {
             return Err(Error::SessionClosed);
         }
-        if self.ccmp.is_some() && eth.get(12..14) == Some(&EAPOL) {
+        if self.security.is_some() && eth.get(12..14) == Some(&EAPOL) {
             return Err(Error::Authentication(wpa2::Failure::RekeyUnsupported));
         }
         let result = self.send_data(eth).await;
@@ -473,6 +531,7 @@ impl<T: DataTransport> Association<'_, T> {
     }
 
     async fn send_data(&mut self, eth: &[u8]) -> Result<bool, Error<T::Error>> {
+        self.station.radio.idle_reads = 0;
         let io = &mut self.station.radio.io;
         if io.credits().await.map_err(Error::Transport)? == 0 {
             return Ok(false);

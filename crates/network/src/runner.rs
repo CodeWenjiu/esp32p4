@@ -1,5 +1,5 @@
 //! Drive asynchronous Ethernet I/O outside smoltcp's synchronous token lifetimes.
-use crate::{Buffers, Config, Error, Instant, Network, Slots, Stack, State, port::MTU};
+use crate::{Config, Error, Instant, Network, Resources, Slots, Stack, State, port::MTU};
 use core::{convert::Infallible, future::poll_fn, pin::pin, task::Poll};
 
 /// One up link, with Ethernet frames excluding FCS. An I/O error ends the session.
@@ -55,11 +55,11 @@ pub struct Progress {
 /// after each poll; leave frame handoff (`poll`, `tx_done`) to the runner.
 /// Exits after 60 s without a DHCP address or over 1 s of TX backpressure.
 /// Discard the link on cancellation; an in-flight transfer may be incomplete.
-pub async fn run<D: Device>(
+pub async fn run<D: Device, const TCP_RX: usize>(
     device: &mut D,
     seed: u64,
     config: Config,
-    storage: &mut Buffers,
+    storage: &mut Resources<1, 1, TCP_RX>,
     now: impl FnMut() -> Instant,
     mut on_poll: impl FnMut(&mut Stack<'_>, &Progress),
 ) -> Exit<D::Error> {
@@ -81,11 +81,11 @@ pub async fn run<D: Device>(
 /// dependency. Returning from `app` ends the session; a link error instead drops
 /// the application and its sockets. A device operation is never raced/cancelled
 /// by an application timeout. The device must yield and return regularly.
-pub async fn run_with<D: Device, R>(
+pub async fn run_with<D: Device, R, const TCP: usize, const UDP: usize, const TCP_RX: usize>(
     device: &mut D,
     seed: u64,
     config: Config,
-    storage: &mut Buffers,
+    storage: &mut Resources<TCP, UDP, TCP_RX>,
     mut now: impl FnMut() -> Instant,
     app: impl AsyncFnOnce(&Network<'_>) -> R,
 ) -> Result<R, Exit<D::Error>> {
@@ -152,7 +152,7 @@ pub async fn run_with<D: Device, R>(
         {
             progress.tx.record(&output.bytes[..output.len]);
             if output.id != 0 {
-                net.sent_id.set(output.id);
+                net.confirm_send(output.id);
                 output.id = 0;
             }
             output.len = 0;

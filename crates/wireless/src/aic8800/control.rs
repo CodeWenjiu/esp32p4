@@ -3,7 +3,7 @@
 //! See radxa-pkg/aic8800, SDIO aic8800_bsp/{aic_bsp_driver,aicsdio_txrxif}.
 
 use super::BLOCK_SIZE;
-use crate::sdio::{self, Command, CommandError};
+use crate::sdio::{self, Command, CommandBus, CommandError};
 
 const COMMAND: u8 = 0x11;
 const DRIVER_TASK: u16 = 100;
@@ -101,40 +101,29 @@ pub fn decode(frame: &[u8]) -> Result<(Response<'_>, &[u8]), Error> {
 /// Set the volatile SDIO V3 transport mode, only on an identified D40LN.
 /// This matches aicwf_sdiov3_func_init; the host polls rather than enabling
 /// the SDHOST interrupt for card events.
-pub async fn prepare<E>(
-    mut command: impl AsyncFnMut(Command, u32) -> Result<u32, E>,
-) -> Result<(), CommandError<E>> {
-    sdio::f0(&mut command, 0xf2, Some(0x7f)).await?;
+pub async fn prepare<E>(bus: &mut impl CommandBus<Error = E>) -> Result<(), CommandError<E>> {
+    sdio::f0(bus, 0xf2, Some(0x7f)).await?;
     for (addr, value) in [(0x07, 1), (0x00, 7)] {
         let arg = (1 << 31) | (1 << 28) | (addr << 9) | value;
-        sdio::send(&mut command, Command::Cmd52, arg).await?;
+        sdio::send(bus, Command::Cmd52, arg).await?;
     }
     Ok(())
 }
 
 /// V3 INTR_TO_DEVICE, as in aicwf_sdio_wakeup. The caller must still wait
 /// for the awake bit in INTR_PENDING before sending control traffic.
-pub async fn wake<E>(
-    mut command: impl AsyncFnMut(Command, u32) -> Result<u32, E>,
-) -> Result<(), CommandError<E>> {
+pub async fn wake<E>(bus: &mut impl CommandBus<Error = E>) -> Result<(), CommandError<E>> {
     let arg = (1 << 31) | (1 << 28) | (0x02 << 9) | 0x11;
-    sdio::send(&mut command, Command::Cmd52, arg).await?;
+    sdio::send(bus, Command::Cmd52, arg).await?;
     Ok(())
 }
 
 /// Acknowledge the device-to-host software interrupt, preserving other bits.
-pub async fn acknowledge<E>(
-    mut command: impl AsyncFnMut(Command, u32) -> Result<u32, E>,
-) -> Result<(), CommandError<E>> {
+pub async fn acknowledge<E>(bus: &mut impl CommandBus<Error = E>) -> Result<(), CommandError<E>> {
     let arg = (1 << 28) | (super::INTR_PENDING << 9);
-    let pending = sdio::send(&mut command, Command::Cmd52, arg).await? & 0xff;
+    let pending = sdio::send(bus, Command::Cmd52, arg).await? & 0xff;
     if pending & 1 != 0 {
-        sdio::send(
-            &mut command,
-            Command::Cmd52,
-            (1 << 31) | arg | (pending & !1),
-        )
-        .await?;
+        sdio::send(bus, Command::Cmd52, (1 << 31) | arg | (pending & !1)).await?;
     }
     Ok(())
 }

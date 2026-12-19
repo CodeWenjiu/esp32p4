@@ -5,7 +5,9 @@ use core::{
     pin::pin,
     task::{Context, Poll, Waker},
 };
-use network::{Buffers, Config, Device, Exit, Instant, IoError, Ipv4Cidr, Network, run_with};
+use network::{
+    Buffers, Config, Device, Exit, Instant, IoError, Ipv4Cidr, Network, Resources, run_with,
+};
 use std::rc::Rc;
 
 const MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 1];
@@ -114,6 +116,23 @@ fn run_mock<R>(
     ))
 }
 
+fn run_mock_resources<R>(
+    mock: &mut Mock,
+    config: Config,
+    app: impl AsyncFnOnce(&Network<'_>) -> R,
+) -> Result<R, Exit<LinkError>> {
+    let mut resources = Resources::<2, 2>::new();
+    let clock = mock.clock.clone();
+    block_on(run_with(
+        mock,
+        1,
+        config,
+        &mut resources,
+        || Instant::from_millis(clock.get()),
+        app,
+    ))
+}
+
 #[test]
 fn static_config_waits_online() {
     let mut mock = Mock::new(None);
@@ -178,6 +197,56 @@ fn udp_bind_is_exclusive_until_dropped() {
         assert!(matches!(net.udp_bind(0), Err(IoError::Busy)));
         drop(socket);
         let _again = net.udp_bind(0).expect("bind after drop");
+    });
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn resources_bound_udp_ports_and_reuse_slots() {
+    let mut mock = Mock::new(None);
+    let result = run_mock_resources(&mut mock, static_config(None), async |net| {
+        let first = net.udp_bind(4000).expect("first bind");
+        assert!(matches!(net.udp_bind(4000), Err(IoError::Busy)));
+        let second = net.udp_bind(4001).expect("second bind");
+        assert!(matches!(net.udp_bind(4002), Err(IoError::Busy)));
+        drop(first);
+        let _reused = net.udp_bind(4000).expect("reuse after drop");
+        drop(second);
+    });
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn tcp_listeners_share_pool_and_release_on_drop() {
+    let mut mock = Mock::new(None);
+    let result = run_mock_resources(&mut mock, static_config(None), async |net| {
+        let first = net.tcp_listen(5000).expect("first listener");
+        assert!(matches!(net.tcp_listen(5000), Err(IoError::Busy)));
+        let second = net.tcp_listen(5001).expect("second listener");
+        assert!(matches!(net.tcp_listen(5002), Err(IoError::Busy)));
+        assert!(matches!(
+            net.tcp_connect(PEER, 80).await,
+            Err(IoError::Busy)
+        ));
+        drop(second);
+        let third = net.tcp_listen(5001).expect("reuse after drop");
+        drop(first);
+        drop(third);
+        let _again = net.tcp_listen(5000).expect("reuse first port");
+    });
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn timeout_accept_releases_listener_slot_and_port() {
+    let mut mock = Mock::new(None);
+    let result = run_mock(&mut mock, static_config(None), async |net| {
+        let listener = net.tcp_listen(6000).expect("listener");
+        assert!(matches!(
+            net.timeout(100, listener.accept()).await,
+            Err(IoError::Timeout)
+        ));
+        let _again = net.tcp_listen(6000).expect("listener after timeout");
     });
     assert_eq!(result, Ok(()));
 }

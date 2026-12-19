@@ -30,9 +30,7 @@ pub struct Network<'a> {
     pub(crate) progress: Cell<Progress>,
     next_port: Cell<u16>,
     next_id: Cell<u32>,
-    pub(crate) sent_id: Cell<u32>,
-    tcp_taken: Cell<bool>,
-    udp_taken: Cell<bool>,
+    pending: [Cell<u32>; crate::MAX_UDP],
 }
 
 impl<'a> Network<'a> {
@@ -47,16 +45,44 @@ impl<'a> Network<'a> {
             }),
             next_port: Cell::new(now.total_millis() as u16),
             next_id: Cell::new(1),
-            sent_id: Cell::new(0),
-            tcp_taken: Cell::new(false),
-            udp_taken: Cell::new(false),
+            pending: [const { Cell::new(0) }; crate::MAX_UDP],
         }
     }
 
-    fn port(&self) -> u16 {
-        let next = self.next_port.get();
-        self.next_port.set(next.wrapping_add(1));
-        49152 | next
+    pub(crate) fn confirm_send(&self, id: u32) {
+        for pending in &self.pending {
+            if pending.get() == id {
+                pending.set(0);
+                break;
+            }
+        }
+    }
+
+    fn reserve<const N: usize>(
+        &self,
+        pool: &mut crate::Pool<N>,
+        mut port: u16,
+    ) -> Result<(usize, u16), IoError> {
+        let index = pool
+            .ports
+            .iter()
+            .position(|&p| p == 0)
+            .ok_or(IoError::Busy)?;
+        if pool.handles[index].is_none() || (port != 0 && pool.ports.contains(&port)) {
+            return Err(IoError::Busy);
+        }
+        if port == 0 {
+            loop {
+                let next = self.next_port.get();
+                self.next_port.set(next.wrapping_add(1));
+                port = 49152 | next;
+                if !pool.ports.contains(&port) {
+                    break;
+                }
+            }
+        }
+        pool.ports[index] = port;
+        Ok((index, port))
     }
 
     pub fn progress(&self) -> Progress {
@@ -143,10 +169,8 @@ impl<'a> Network<'a> {
         self.resolve_pair(name).await.map(|(first, _)| first)
     }
 
-    pub(crate) async fn resolve_pair(
-        &self,
-        name: &str,
-    ) -> Result<(Ipv4Addr, Option<Ipv4Addr>), IoError> {
+    /// First usable A record and an optional distinct fallback from this reply.
+    pub async fn resolve_pair(&self, name: &str) -> Result<(Ipv4Addr, Option<Ipv4Addr>), IoError> {
         if !matches!(
             self.config().ok_or(IoError::Offline)?,
             Config::Static { dns: Some(_), .. }
@@ -191,54 +215,61 @@ impl<'a> Network<'a> {
         .await
     }
 
-    pub async fn tcp_connect(&self, ip: Ipv4Addr, port: u16) -> Result<TcpStream<'_, 'a>, IoError> {
-        if self.tcp_taken.get() {
-            return Err(IoError::Busy);
-        }
+    fn tcp_slot(&self, port: u16) -> Result<(TcpStream<'_, 'a>, u16), IoError> {
         self.config().ok_or(IoError::Offline)?;
-        {
-            let mut stack = self.stack.borrow_mut();
-            let (socket, cx) = stack.tcp();
-            socket
-                .connect(cx, (ip, port), self.port())
-                .map_err(|_| IoError::InvalidEndpoint)?;
-        }
-        self.tcp_taken.set(true);
-        let stream = TcpStream {
-            net: self,
-            generation: self.generation(),
-        };
-        self.until(stream.generation, |stack| {
-            let socket = stack.tcp().0;
-            if socket.may_send() {
-                Poll::Ready(Ok(()))
-            } else if socket.is_open() {
-                Poll::Pending
-            } else {
-                Poll::Ready(Err(IoError::Closed))
-            }
-        })
-        .await?;
-        Ok(stream)
+        let (index, local) = self.reserve(&mut self.stack.borrow_mut().tcp, port)?;
+        Ok((
+            TcpStream {
+                net: self,
+                generation: self.generation(),
+                index,
+            },
+            local,
+        ))
     }
 
-    /// Bind the single UDP socket. Port zero selects an ephemeral port.
-    pub fn udp_bind(&self, port: u16) -> Result<UdpSocket<'_, 'a>, IoError> {
-        if self.udp_taken.get() {
-            return Err(IoError::Busy);
+    pub async fn tcp_connect(&self, ip: Ipv4Addr, port: u16) -> Result<TcpStream<'_, 'a>, IoError> {
+        let (stream, local) = self.tcp_slot(0)?;
+        {
+            let mut stack = self.stack.borrow_mut();
+            let (socket, cx) = stack.tcp_at(stream.index);
+            socket
+                .connect(cx, (ip, port), local)
+                .map_err(|_| IoError::InvalidEndpoint)?;
         }
-        self.config().ok_or(IoError::Offline)?;
-        let port = if port == 0 { self.port() } else { port };
+        stream.established().await
+    }
+
+    /// One connection per listener. The accepted stream keeps the slot and port.
+    pub fn tcp_listen(&self, port: u16) -> Result<TcpListener<'_, 'a>, IoError> {
+        if port == 0 {
+            return Err(IoError::InvalidEndpoint);
+        }
+        let (stream, _) = self.tcp_slot(port)?;
         self.stack
             .borrow_mut()
-            .udp()
-            .bind(port)
+            .tcp_at(stream.index)
+            .0
+            .listen(port)
             .map_err(|_| IoError::InvalidEndpoint)?;
-        self.udp_taken.set(true);
-        Ok(UdpSocket {
+        Ok(TcpListener(stream))
+    }
+
+    /// Port zero selects an unused ephemeral port.
+    pub fn udp_bind(&self, port: u16) -> Result<UdpSocket<'_, 'a>, IoError> {
+        self.config().ok_or(IoError::Offline)?;
+        let (index, port) = self.reserve(&mut self.stack.borrow_mut().udp, port)?;
+        let socket = UdpSocket {
             net: self,
             generation: self.generation(),
-        })
+            index,
+        };
+        self.stack
+            .borrow_mut()
+            .udp_at(index)
+            .bind(port)
+            .map_err(|_| IoError::InvalidEndpoint)?;
+        Ok(socket)
     }
 }
 
@@ -254,20 +285,60 @@ impl Drop for Query<'_, '_> {
     }
 }
 
+pub struct TcpListener<'n, 'a>(TcpStream<'n, 'a>);
+
+impl<'n, 'a> TcpListener<'n, 'a> {
+    pub async fn accept(self) -> Result<TcpStream<'n, 'a>, IoError> {
+        self.0.established().await
+    }
+}
+
 /// Exclusive TCP socket. Dropping aborts the stream; flush before dropping
 /// when the peer must acknowledge all bytes.
 pub struct TcpStream<'n, 'a> {
     net: &'n Network<'a>,
     generation: u64,
+    index: usize,
 }
 impl TcpStream<'_, '_> {
+    async fn established(self) -> Result<Self, IoError> {
+        self.net
+            .until(self.generation, |stack| {
+                let socket = stack.tcp_at(self.index).0;
+                if socket.may_send() {
+                    Poll::Ready(Ok(()))
+                } else if socket.is_open() {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Err(IoError::Closed))
+                }
+            })
+            .await?;
+        Ok(self)
+    }
+
+    /// Flush queued bytes and complete a FIN exchange. Bound this with timeout
+    /// when the peer might keep its half open indefinitely.
+    pub async fn close(mut self) -> Result<(), IoError> {
+        self.flush().await?;
+        self.net.stack.borrow_mut().tcp_at(self.index).0.close();
+        self.net
+            .until(self.generation, |stack| {
+                if stack.tcp_at(self.index).0.is_open() {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(()))
+                }
+            })
+            .await
+    }
     /// Queue all bytes, waiting for space as necessary. A cancelled write may
     /// have queued a prefix; do not retry the whole request on the same stream.
     pub async fn write_all(&mut self, mut bytes: &[u8]) -> Result<(), IoError> {
         self.net
             .until(self.generation, |stack| {
                 let sent = stack
-                    .tcp()
+                    .tcp_at(self.index)
                     .0
                     .send_slice(bytes)
                     .map_err(|_| IoError::Closed)?;
@@ -284,7 +355,7 @@ impl TcpStream<'_, '_> {
     pub async fn flush(&mut self) -> Result<(), IoError> {
         self.net
             .until(self.generation, |stack| {
-                let socket = stack.tcp().0;
+                let socket = stack.tcp_at(self.index).0;
                 if !socket.may_send() {
                     Poll::Ready(Err(IoError::Closed))
                 } else if socket.send_queue() == 0 {
@@ -303,7 +374,7 @@ impl TcpStream<'_, '_> {
                 if out.is_empty() {
                     return Poll::Ready(Ok(0));
                 }
-                match stack.tcp().0.recv_slice(out) {
+                match stack.tcp_at(self.index).0.recv_slice(out) {
                     Ok(0) => Poll::Pending,
                     Ok(n) => Poll::Ready(Ok(n)),
                     Err(tcp::RecvError::Finished) => Poll::Ready(Ok(0)),
@@ -315,14 +386,16 @@ impl TcpStream<'_, '_> {
 }
 impl Drop for TcpStream<'_, '_> {
     fn drop(&mut self) {
-        self.net.stack.borrow_mut().tcp().0.abort();
-        self.net.tcp_taken.set(false);
+        let mut stack = self.net.stack.borrow_mut();
+        stack.tcp_at(self.index).0.abort();
+        stack.tcp.ports[self.index] = 0;
     }
 }
 
 pub struct UdpSocket<'n, 'a> {
     net: &'n Network<'a>,
     generation: u64,
+    index: usize,
 }
 impl UdpSocket<'_, '_> {
     /// Wait for device acceptance, not remote delivery. Cancelling after enqueue
@@ -332,15 +405,20 @@ impl UdpSocket<'_, '_> {
         // queue. Carry a local-only token through ARP and TX backpressure instead.
         let mut meta = udp::UdpMetadata::from(remote);
         let id = self.net.next_id.get();
+        self.net.next_id.set(id.wrapping_add(1).max(1));
         meta.meta.id = id;
+        let pending = &self.net.pending[self.index];
         self.net
             .until(self.generation, |stack| {
-                let socket = stack.udp();
+                let socket = stack.udp_at(self.index);
                 if bytes.len() > socket.payload_send_capacity() {
                     return Poll::Ready(Err(IoError::Truncated));
                 }
                 match socket.send_slice(bytes, meta) {
-                    Ok(()) => Poll::Ready(Ok(())),
+                    Ok(()) => {
+                        pending.set(id);
+                        Poll::Ready(Ok(()))
+                    }
                     Err(udp::SendError::BufferFull) => Poll::Pending,
                     Err(udp::SendError::Unaddressable) => {
                         Poll::Ready(Err(IoError::InvalidEndpoint))
@@ -348,10 +426,9 @@ impl UdpSocket<'_, '_> {
                 }
             })
             .await?;
-        self.net.next_id.set(id.wrapping_add(1).max(1));
         self.net
             .until(self.generation, |_| {
-                if self.net.sent_id.get() == id {
+                if pending.get() == 0 {
                     Poll::Ready(Ok(()))
                 } else {
                     Poll::Pending
@@ -377,7 +454,7 @@ impl UdpSocket<'_, '_> {
     ) -> Result<T, IoError> {
         self.net
             .until(self.generation, |stack| {
-                let Ok((bytes, meta)) = stack.udp().recv() else {
+                let Ok((bytes, meta)) = stack.udp_at(self.index).recv() else {
                     return Poll::Pending;
                 };
                 let IpAddress::Ipv4(ip) = meta.endpoint.addr;
@@ -388,8 +465,10 @@ impl UdpSocket<'_, '_> {
 }
 impl Drop for UdpSocket<'_, '_> {
     fn drop(&mut self) {
-        self.net.stack.borrow_mut().udp().close();
-        self.net.udp_taken.set(false);
+        let mut stack = self.net.stack.borrow_mut();
+        stack.udp_at(self.index).close();
+        stack.udp.ports[self.index] = 0;
+        self.net.pending[self.index].set(0);
     }
 }
 

@@ -72,7 +72,9 @@ impl Device for Port<'_> {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = MTU;
-        caps.max_burst_size = Some(1);
+        // One token per poll is not a link burst limit. A limit here also
+        // clamps every TCP receive window advertised by smoltcp.
+        caps.max_burst_size = None;
         caps
     }
 }

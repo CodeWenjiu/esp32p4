@@ -9,9 +9,12 @@ use std::{
     rc::Rc,
 };
 
+use aes_kw::KekAes128;
 use common::ready as ready_now;
 use core::net::Ipv4Addr;
+use hmac::{Hmac, Mac};
 use network::{Buffers, Config, Instant, Ipv4Cidr, Slots, Stack};
+use sha1::Sha1;
 use wireless::{
     aic8800::{
         boot::{ImageError, Stage, U02c},
@@ -102,6 +105,7 @@ struct State {
     fail_receive: bool,
     credits: u8,
     scan_results: Vec<Vec<u8>>,
+    scan_status: u8,
     domain: Option<Vec<u8>>,
     scan: Option<Vec<u8>>,
     connect: Option<Vec<u8>>,
@@ -111,6 +115,8 @@ struct State {
     disconnects: usize,
     fail_key: Option<(usize, u16)>,
     key_reply_len: usize,
+    reply_prefix: Option<(u16, Vec<u8>)>,
+    connect_mid: Vec<u8>,
     requests: Vec<u16>,
     reads: Vec<u32>,
     uploads: Vec<(u32, Vec<u8>)>,
@@ -122,7 +128,6 @@ struct State {
     drop_version_reply: Option<usize>,
     version_tail: Option<Vec<u8>>,
     before_reply: Option<(u16, Vec<u8>)>,
-    scan_noise: bool,
     replies: VecDeque<Vec<u8>>,
 }
 
@@ -140,6 +145,7 @@ impl State {
             fail_receive: false,
             credits: 4,
             scan_results: Vec::new(),
+            scan_status: 0,
             domain: None,
             scan: None,
             connect: None,
@@ -149,6 +155,8 @@ impl State {
             disconnects: 0,
             fail_key: None,
             key_reply_len: 2,
+            reply_prefix: None,
+            connect_mid: Vec::new(),
             requests: Vec::new(),
             reads: Vec::new(),
             uploads: Vec::new(),
@@ -160,7 +168,6 @@ impl State {
             drop_version_reply: None,
             version_tail: None,
             before_reply: None,
-            scan_noise: false,
             replies: VecDeque::new(),
         }
     }
@@ -257,15 +264,22 @@ impl Sim {
 
         let mut state = self.state.borrow_mut();
         state.requests.push(id);
+        if let Some((_, frame)) = state.before_reply.take_if(|(request, _)| *request == id) {
+            state.replies.push_back(frame);
+        }
+        let mut prefix = state
+            .reply_prefix
+            .take_if(|(request, _)| *request == id)
+            .map_or_else(Vec::new, |(_, bytes)| bytes);
         if id == 0x1000 {
             assert_eq!(params.len(), 376);
             state.scan = Some(params.to_vec());
-            let mut block = message(0x1009, &[]);
+            prefix.extend(message(0x1009, &[]));
             for result in &state.scan_results {
-                block.extend(message(0x1004, result));
+                prefix.extend(message(0x1004, result));
             }
-            block.extend(message(0x1001, &[VIF, 0, 0]));
-            state.replies.push_back(block);
+            prefix.extend(message(0x1001, &[VIF, state.scan_status, 0]));
+            state.replies.push_back(prefix);
             return Ok(());
         }
         if id == 0x1800 {
@@ -276,15 +290,13 @@ impl Sim {
             ind[9] = VIF;
             ind[10] = PEER;
             ind[824..826].copy_from_slice(&AP_FREQ.to_le_bytes());
-            let mut block = response(id, &[0]);
-            if state.scan_noise {
-                block.extend(scan_notification());
-            }
-            block.extend(message(0x1802, &ind));
+            prefix.extend(response(id, &[0]));
+            prefix.extend(core::mem::take(&mut state.connect_mid));
+            prefix.extend(message(0x1802, &ind));
             for frame in state.handshake.drain(..) {
-                block.extend(frame);
+                prefix.extend(frame);
             }
-            state.replies.push_back(block);
+            state.replies.push_back(prefix);
             return Ok(());
         }
         let reply = match id {
@@ -403,16 +415,13 @@ impl Sim {
             }
             _ => panic!("unexpected request id {id:#x}"),
         };
-        if let Some((_, frame)) = state.before_reply.take_if(|(request, _)| *request == id) {
-            state.replies.push_back(frame);
-        }
-        let mut reply = response(id, &reply);
+        prefix.extend(response(id, &reply));
         if id == 4
             && let Some(tail) = state.version_tail.take()
         {
-            reply.extend(tail);
+            prefix.extend(tail);
         }
-        state.replies.push_back(reply);
+        state.replies.push_back(prefix);
         Ok(())
     }
 
@@ -498,11 +507,20 @@ fn assert_no_ir(params: &[u8]) {
     }
 }
 
-fn data_frame() -> Vec<u8> {
-    let mut frame = vec![0u8; 60 + 114usize.next_multiple_of(4)];
-    frame[..2].copy_from_slice(&114u16.to_le_bytes());
+fn data_frame(len: u16) -> Vec<u8> {
+    let mut frame = vec![0u8; 60 + usize::from(len).next_multiple_of(4)];
+    frame[..2].copy_from_slice(&len.to_le_bytes());
     frame[2] = 0x01;
     frame
+}
+
+fn inject_data(state: &Rc<RefCell<State>>, id: u16, inline: bool, bytes: &[u8]) {
+    let mut state = state.borrow_mut();
+    if inline {
+        state.reply_prefix = Some((id, bytes.to_vec()));
+    } else {
+        state.before_reply = Some((id, bytes.to_vec()));
+    }
 }
 
 fn eapol_frame(eapol: &[u8]) -> Vec<u8> {
@@ -555,6 +573,85 @@ fn uplink_frame() -> [u8; 14 + 5] {
     eth[12..14].copy_from_slice(&[0x08, 0x00]);
     eth[14..].copy_from_slice(b"hello");
     eth
+}
+
+// Synthetic G1 key data: KDE index 1 with a distinct filler GTK, wrapped with
+// WPA2_PTK's KEK and authenticated with its KCK.
+const GROUP_REKEY_KEY: [u8; 16] = [0x57; 16];
+const GROUP_REKEY_RSC: u64 = 0x43;
+
+fn g1_frame(replay: u64, index: u8, key: &[u8; 16]) -> Vec<u8> {
+    let mut plain = [0u8; 24];
+    plain[..2].copy_from_slice(&[221, 22]);
+    plain[2..6].copy_from_slice(&[0, 15, 172, 1]);
+    plain[6] = index;
+    plain[8..24].copy_from_slice(key);
+    let mut wrapped = [0u8; 32];
+    KekAes128::try_from(&WPA2_PTK[16..32])
+        .unwrap()
+        .wrap(&plain, &mut wrapped)
+        .unwrap();
+    let len = 99 + wrapped.len();
+    let mut frame = vec![0u8; len];
+    frame[..2].copy_from_slice(&[2, 3]);
+    frame[2..4].copy_from_slice(&((len - 4) as u16).to_be_bytes());
+    frame[4] = 2;
+    frame[5..7].copy_from_slice(&0x1382u16.to_be_bytes());
+    frame[7..9].copy_from_slice(&[0, 16]);
+    frame[9..17].copy_from_slice(&replay.to_be_bytes());
+    frame[65..73].copy_from_slice(&GROUP_REKEY_RSC.to_le_bytes());
+    frame[97..99].copy_from_slice(&(wrapped.len() as u16).to_be_bytes());
+    frame[99..].copy_from_slice(&wrapped);
+    let mut mic = Hmac::<Sha1>::new_from_slice(&WPA2_PTK[..16]).unwrap();
+    mic.update(&frame[..81]);
+    mic.update(&[0; 16]);
+    mic.update(&frame[97..]);
+    frame[81..97].copy_from_slice(&mic.finalize().into_bytes()[..16]);
+    frame
+}
+
+fn protected_eapol_rx(pn: u64, eapol: &[u8]) -> Vec<u8> {
+    let mut mpdu = vec![0u8; 40 + eapol.len()];
+    mpdu[0] = 0x08;
+    mpdu[1] = 0x42;
+    mpdu[4..10].copy_from_slice(&MAC);
+    mpdu[10..16].copy_from_slice(&AP_BSSID);
+    mpdu[16..22].copy_from_slice(&AP_BSSID);
+    let mut iv = [0u8; 8];
+    iv[0] = pn as u8;
+    iv[1] = (pn >> 8) as u8;
+    iv[3] = 0x20; // unicast, TID 0
+    iv[4] = (pn >> 16) as u8;
+    iv[5] = (pn >> 24) as u8;
+    iv[6] = (pn >> 32) as u8;
+    iv[7] = (pn >> 40) as u8;
+    mpdu[24..32].copy_from_slice(&iv);
+    mpdu[32..38].copy_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0]);
+    mpdu[38..40].copy_from_slice(&[0x88, 0x8e]);
+    mpdu[40..].copy_from_slice(eapol);
+    let mut rx = vec![0u8; 60 + mpdu.len().next_multiple_of(4)];
+    rx[..2].copy_from_slice(&(mpdu.len() as u16).to_le_bytes());
+    rx[2] = 0x01;
+    rx[36] = 3 << 2; // FullMAC reports successful CCMP decryption.
+    rx[37] = 0x20;
+    rx[48] = 0x40;
+    rx[49] = VIF;
+    rx[50] = PEER;
+    rx[60..60 + mpdu.len()].copy_from_slice(&mpdu);
+    rx
+}
+
+fn assert_g2(frame: &[u8], replay: u64) {
+    assert_eq!(frame.len(), 512);
+    assert_eq!(u16::from_le_bytes([frame[4], frame[5]]), 99);
+    assert_eq!(&frame[12..18], &AP_BSSID);
+    assert_eq!(&frame[18..24], &MAC);
+    assert_eq!(&frame[24..26], &[0x88, 0x8e]);
+    let eapol = &frame[32..131];
+    assert_eq!(&eapol[..7], &[2, 3, 0, 95, 2, 3, 2]);
+    assert_eq!(&eapol[7..9], &[0, 0]);
+    assert_eq!(&eapol[9..17], &replay.to_be_bytes());
+    assert_eq!(&eapol[97..99], &[0, 0]);
 }
 
 #[test]
@@ -653,31 +750,29 @@ fn warm_attach_requires_a_version_and_never_uploads() {
 }
 
 #[test]
-fn attach_ignores_data_tail_after_first_version_confirmation() {
+fn warm_attach_ignores_interleaved_data() {
+    for inline in [true, false] {
+        for id in [4, 0x7b, 0x73, 0] {
+            let state = Rc::new(RefCell::new(State::new()));
+            inject_data(&state, id, inline, &data_frame(114));
+            let (_, info) = ready_now(Radio::attach(Sim::new(state.clone()))).unwrap();
+            assert_eq!(info.lmac, LMAC, "id={id:#x} inline={inline}");
+            assert_eq!(state.borrow().requests, [4, 0x7b, 0x73, 0, 4]);
+        }
+    }
     let state = Rc::new(RefCell::new(State::new()));
-    state.borrow_mut().version_tail = Some(data_frame());
+    state.borrow_mut().version_tail = Some(data_frame(114));
     let (_, info) = ready_now(Radio::attach(Sim::new(state.clone()))).unwrap();
     assert_eq!(info.lmac, LMAC);
     assert_eq!(state.borrow().requests, [4, 0x7b, 0x73, 0, 4]);
 }
 
 #[test]
-fn attach_ignores_late_data_while_waiting_for_management_confirmations() {
-    for id in [4, 0x7b, 0x73, 0] {
-        let state = Rc::new(RefCell::new(State::new()));
-        state.borrow_mut().before_reply = Some((id, data_frame()));
-        let (_, info) = ready_now(Radio::attach(Sim::new(state.clone()))).unwrap();
-        assert_eq!(info.lmac, LMAC);
-        assert_eq!(state.borrow().requests, [4, 0x7b, 0x73, 0, 4]);
-    }
-}
-
-#[test]
 fn attach_does_not_extend_the_reply_budget_or_accept_truncated_data() {
     for (frame, expected) in [
-        (data_frame().repeat(250), Error::Timeout(0x7b)),
+        (data_frame(114).repeat(250), Error::Timeout(0x7b)),
         (
-            data_frame()[..60].to_vec(),
+            data_frame(114)[..60].to_vec(),
             Error::Frame(FrameError::InvalidLength(114)),
         ),
     ] {
@@ -692,20 +787,40 @@ fn attach_does_not_extend_the_reply_budget_or_accept_truncated_data() {
 }
 
 #[test]
-fn data_is_not_silently_dropped_during_cold_boot_or_after_attach() {
-    let state = Rc::new(RefCell::new(State::new()));
-    state.borrow_mut().before_reply = Some((0x7b, data_frame()));
-    assert_eq!(
-        ready_now(Radio::boot(Sim::new(state), IDENTITY, images(), |_| {})).err(),
-        Some(Error::InvalidReply(0x7b, 174))
-    );
-    let state = open_state();
-    let (mut radio, _) = ready_now(Radio::attach(Sim::new(state.clone()))).unwrap();
-    state.borrow_mut().before_reply = Some((0x1400, data_frame()));
-    assert_eq!(
-        ready_now(radio.scan(|_| {})).err(),
-        Some(Error::InvalidReply(0x1400, 174))
-    );
+fn data_before_vif_is_rejected() {
+    for inline in [true, false] {
+        let state = Rc::new(RefCell::new(State::new()));
+        inject_data(&state, 0x7b, inline, &data_frame(114));
+        assert_eq!(
+            ready_now(Radio::boot(
+                Sim::new(state.clone()),
+                IDENTITY,
+                images(),
+                |_| {}
+            ))
+            .err(),
+            Some(Error::InvalidReply(0x7b, 174)),
+            "cold boot inline={inline}"
+        );
+    }
+    for id in [0x1400, 0x1402, 2, 6] {
+        for inline in [true, false] {
+            let state = open_state();
+            let (mut radio, _) = ready_now(Radio::attach(Sim::new(state.clone()))).unwrap();
+            inject_data(&state, id, inline, &data_frame(114));
+            let result = ready_now(radio.scan(|_| {})).map(|_| ());
+            assert_eq!(
+                result,
+                Err(Error::InvalidReply(id, 174)),
+                "id={id:#x} inline={inline}"
+            );
+            assert_eq!(
+                state.borrow().requests.last(),
+                Some(&id),
+                "id={id:#x} inline={inline}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -954,6 +1069,121 @@ fn scan_parses_aggregate_larger_than_4096_bytes() {
 }
 
 #[test]
+fn rescan_reuses_the_vif_and_finds_a_wpa2_ap_for_connection() {
+    const RESCAN_DELAY_MS: u32 = 250;
+    let state = Rc::new(RefCell::new(State::new()));
+    let mut radio = boot_radio(&state);
+    let boot_len = state.borrow().requests.len();
+    let mut found: Vec<AccessPoint> = Vec::new();
+    let station = ready_now(radio.scan(|ap| found.push(ap))).unwrap();
+    assert!(found.is_empty());
+    let scan_len = state.borrow().requests.len();
+    assert_eq!(
+        &state.borrow().requests[boot_len..],
+        &[0x1400, 0x1402, 2, 6, 0x1000]
+    );
+    let first_scan = state.borrow().scan.clone().unwrap();
+
+    {
+        let mut state = state.borrow_mut();
+        state.scan_results.push(scan_result(WPA2_SSID, true));
+        state.handshake = wpa2_handshake();
+        state.delays.clear();
+    }
+    let station = ready_now(station.rescan(RESCAN_DELAY_MS, |ap| found.push(ap))).unwrap();
+    assert_eq!(found.len(), 1);
+    let ap = found[0];
+    assert_eq!(ap.ssid(), WPA2_SSID);
+    assert_eq!(ap.bssid(), AP_BSSID);
+    assert_eq!(ap.frequency(), AP_FREQ);
+    assert_eq!(ap.rssi(), AP_RSSI);
+    assert!(ap.supports_wpa2_psk());
+    {
+        let state = state.borrow();
+        assert_eq!(&state.requests[scan_len..], &[0x1000]);
+        assert_eq!(state.scan.as_deref(), Some(first_scan.as_slice()));
+        assert_eq!(state.delays, [RESCAN_DELAY_MS, 1]);
+    }
+
+    let assoc = ready_now(station.connect_wpa2(&ap, &WPA2_PMK, &WPA2_SNONCE)).unwrap();
+    assert_eq!(assoc.mac(), MAC);
+    assert_eq!(assoc.state(), StationState::Associated);
+    assert_eq!(state.borrow().connect.as_ref().unwrap()[61], VIF);
+}
+
+#[test]
+fn buffered_rescan_delays_only_after_successful_submission() {
+    for fail in [false, true] {
+        let state = open_state();
+        let mut radio = boot_radio(&state);
+        let station = ready_now(radio.scan(|_| {})).unwrap();
+        state.borrow_mut().delays.clear();
+        state.borrow_mut().fail_send = fail;
+        let mut found = 0;
+        let result = ready_now(station.rescan_buffered(500, |_| found += 1)).map(|_| ());
+        if fail {
+            assert_eq!(result, Err(Error::Transport(())));
+            assert!(state.borrow().delays.is_empty());
+            assert_eq!(found, 0);
+        } else {
+            assert_eq!(result, Ok(()));
+            assert_eq!(state.borrow().delays, [500, 1]);
+            assert_eq!(found, 1);
+        }
+    }
+}
+
+#[test]
+fn failed_rescan_reports_status_without_reconfiguring() {
+    const RESCAN_DELAY_MS: u32 = 250;
+    let state = Rc::new(RefCell::new(State::new()));
+    let mut radio = boot_radio(&state);
+    let station = ready_now(radio.scan(|_| {})).unwrap();
+    let scan_len = state.borrow().requests.len();
+    state.borrow_mut().delays.clear();
+    state.borrow_mut().scan_status = 1;
+
+    let mut found: Vec<AccessPoint> = Vec::new();
+    let result = ready_now(station.rescan(RESCAN_DELAY_MS, |ap| found.push(ap))).map(|_| ());
+    assert_eq!(result, Err(Error::Rejected(0x1001, 1)));
+    assert!(found.is_empty());
+    let state = state.borrow();
+    assert_eq!(&state.requests[scan_len..], &[0x1000]);
+    assert_eq!(state.delays, [RESCAN_DELAY_MS, 1]);
+}
+
+#[test]
+fn idle_data_polling_backs_off_until_rx_tx_or_control() {
+    let state = open_state();
+    let mut radio = boot_radio(&state);
+    let mut assoc = connect_open(&mut radio);
+    let mut out = [0; 1514];
+    for action in 0..3 {
+        state.borrow_mut().delays.clear();
+        for _ in 0..17 {
+            assert_eq!(ready_now(assoc.receive(&mut out)), Ok(None));
+        }
+        assert_eq!(&state.borrow().delays[..16], &[1; 16]);
+        assert_eq!(state.borrow().delays[16], 4);
+        match action {
+            0 => {
+                state.borrow_mut().replies.push_back(data_frame(114));
+                assert_eq!(ready_now(assoc.receive(&mut out)), Ok(None));
+            }
+            1 => {
+                state.borrow_mut().credits = 3;
+                assert_eq!(ready_now(assoc.transmit(&uplink_frame())), Ok(true));
+            }
+            _ => {
+                ready_now(assoc.disconnect()).unwrap();
+                assert_eq!(state.borrow().delays.last(), Some(&1));
+                break;
+            }
+        }
+    }
+}
+
+#[test]
 fn scans_connects_open_and_handles_credits_and_disconnect() {
     let state = open_state();
     let mut radio = boot_radio(&state);
@@ -1093,7 +1323,7 @@ fn wpa2_connect_ignores_scan_notifications_and_still_detects_disconnect() {
     let state = wpa2_state();
     {
         let mut state = state.borrow_mut();
-        state.scan_noise = true;
+        state.connect_mid = scan_notification();
         state.handshake.insert(1, scan_notification());
         state.handshake.push(scan_notification()); // queued before MM_KEY_ADD_CFM
     }
@@ -1133,6 +1363,125 @@ fn wpa2_connect_ignores_scan_notifications_and_still_detects_disconnect() {
         ready_now(assoc.receive(&mut out)).map(|_| ()),
         Err(Error::SessionClosed)
     );
+}
+
+#[test]
+fn interleaved_data_is_tolerated_after_vif_exists() {
+    for id in [0x1000, 0x1800, 0x24, 0x1404, 0x1803] {
+        for inline in [true, false] {
+            let state = wpa2_state();
+            let mut radio = boot_radio(&state);
+            let boot_len = state.borrow().requests.len();
+            let noise = data_frame(252);
+            inject_data(&state, id, inline, &noise);
+            {
+                let mut state = state.borrow_mut();
+                state.handshake.insert(1, noise.clone());
+                state.handshake.push(noise.clone());
+                state.connect_mid = noise;
+            }
+            let (station, ap) = scan_one(&mut radio);
+            assert_eq!(ap.ssid(), WPA2_SSID, "id={id:#x} inline={inline}");
+            let scan_len = state.borrow().requests.len();
+            assert_eq!(
+                &state.borrow().requests[boot_len..scan_len],
+                &[0x1400, 0x1402, 2, 6, 0x1000],
+                "id={id:#x} inline={inline}"
+            );
+            let assoc = ready_now(station.connect_wpa2(&ap, &WPA2_PMK, &WPA2_SNONCE)).unwrap();
+            assert_eq!(
+                assoc.state(),
+                StationState::Associated,
+                "id={id:#x} inline={inline}"
+            );
+            {
+                let state = state.borrow();
+                assert_eq!(
+                    &state.requests[scan_len..],
+                    &[0x1800, 0x24, 0x24, 0x1404],
+                    "id={id:#x} inline={inline}"
+                );
+                assert_eq!(state.keys.len(), 2, "id={id:#x} inline={inline}");
+                assert_eq!(state.ports, vec![vec![PEER, 1]]);
+                assert_eq!(state.data_frames.len(), 2);
+                assert_eq!(state.disconnects, 0);
+                assert!(state.replies.is_empty(), "id={id:#x} inline={inline}");
+            }
+            if id == 0x1803 {
+                let before = state.borrow().requests.len();
+                assert_eq!(ready_now(assoc.disconnect()), Ok(()));
+                let state = state.borrow();
+                assert_eq!(&state.requests[before..], &[0x1803]);
+                assert_eq!(state.disconnects, 1);
+                assert!(state.replies.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn interleaved_data_does_not_mask_request_errors() {
+    let noise = data_frame(252);
+    let prefix = |tail: &[u8]| [noise.as_slice(), tail].concat();
+    let cases: [(u16, Vec<u8>, Error<()>); 6] = [
+        (
+            0x1800,
+            prefix(&message(0x1234, &[])),
+            Error::Frame(FrameError::UnexpectedId(0x1234)),
+        ),
+        (
+            0x1800,
+            prefix(&message(0x1801, &[0, 0])),
+            Error::InvalidReply(0x1801, 2),
+        ),
+        (
+            0x1800,
+            prefix(&message(0x1805, &8u16.to_le_bytes())),
+            Error::Disconnected(8),
+        ),
+        (
+            0x24,
+            prefix(&message(0x43, &[VIF])),
+            Error::ConnectionLost(VIF),
+        ),
+        (
+            0x1800,
+            data_frame(114)[..60].to_vec(),
+            Error::Frame(FrameError::InvalidLength(114)),
+        ),
+        (0x1800, noise.repeat(250), Error::Timeout(0x1800)),
+    ];
+    for (id, frame, expected) in cases {
+        let state = wpa2_state();
+        let mut radio = boot_radio(&state);
+        let (station, ap) = scan_one(&mut radio);
+        state.borrow_mut().before_reply = Some((id, frame));
+        let result = ready_now(station.connect_wpa2(&ap, &WPA2_PMK, &WPA2_SNONCE)).map(|_| ());
+        assert_eq!(result, Err(expected), "id={id:#x}");
+        let state = state.borrow();
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .filter(|&&request| request == 0x1800)
+                .count(),
+            1,
+            "id={id:#x}"
+        );
+        assert_eq!(state.disconnects, 0, "id={id:#x}");
+        let key_failure = id == 0x24;
+        assert_eq!(
+            state.keys.len(),
+            if key_failure { 1 } else { 0 },
+            "id={id:#x}"
+        );
+        assert!(state.ports.is_empty(), "id={id:#x}");
+        assert_eq!(
+            state.data_frames.len(),
+            if key_failure { 2 } else { 0 },
+            "id={id:#x}"
+        );
+    }
 }
 
 #[test]
@@ -1528,4 +1877,88 @@ fn wpa2_protected_broadcast_arp_reply_and_replay_rejected() {
     let mut eth = [0u8; 1514];
     assert_eq!(ready_now(assoc.receive(&mut eth)), Ok(None));
     assert_eq!(state.borrow().data_frames.len(), frames);
+}
+
+#[test]
+fn wpa2_group_rekey_installs_new_gtk_once_and_replies_g2() {
+    let state = wpa2_state();
+    let mut radio = boot_radio(&state);
+    let mut assoc = connect_wpa2(&mut radio);
+    assert_eq!(state.borrow().keys.len(), 2);
+    assert_eq!(state.borrow().data_frames.len(), 2);
+
+    let g1 = g1_frame(3, 1, &GROUP_REKEY_KEY);
+    state
+        .borrow_mut()
+        .replies
+        .push_back(protected_eapol_rx(1, &g1));
+    let mut out = [0u8; 1514];
+    assert_eq!(ready_now(assoc.receive(&mut out)), Ok(None));
+    {
+        let state = state.borrow();
+        assert_eq!(state.keys.len(), 3);
+        let group = &state.keys[2];
+        assert_eq!(group[0], 1);
+        assert_eq!(group[1], 0xff);
+        assert_eq!(group[4], 16);
+        assert_eq!(&group[8..24], &GROUP_REKEY_KEY);
+        assert_eq!(group[40], 2);
+        assert_eq!(group[41], VIF);
+        assert_eq!(group[43], 0);
+        assert_eq!(state.data_frames.len(), 3);
+        assert_g2(&state.data_frames[2], 3);
+        assert_eq!(state.disconnects, 0);
+    }
+
+    // The same G1 with a higher unicast PN must reply G2 without reinstalling.
+    state
+        .borrow_mut()
+        .replies
+        .push_back(protected_eapol_rx(2, &g1));
+    assert_eq!(ready_now(assoc.receive(&mut out)), Ok(None));
+    {
+        let state = state.borrow();
+        assert_eq!(state.keys.len(), 3);
+        assert_eq!(state.data_frames.len(), 4);
+        assert_g2(&state.data_frames[3], 3);
+        assert_eq!(state.disconnects, 0);
+    }
+    assert_eq!(assoc.state(), StationState::Associated);
+}
+
+#[test]
+fn wpa2_group_rekey_install_failure_closes_session_without_g2() {
+    let state = wpa2_state();
+    let mut radio = boot_radio(&state);
+    let mut assoc = connect_wpa2(&mut radio);
+    state.borrow_mut().fail_key = Some((2, 7));
+
+    let g1 = g1_frame(3, 1, &GROUP_REKEY_KEY);
+    state
+        .borrow_mut()
+        .replies
+        .push_back(protected_eapol_rx(1, &g1));
+    let mut out = [0u8; 1514];
+    assert_eq!(
+        ready_now(assoc.receive(&mut out)).map(|_| ()),
+        Err(Error::Rejected(0x25, 7))
+    );
+    assert_eq!(assoc.state(), StationState::Disconnected);
+    {
+        let state = state.borrow();
+        assert_eq!(state.keys.len(), 3);
+        assert_eq!(state.data_frames.len(), 2);
+        assert_eq!(state.disconnects, 0);
+    }
+
+    let eth = uplink_frame();
+    assert_eq!(
+        ready_now(assoc.transmit(&eth)).map(|_| ()),
+        Err(Error::SessionClosed)
+    );
+    assert_eq!(
+        ready_now(assoc.receive(&mut out)).map(|_| ()),
+        Err(Error::SessionClosed)
+    );
+    assert_eq!(state.borrow().data_frames.len(), 2);
 }

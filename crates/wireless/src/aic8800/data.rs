@@ -3,7 +3,7 @@ use super::control::{self, Error, Response};
 
 pub(super) enum Packet<'a> {
     Message(Response<'a>),
-    ScanResult(&'a [u8]),
+
     Data(&'a [u8]),
     Other,
 }
@@ -19,11 +19,7 @@ pub(super) fn split(bytes: &[u8]) -> Result<(Packet<'_>, usize), Error> {
         return Err(Error::InvalidLength(len));
     }
     let packet = match kind & 0x7f {
-        0x11 => match control::decode(bytes)?.0 {
-            // SCANU_RESULT_IND can also arrive during a join, after SCANU_START_CFM.
-            Response { id: 0x1004, params } => Packet::ScanResult(params),
-            reply => Packet::Message(reply),
-        },
+        0x11 => Packet::Message(control::decode(bytes)?.0),
         0x12 | 0x13 => Packet::Other,
         _ if header == 60 => Packet::Data(&bytes[..header + len]),
         _ => return Err(Error::UnexpectedHeader([lo, hi, kind, bytes[3]])),
@@ -52,6 +48,12 @@ impl Ccmp {
             group_index,
             last: [[0; 16], [rsc; 16]],
         }
+    }
+
+    /// Called only after a *new* GTK is installed. Keep pairwise PNs intact.
+    pub fn replace_group(&mut self, index: u8, rsc: u64) {
+        self.group_index = index;
+        self.last[1] = [rsc; 16];
     }
 
     fn accept(&mut self, group: bool, tid: u8, iv: &[u8; 8]) -> Option<()> {

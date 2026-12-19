@@ -1,13 +1,13 @@
 use core::net::Ipv4Addr;
 use std::collections::VecDeque;
 
-use network::{Buffers, Config, Instant, Ipv4Cidr, Slots, Stack};
+use network::{Buffers, Config, Instant, Ipv4Cidr, Resources, Slots, Stack};
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::socket::tcp;
 use smoltcp::wire::{
     ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol,
     EthernetRepr, Icmpv4Packet, Icmpv4Repr, IpAddress, IpProtocol, Ipv4Address, Ipv4Packet,
-    Ipv4Repr,
+    Ipv4Repr, TcpPacket,
 };
 
 const A_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 1];
@@ -25,12 +25,12 @@ fn config(ip: Ipv4Addr) -> Config {
     }
 }
 
-fn new_stack<'a>(
+fn new_stack<'a, const TCP_RX: usize>(
     mac: [u8; 6],
     seed: u64,
     ip: Ipv4Addr,
     slots: &'a mut Slots<'a>,
-    buffers: &'a mut Buffers,
+    buffers: &'a mut Resources<1, 1, TCP_RX>,
 ) -> Stack<'a> {
     Stack::new(
         mac,
@@ -207,6 +207,95 @@ fn arp_and_udp_round_trip() {
         assert_eq!(&buf[..len], b"pong");
         assert_eq!(meta.endpoint.addr, IpAddress::v4(192, 0, 2, 2));
         assert_eq!(meta.endpoint.port, 40_001);
+    });
+}
+
+fn tcp_fields(frame: &[u8]) -> (bool, bool, u16, Option<u8>) {
+    let frame = EthernetFrame::new_checked(frame).unwrap();
+    assert_eq!(frame.ethertype(), EthernetProtocol::Ipv4);
+    let caps = ChecksumCapabilities::default();
+    let ip_packet = Ipv4Packet::new_checked(frame.payload()).unwrap();
+    let ip = Ipv4Repr::parse(&ip_packet, &caps).unwrap();
+    assert_eq!(ip.next_header, IpProtocol::Tcp);
+    let tcp_packet = TcpPacket::new_checked(ip_packet.payload()).unwrap();
+    let summary = tcp_packet.options_summary().unwrap();
+    (
+        tcp_packet.syn(),
+        tcp_packet.ack(),
+        tcp_packet.window_len(),
+        summary.window_scale,
+    )
+}
+
+fn connect_syn(a: &mut Stack<'_>, b: &mut Stack<'_>, now: Instant) -> Vec<u8> {
+    {
+        let (socket, cx) = a.tcp();
+        socket.connect(cx, (B_IP, 50_001), 40_000).unwrap();
+    }
+    a.poll(now, None).unwrap();
+    let request = take_tx(a, "ARP request");
+    b.poll(now, Some(&request)).unwrap();
+    let reply = take_tx(b, "ARP reply");
+    a.poll(now, Some(&reply)).unwrap();
+    take_tx(a, "TCP SYN")
+}
+
+fn assert_syn_window<const TCP_RX: usize>(
+    b: &mut Stack<'_>,
+    now: Instant,
+    expected_window: u16,
+    expected_shift: u8,
+) {
+    b.tcp().0.abort();
+    b.tcp().0.listen(50_001).unwrap();
+
+    let mut buffers = Resources::<1, 1, TCP_RX>::new();
+    let mut slots = Slots::new();
+    let mut a = new_stack(A_MAC, 1, A_IP, &mut slots, &mut buffers);
+    let syn = connect_syn(&mut a, b, now);
+
+    let (is_syn, is_ack, observed, scale) = tcp_fields(&syn);
+    assert!(is_syn && !is_ack);
+    assert_eq!(
+        observed, expected_window,
+        "TCP SYN advertised window {observed}, expected {expected_window} for TCP_RX={TCP_RX}"
+    );
+    assert_eq!(
+        scale,
+        Some(expected_shift),
+        "TCP SYN window scale for TCP_RX={TCP_RX}"
+    );
+
+    b.poll(now, Some(&syn)).unwrap();
+    let syn_ack = take_tx(b, "TCP SYN-ACK");
+    let (is_syn, is_ack, _, _) = tcp_fields(&syn_ack);
+    assert!(is_syn && is_ack);
+
+    a.poll(now, Some(&syn_ack)).unwrap();
+    let ack = take_tx(&mut a, "TCP ACK");
+    let (is_syn, is_ack, window, ack_scale) = tcp_fields(&ack);
+    assert!(!is_syn && is_ack);
+    assert_eq!(
+        ack_scale, None,
+        "window scale is only carried on SYN segments"
+    );
+    assert_eq!(
+        usize::from(window) << expected_shift,
+        TCP_RX,
+        "final ACK window {window} scaled by {expected_shift} should restore TCP_RX={TCP_RX}"
+    );
+
+    b.poll(now, Some(&ack)).unwrap();
+    assert_eq!(a.tcp().0.state(), tcp::State::Established);
+    assert_eq!(b.tcp().0.state(), tcp::State::Established);
+}
+
+#[test]
+fn tcp_window_syn_advertises_configured_rx_capacity() {
+    with_stack(B_MAC, 2, B_IP, |b, now| {
+        assert_syn_window::<32768>(b, now, 32_768, 0);
+        assert_syn_window::<65536>(b, now, 65_535, 1);
+        assert_syn_window::<131072>(b, now, 65_535, 2);
     });
 }
 

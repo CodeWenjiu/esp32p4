@@ -8,7 +8,7 @@ pub mod diagnostics;
 mod port;
 mod runner;
 
-pub use client::{IoError, Network, TcpStream, UdpSocket};
+pub use client::{IoError, Network, TcpListener, TcpStream, UdpSocket};
 pub use runner::{Counters, Device, Exit, Progress, run, run_with};
 
 use core::net::Ipv4Addr;
@@ -50,11 +50,15 @@ pub enum Error {
     RouteFull,
 }
 
-pub struct Slots<'a>([SocketStorage<'a>; 5]);
+const MAX_TCP: usize = 4;
+const MAX_UDP: usize = 2;
+const SLOT_COUNT: usize = 3 + MAX_TCP + MAX_UDP;
+
+pub struct Slots<'a>([SocketStorage<'a>; SLOT_COUNT]);
 
 impl Slots<'_> {
     pub const fn new() -> Self {
-        Self([const { SocketStorage::EMPTY }; 5])
+        Self([const { SocketStorage::EMPTY }; SLOT_COUNT])
     }
 }
 
@@ -64,24 +68,38 @@ impl Default for Slots<'_> {
     }
 }
 
-/// Backing storage lives outside the stack to avoid self-references.
-pub struct Buffers {
+/// Smallest pool for a single TCP stream and a single UDP endpoint.
+pub type Buffers = Resources<1, 1>;
+
+/// Caller-owned packet storage. TCP and UDP capacities are independent;
+/// only the selected socket buffers are allocated, without a heap.
+/// `TCP_RX` is the receive window in bytes per TCP socket (default: two MSS).
+pub struct Resources<const TCP: usize, const UDP: usize, const TCP_RX: usize = 2920> {
     output: Output,
     queries: [Option<dns::DnsQuery>; 2],
     echo_rx: [u8; 16],
     echo_tx: [u8; 16],
     echo_rx_meta: [icmp::PacketMetadata; 1],
     echo_tx_meta: [icmp::PacketMetadata; 1],
-    tcp_rx: [u8; 2920],
-    tcp_tx: [u8; 2920],
-    udp_rx: [u8; 1472],
-    udp_tx: [u8; 1472],
+    tcp: [TcpBuffers<TCP_RX>; TCP],
+    udp: [UdpBuffers; UDP],
+}
+
+struct TcpBuffers<const TCP_RX: usize> {
+    rx: [u8; TCP_RX],
+    tx: [u8; 2920],
+}
+
+struct UdpBuffers {
+    rx: [u8; 1472],
+    tx: [u8; 1472],
     rx_meta: [udp::PacketMetadata; 2],
     tx_meta: [udp::PacketMetadata; 2],
 }
 
-impl Buffers {
+impl<const TCP: usize, const UDP: usize, const TCP_RX: usize> Resources<TCP, UDP, TCP_RX> {
     pub const fn new() -> Self {
+        const { assert!(TCP > 0 && TCP <= MAX_TCP && UDP > 0 && UDP <= MAX_UDP && TCP_RX > 0) };
         Self {
             output: Output::new(),
             queries: [const { None }; 2],
@@ -89,18 +107,51 @@ impl Buffers {
             echo_tx: [0; 16],
             echo_rx_meta: [icmp::PacketMetadata::EMPTY],
             echo_tx_meta: [icmp::PacketMetadata::EMPTY],
-            tcp_rx: [0; 2920],
-            tcp_tx: [0; 2920],
-            udp_rx: [0; 1472],
-            udp_tx: [0; 1472],
-            rx_meta: [udp::PacketMetadata::EMPTY; 2],
-            tx_meta: [udp::PacketMetadata::EMPTY; 2],
+            tcp: [const {
+                TcpBuffers {
+                    rx: [0; TCP_RX],
+                    tx: [0; 2920],
+                }
+            }; TCP],
+            udp: [const {
+                UdpBuffers {
+                    rx: [0; 1472],
+                    tx: [0; 1472],
+                    rx_meta: [udp::PacketMetadata::EMPTY; 2],
+                    tx_meta: [udp::PacketMetadata::EMPTY; 2],
+                }
+            }; UDP],
         }
     }
 }
-impl Default for Buffers {
+impl<const TCP: usize, const UDP: usize, const TCP_RX: usize> Default
+    for Resources<TCP, UDP, TCP_RX>
+{
     fn default() -> Self {
         Self::new()
+    }
+}
+
+struct Pool<const N: usize> {
+    handles: [Option<SocketHandle>; N],
+    // Keep the reservation until the owner drops, even if a lease is lost.
+    ports: [u16; N],
+}
+
+impl<const N: usize> Pool<N> {
+    fn new(handles: impl Iterator<Item = SocketHandle>) -> Self {
+        let mut pool = Self {
+            handles: [None; N],
+            ports: [0; N],
+        };
+        for (slot, handle) in pool.handles.iter_mut().zip(handles) {
+            *slot = Some(handle);
+        }
+        pool
+    }
+
+    fn handle(&self, index: usize) -> SocketHandle {
+        self.handles[index].expect("reserved socket")
     }
 }
 
@@ -108,8 +159,8 @@ pub struct Stack<'a> {
     iface: Interface,
     sockets: SocketSet<'a>,
     dhcp: Option<SocketHandle>,
-    udp: SocketHandle,
-    tcp: SocketHandle,
+    udp: Pool<MAX_UDP>,
+    tcp: Pool<MAX_TCP>,
     dns: SocketHandle,
     echo: Option<SocketHandle>,
     // Detached only while the runner owns a frame for asynchronous transmission.
@@ -121,13 +172,13 @@ pub struct Stack<'a> {
 impl<'a> Stack<'a> {
     /// Use a fresh unpredictable seed for each real session. The caller owns
     /// the time source, link and retry policy.
-    pub fn new(
+    pub fn new<const TCP: usize, const UDP: usize, const TCP_RX: usize>(
         mac: [u8; 6],
         seed: u64,
         now: Instant,
         config: Config,
         slots: &'a mut Slots<'a>,
-        buffers: &'a mut Buffers,
+        buffers: &'a mut Resources<TCP, UDP, TCP_RX>,
     ) -> Result<Self, Error> {
         let mac = EthernetAddress(mac);
         if !mac.is_unicast() || mac.0 == [0; 6] {
@@ -146,21 +197,26 @@ impl<'a> Stack<'a> {
             },
             now,
         );
-        let mut sockets = SocketSet::new(&mut slots.0[..]);
+        slots.0.fill_with(|| SocketStorage::EMPTY);
+        let mut sockets = SocketSet::new(&mut slots.0[..3 + TCP + UDP]);
         let dhcp = (config == Config::Dhcp).then(|| sockets.add(dhcpv4::Socket::new()));
         let dns = sockets.add(dns::Socket::new(&[], &mut buffers.queries[..]));
         let echo = sockets.add(icmp::Socket::new(
             icmp::PacketBuffer::new(&mut buffers.echo_rx_meta[..], &mut buffers.echo_rx[..]),
             icmp::PacketBuffer::new(&mut buffers.echo_tx_meta[..], &mut buffers.echo_tx[..]),
         ));
-        let udp = sockets.add(udp::Socket::new(
-            udp::PacketBuffer::new(&mut buffers.rx_meta[..], &mut buffers.udp_rx[..]),
-            udp::PacketBuffer::new(&mut buffers.tx_meta[..], &mut buffers.udp_tx[..]),
-        ));
-        let tcp = sockets.add(tcp::Socket::new(
-            tcp::SocketBuffer::new(&mut buffers.tcp_rx[..]),
-            tcp::SocketBuffer::new(&mut buffers.tcp_tx[..]),
-        ));
+        let udp = Pool::new(buffers.udp.iter_mut().map(|buf| {
+            sockets.add(udp::Socket::new(
+                udp::PacketBuffer::new(&mut buf.rx_meta[..], &mut buf.rx[..]),
+                udp::PacketBuffer::new(&mut buf.tx_meta[..], &mut buf.tx[..]),
+            ))
+        }));
+        let tcp = Pool::new(buffers.tcp.iter_mut().map(|buf| {
+            sockets.add(tcp::Socket::new(
+                tcp::SocketBuffer::new(&mut buf.rx[..]),
+                tcp::SocketBuffer::new(&mut buf.tx[..]),
+            ))
+        }));
         let mut stack = Self {
             iface,
             sockets,
@@ -186,8 +242,12 @@ impl<'a> Stack<'a> {
         // A lease lost and reacquired with identical values is still a new session.
         self.generation = self.generation.wrapping_add(1);
         if self.active.is_some() {
-            self.sockets.get_mut::<tcp::Socket>(self.tcp).abort();
-            self.udp().close();
+            for &handle in self.tcp.handles.iter().flatten() {
+                self.sockets.get_mut::<tcp::Socket>(handle).abort();
+            }
+            for &handle in self.udp.handles.iter().flatten() {
+                self.sockets.get_mut::<udp::Socket>(handle).close();
+            }
             self.tx_done();
         }
         self.active = None;
@@ -278,10 +338,19 @@ impl<'a> Stack<'a> {
         }
     }
     pub fn udp(&mut self) -> &mut udp::Socket<'a> {
-        self.sockets.get_mut(self.udp)
+        self.udp_at(0)
+    }
+    fn udp_at(&mut self, index: usize) -> &mut udp::Socket<'a> {
+        self.sockets.get_mut(self.udp.handle(index))
     }
     pub fn tcp(&mut self) -> (&mut tcp::Socket<'a>, &mut Context) {
-        (self.sockets.get_mut(self.tcp), self.iface.context())
+        self.tcp_at(0)
+    }
+    fn tcp_at(&mut self, index: usize) -> (&mut tcp::Socket<'a>, &mut Context) {
+        (
+            self.sockets.get_mut(self.tcp.handle(index)),
+            self.iface.context(),
+        )
     }
     pub fn dns(&mut self) -> (&mut dns::Socket<'a>, &mut Context) {
         (self.sockets.get_mut(self.dns), self.iface.context())

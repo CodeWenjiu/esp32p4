@@ -1,4 +1,4 @@
-//! One outbound check on a dedicated stack, using the same APIs as applications.
+//! Outbound checks on a dedicated stack, using the same APIs as applications.
 use crate::{Config, IoError, Network, icmp};
 use core::{net::Ipv4Addr, task::Poll};
 use smoltcp::{
@@ -6,6 +6,9 @@ use smoltcp::{
     phy::ChecksumCapabilities,
     wire::{Icmpv4Packet, Icmpv4Repr},
 };
+
+mod download;
+pub use download::{Download, DownloadError, download};
 
 #[cfg(test)]
 mod tests;
@@ -18,6 +21,7 @@ pub enum Service {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
+    Round(u8, u8),
     Lease {
         gateway: Ipv4Addr,
         dns: Ipv4Addr,
@@ -28,13 +32,40 @@ pub enum Event {
     GatewayArp(bool),
     Ping(bool),
     Dns(Service, Option<Ipv4Addr>),
-    Http(Option<u16>),
+    /// One event per HEAD attempt. A parsed status only passes in 200..=399.
+    Http {
+        ip: Ipv4Addr,
+        result: Result<u16, HttpError>,
+    },
     /// One event per request, including a failed first attempt before a retry.
     Ntp {
         ip: Ipv4Addr,
         result: Result<(), NtpError>,
     },
     Finished(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpError {
+    InvalidName,
+    Connect(IoError),
+    Send(IoError),
+    Receive(IoError),
+    UnexpectedEof,
+    InvalidStatus,
+    StatusTooLong,
+}
+
+impl HttpError {
+    fn retryable(self) -> bool {
+        matches!(
+            self,
+            Self::Connect(IoError::Timeout | IoError::Closed)
+                | Self::Send(IoError::Timeout | IoError::Closed)
+                | Self::Receive(IoError::Timeout | IoError::Closed)
+                | Self::UnexpectedEof
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,13 +97,42 @@ impl<'a> SelfCheck<'a> {
 
     /// Failed stages do not skip independent checks. A changed lease ends the
     /// check immediately, even if the new lease has the same address.
-    pub async fn run(self, net: &Network<'_>, mut report: impl FnMut(Event)) {
+    pub async fn run(self, net: &Network<'_>, report: impl FnMut(Event)) {
+        self.run_rounds(net, 1, report).await;
+    }
+
+    /// One lease and one final verdict. Stop on the first failed round and
+    /// space successful rounds out to avoid hammering the NTP server.
+    pub async fn run_rounds(
+        mut self,
+        net: &Network<'_>,
+        rounds: u8,
+        mut report: impl FnMut(Event),
+    ) {
+        if rounds == 0 {
+            return report(Event::Finished(false));
+        }
         net.wait_online().await;
-        let result = self.check(net, &mut report).await;
-        report(match result {
-            Ok(passed) => Event::Finished(passed),
-            Err(event) => event,
-        });
+        let generation = net.generation();
+        for round in 1..=rounds {
+            if round > 1 {
+                net.wait_for_update(16_000).await;
+                if generation != net.generation() {
+                    return report(Event::LeaseChanged);
+                }
+                // Leave the intervening nonce for the previous round's NTP retry.
+                self.nonce = next_nonce(next_nonce(self.nonce.max(1)));
+            }
+            if rounds > 1 {
+                report(Event::Round(round, rounds));
+            }
+            match self.check(net, &mut report).await {
+                Ok(true) => {}
+                Ok(false) => return report(Event::Finished(false)),
+                Err(event) => return report(event),
+            }
+        }
+        report(Event::Finished(true));
     }
 
     async fn check(
@@ -110,9 +170,7 @@ impl<'a> SelfCheck<'a> {
             };
             match service {
                 Service::Http => {
-                    let status = stage(net.timeout(7000, self.head(net, ip)).await)?.flatten();
-                    report(Event::Http(status));
-                    passed &= matches!(status, Some(200..=399));
+                    passed &= self.http(net, ip, alternate, report).await?;
                 }
                 Service::Ntp => {
                     passed &= self.ntp(net, ip, alternate, report).await?;
@@ -171,36 +229,75 @@ impl<'a> SelfCheck<'a> {
         Ok(received)
     }
 
-    async fn head(&self, net: &Network<'_>, ip: Ipv4Addr) -> Result<Option<u16>, IoError> {
+    async fn http(
+        &self,
+        net: &Network<'_>,
+        first: Ipv4Addr,
+        alternate: Option<Ipv4Addr>,
+        report: &mut impl FnMut(Event),
+    ) -> Result<bool, Event> {
+        let generation = net.generation();
+        // Only this idempotent diagnostic may replay the request, on a fresh
+        // stream. Do not retry a server response or a protocol error.
+        for ip in [first, alternate.unwrap_or(first)] {
+            let result = self.head(net, ip).await;
+            if net.generation() != generation {
+                return Err(Event::LeaseChanged);
+            }
+            report(Event::Http { ip, result });
+            match result {
+                Ok(status) => return Ok((200..=399).contains(&status)),
+                Err(error) if error.retryable() => continue,
+                Err(_) => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
+
+    async fn head(&self, net: &Network<'_>, ip: Ipv4Addr) -> Result<u16, HttpError> {
         if self.http.is_empty()
             || !self
                 .http
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
         {
-            return Err(IoError::InvalidName);
+            return Err(HttpError::InvalidName);
         }
-        let mut stream = net.tcp_connect(ip, 80).await?;
-        for part in [
-            "HEAD / HTTP/1.1\r\nHost: ",
-            self.http,
-            "\r\nConnection: close\r\n\r\n",
-        ] {
-            stream.write_all(part.as_bytes()).await?;
-        }
+        // A fragmented status line must not restart the per-attempt deadline.
+        let start = net.progress().now;
+        let remaining = || 7000u64.saturating_sub((net.progress().now - start).total_millis());
+        let mut stream = net
+            .timeout(remaining(), net.tcp_connect(ip, 80))
+            .await
+            .map_err(HttpError::Connect)?;
+        net.timeout(remaining(), async {
+            for part in [
+                "HEAD / HTTP/1.1\r\nHost: ",
+                self.http,
+                "\r\nConnection: close\r\n\r\n",
+            ] {
+                stream.write_all(part.as_bytes()).await?;
+            }
+            stream.flush().await
+        })
+        .await
+        .map_err(HttpError::Send)?;
         let mut line = [0; 128];
         let mut used = 0;
         while used < line.len() {
-            let n = stream.read(&mut line[used..]).await?;
+            let n = net
+                .timeout(remaining(), stream.read(&mut line[used..]))
+                .await
+                .map_err(HttpError::Receive)?;
             if n == 0 {
-                break;
+                return Err(HttpError::UnexpectedEof);
             }
             used += n;
             if let Some(end) = line[..used].windows(2).position(|s| s == b"\r\n") {
-                return Ok(http_status(&line[..end]));
+                return http_status(&line[..end]).ok_or(HttpError::InvalidStatus);
             }
         }
-        Ok(None)
+        Err(HttpError::StatusTooLong)
     }
 
     async fn ntp(
@@ -221,13 +318,17 @@ impl<'a> SelfCheck<'a> {
             match result {
                 Ok(()) => return Ok(true),
                 Err(NtpError::NoReply | NtpError::UnexpectedSource | NtpError::OriginMismatch) => {
-                    nonce = nonce.wrapping_add(1).max(1);
+                    nonce = next_nonce(nonce);
                 }
                 Err(_) => return Ok(false),
             }
         }
         Ok(false)
     }
+}
+
+fn next_nonce(nonce: u64) -> u64 {
+    nonce.wrapping_add(1).max(1)
 }
 
 async fn ntp_attempt(net: &Network<'_>, ip: Ipv4Addr, nonce: u64) -> Result<(), NtpError> {
@@ -277,21 +378,32 @@ struct Echo<'n, 'a> {
 }
 impl Drop for Echo<'_, '_> {
     fn drop(&mut self) {
-        // Also cancel queued requests if ARP failed or the check was cancelled.
-        self.net.stack.borrow_mut().sockets.remove(self.handle);
+        let mut stack = self.net.stack.borrow_mut();
+        let socket = stack.sockets.get_mut::<icmp::Socket>(self.handle);
+        if socket.send_queue() == 0 {
+            stack.echo = Some(self.handle);
+        } else {
+            // smoltcp has no ICMP close/clear. Retire an unsent request rather
+            // than let it escape after cancellation or a change of lease.
+            stack.sockets.remove(self.handle);
+        }
     }
 }
 
+// One ICMP binding per stack. Match each reply by its full per-probe nonce.
+const ECHO_ID: u16 = 0x5034;
+
 fn send_echo(socket: &mut icmp::Socket<'_>, gateway: Ipv4Addr, nonce: u64) -> bool {
-    let ident = nonce as u16;
+    let ident = ECHO_ID;
     let echo = Icmpv4Repr::EchoRequest {
         ident,
         seq_no: 1,
         data: &nonce.to_be_bytes(),
     };
-    if socket.bind(icmp::Endpoint::Ident(ident)).is_err() {
+    if !socket.is_open() && socket.bind(icmp::Endpoint::Ident(ident)).is_err() {
         return false;
     }
+    while socket.recv().is_ok() {}
     let Ok(bytes) = socket.send(echo.buffer_len(), gateway.into()) else {
         return false;
     };
@@ -308,7 +420,7 @@ fn echo_reply(bytes: &[u8], nonce: u64) -> bool {
     };
     matches!(Icmpv4Repr::parse(&packet, &ChecksumCapabilities::default()),
         Ok(Icmpv4Repr::EchoReply { ident, seq_no: 1, data })
-        if ident == nonce as u16 && data == nonce.to_be_bytes())
+        if ident == ECHO_ID && data == nonce.to_be_bytes())
 }
 
 fn http_status(line: &[u8]) -> Option<u16> {

@@ -11,12 +11,13 @@ mod session;
 
 use esp_hal::{
     Blocking,
-    peripherals::{ADC1, RNG},
+    peripherals::{ADC1, RNG, SDHOST},
     rng::{Trng, TrngSource},
+    sdmmc::{Config, DelayPhase, SlotConfig},
     uart::UartRx,
 };
 use espp4_a::{
-    Board, BootButton,
+    Board, BootButton, WirelessPins,
     sdio::{RxBuffer, WirelessHost, link::Speed},
 };
 use firmware::runtime::{self, OneShot, Timers};
@@ -24,7 +25,7 @@ use session::Target;
 use static_cell::ConstStaticCell;
 use wireless::{aic8800::boot::U02c, provision};
 
-static RX: ConstStaticCell<RxBuffer> = ConstStaticCell::new(RxBuffer::EMPTY);
+static RX: ConstStaticCell<RxBuffer> = ConstStaticCell::new(RxBuffer::empty());
 
 struct Provisioning {
     rx: UartRx<'static, Blocking>,
@@ -101,20 +102,24 @@ async fn read_frame(
 fn main() -> ! {
     let board = Board::new(esp_hal::init(Default::default()));
     let images = wireless::include_u02c!().expect("invalid U02C firmware");
-    let host = match WirelessHost::new(board.sdhost, board.wireless) {
-        Ok(host) => host,
-        Err(e) => {
-            defmt::error!("AIC: SDHOST setup: {}", defmt::Debug2Format(&e));
-            firmware::monitor_boot(board.boot)
-        }
-    };
+
     let input = Provisioning {
         rx: board.debug_rx,
         rng: board.rng,
         adc: board.adc1,
     };
     runtime::run(board.from_cpu_intr2, board.timg0, |spawner, timers| {
-        spawner.spawn(boot(host, timers, images, board.boot, input).expect("boot already spawned"));
+        spawner.spawn(
+            boot(
+                board.sdhost,
+                board.wireless,
+                timers,
+                images,
+                board.boot,
+                input,
+            )
+            .expect("boot already spawned"),
+        );
     })
 }
 
@@ -156,7 +161,8 @@ async fn recover_sdio(mut host: WirelessHost, mut delay: OneShot, timeout: OneSh
 
 #[embassy_executor::task]
 async fn boot(
-    mut host: WirelessHost,
+    sdhost: SDHOST<'static>,
+    pins: WirelessPins,
     timers: Timers,
     images: U02c<'static>,
     mut button: BootButton,
@@ -165,46 +171,99 @@ async fn boot(
     let (mut delay, timeout) = timers.into_one_shots();
     let mut profile = provision::Frame::new([0; provision::SIZE]);
     let mut targets = provision::Frame::new([0; provision::SIZE]);
-    let target = match receive_profile(&mut input.rx, &mut delay, &mut profile).await {
-        Ok(false) => Target::open_test(),
-        Ok(true) if provision::is_sdio_reset(&profile) => {
+    let Ok(received) = receive_profile(&mut input.rx, &mut delay, &mut profile).await else {
+        return;
+    };
+    let mode = if received && provision::is_self_check(&profile) {
+        defmt::info!("SELF: targets ready v1");
+        if !matches!(
+            read_frame(&mut input.rx, &mut delay, &mut targets).await,
+            Ok(true)
+        ) {
+            defmt::error!("SELF: missing targets");
+            return;
+        }
+        if let Some(plan) = provision::decode_plan(&targets) {
+            ipv4::Mode::SelfCheck(plan)
+        } else if let Some(plan) = provision::decode_download(&targets) {
+            ipv4::Mode::Download(plan)
+        } else {
+            defmt::error!("SELF: invalid targets");
+            return;
+        }
+    } else if provision::is_net_check(&profile) || provision::is_bench(&profile) {
+        ipv4::Mode::Lan {
+            bench: provision::is_bench(&profile),
+        }
+    } else {
+        ipv4::Mode::Normal
+    };
+    // The controller-wide divider is fixed at construction, so read the whole
+    // request first. No other task needs service during this startup reset.
+    let passive = provision::SdioTiming::decode(&profile);
+    let timing = match mode {
+        ipv4::Mode::Download(plan) if !plan.high_speed => Some(provision::SdioTiming {
+            mhz: 20,
+            phase: 0,
+            divider: provision::SdioTiming::HIGH_SPEED.divider,
+        }),
+        ipv4::Mode::Download(_) => Some(provision::SdioTiming::HIGH_SPEED),
+        ipv4::Mode::SelfCheck(plan) if plan.high_speed => Some(provision::SdioTiming::HIGH_SPEED),
+        _ => passive,
+    };
+    let host = if let Some(plan) = timing {
+        defmt::info!(
+            "AIC: SDIO timing {} MHz PLL160M / {} phase={}",
+            plan.mhz,
+            plan.divider,
+            plan.phase
+        );
+        let phases = [
+            DelayPhase::_0,
+            DelayPhase::_1,
+            DelayPhase::_2,
+            DelayPhase::_3,
+        ];
+        WirelessHost::with_config(
+            sdhost,
+            pins,
+            Config::default().with_module_div(plan.divider),
+            SlotConfig::default().with_input_delay_phase(phases[usize::from(plan.phase)]),
+        )
+    } else {
+        WirelessHost::new(sdhost, pins)
+    };
+    let mut host = match host {
+        Ok(host) => host,
+        Err(e) => {
+            defmt::error!("AIC: SDHOST setup: {}", defmt::Debug2Format(&e));
+            return;
+        }
+    };
+    let target = match received {
+        false => Target::open_test(),
+        true if passive.is_some() => None,
+        true if provision::is_sdio_reset(&profile) => {
             drop(profile);
             return recover_sdio(host, delay, timeout).await;
         }
-        Ok(true) => {
+        true => {
             let Some((ssid, pmk)) = provision::decode(&profile) else {
                 defmt::error!("AIC: invalid Wi-Fi profile");
                 return;
             };
-            let mode = if provision::is_self_check(&profile) {
-                defmt::info!("SELF: targets ready v1");
-                if !matches!(
-                    read_frame(&mut input.rx, &mut delay, &mut targets).await,
-                    Ok(true)
-                ) {
-                    defmt::error!("SELF: missing targets");
-                    return;
-                }
-                let Some((http, ntp)) = provision::decode_targets(&targets) else {
-                    defmt::error!("SELF: invalid targets");
-                    return;
-                };
-                ipv4::Mode::SelfCheck { http, ntp }
-            } else if provision::is_net_check(&profile) {
-                ipv4::Mode::Lan
-            } else {
-                ipv4::Mode::Normal
-            };
+
             defmt::info!("AIC: Wi-Fi profile received");
             Some(Target::Wpa2 { ssid, pmk, mode })
         }
-        Err(()) => return,
     };
     // Four-byte CIS checks at 40 MHz do not validate sustained F1 DMA reads.
-    let device = match host
-        .init_aic8800(&mut delay, timeout, Speed::Standard, |_| {})
-        .await
-    {
+    let speed = if timing.is_some_and(|plan| plan.mhz == 40) {
+        Speed::High
+    } else {
+        Speed::Standard
+    };
+    let device = match host.init_aic8800(&mut delay, timeout, speed, |_| {}).await {
         Ok(device) => device,
         Err(e) => {
             drop(profile);
@@ -221,6 +280,10 @@ async fn boot(
         config.hz / 1000,
         device.info().enumeration.is_none()
     );
+    if timing.is_some_and(|plan| !config.four_bit || config.hz != u32::from(plan.mhz) * 1_000_000) {
+        defmt::error!("AIC: SDIO timing did not negotiate requested 4-bit clock");
+        return;
+    }
     let (radio, info) = match device
         .boot(delay, RX.take(), images, |stage| {
             defmt::info!("AIC: U02C {}", defmt::Debug2Format(&stage))
@@ -247,6 +310,9 @@ async fn boot(
         info.stale_rx,
         info.stale_bytes
     );
+    if passive.is_some() {
+        return session::check_timing(radio).await;
+    }
     let report = session::run(radio, &info, target, &mut input, &mut button).await;
     drop(profile);
     if let Some(report) = report {

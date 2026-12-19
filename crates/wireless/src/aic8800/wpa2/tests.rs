@@ -275,3 +275,99 @@ fn rejects_malformed_frames_and_nonces() {
     f[97..99].copy_from_slice(&[0, 1]);
     assert_eq!(h.handle(&f[..n], &mut out).err(), Some(Failure::Malformed));
 }
+
+fn gtk_kde(index: u8, key: &[u8; 16]) -> [u8; 24] {
+    let mut p = [0u8; 24];
+    p[..2].copy_from_slice(&[221, 22]);
+    p[2..6].copy_from_slice(&[0, 15, 172, 1]);
+    p[6] = index;
+    p[8..].copy_from_slice(key);
+    p
+}
+
+fn group_first(ptk: &[u8; 48], replay: u64, rsc: u64, plain: &[u8]) -> ([u8; 384], usize) {
+    let mut kd = [0u8; 64];
+    let n = wrap(plain, &ptk[16..32], &mut kd);
+    let (mut f, len) = packet(0x1382, &ANONCE, replay, rsc, &kd[..n]);
+    sign(&mut f[..len], &ptk[..16]);
+    (f, len)
+}
+
+fn group_after_handshake() -> (GroupKeys, [u8; 48]) {
+    let (mut h, p) = after_first();
+    let mut out = [0u8; 121];
+    let (f, n) = third(&p, 2, 0, &gtk_plain(1, 0));
+    let Reply::Fourth(keys) = h.handle(&f[..n], &mut out).unwrap() else {
+        panic!("expected fourth message");
+    };
+    (keys.into_group(), p)
+}
+
+fn assert_group_reply(out: &[u8; 99], replay: u64, kck: &[u8]) {
+    assert_eq!(out[..4], [2, 3, 0, 95]);
+    assert_eq!(out[4], 2);
+    assert_eq!(out[5..7], 0x0302u16.to_be_bytes());
+    assert_eq!(out[7..9], [0, 0]);
+    assert_eq!(out[9..17], replay.to_be_bytes());
+    assert_eq!(out[81..97], tag(kck, out));
+    assert_eq!(out[97..99], [0, 0]);
+}
+
+#[test]
+fn group_rekey_replies_and_installs_only_new_keys() {
+    let (mut g, p) = group_after_handshake();
+    let mut out = [0u8; 99];
+    let kde = gtk_kde(2, &[0x55; 16]);
+    let (f, n) = group_first(&p, 3, 1, &kde);
+    assert_eq!(g.handle(&f[..n], &mut out), Ok(true));
+    assert_group_reply(&out, 3, &p[..16]);
+
+    assert_eq!(g.handle(&f[..n], &mut out), Ok(false));
+    assert_group_reply(&out, 3, &p[..16]);
+
+    let (f, n) = group_first(&p, 4, 1, &kde);
+    assert_eq!(g.handle(&f[..n], &mut out), Ok(false));
+    assert_group_reply(&out, 4, &p[..16]);
+
+    let next = gtk_kde(3, &[0x66; 16]);
+    let (f, n) = group_first(&p, 5, 2, &next);
+    assert_eq!(g.handle(&f[..n], &mut out), Ok(true));
+    assert_group_reply(&out, 5, &p[..16]);
+}
+
+#[test]
+fn group_rekey_rejections_do_not_advance_state() {
+    let mut out = [0u8; 99];
+    let kde = gtk_kde(2, &[0x55; 16]);
+
+    let (mut g, p) = group_after_handshake();
+    let (f, n) = group_first(&p, 2, 1, &kde);
+    assert_eq!(g.handle(&f[..n], &mut out).err(), Some(Failure::Sequence));
+    let (f, n) = group_first(&p, 3, 1, &kde);
+    assert_eq!(g.handle(&f[..n], &mut out), Ok(true));
+    assert_group_reply(&out, 3, &p[..16]);
+
+    let (mut g, p) = group_after_handshake();
+    let (mut f, n) = group_first(&p, 3, 1, &kde);
+    f[81] ^= 1;
+    assert_eq!(g.handle(&f[..n], &mut out).err(), Some(Failure::Mic));
+    let (f, n) = group_first(&p, 3, 1, &kde);
+    assert_eq!(g.handle(&f[..n], &mut out), Ok(true));
+    assert_group_reply(&out, 3, &p[..16]);
+
+    let (mut g, p) = group_after_handshake();
+    let mut bad = kde;
+    bad[6] = 0x09;
+    let (f, n) = group_first(&p, 3, 1, &bad);
+    assert_eq!(g.handle(&f[..n], &mut out).err(), Some(Failure::KeyData));
+    let (f, n) = group_first(&p, 3, 1, &kde);
+    assert_eq!(g.handle(&f[..n], &mut out), Ok(true));
+    assert_group_reply(&out, 3, &p[..16]);
+
+    let (mut g, p) = group_after_handshake();
+    let (f, n) = group_first(&p, 3, 1u64 << 48, &kde);
+    assert_eq!(g.handle(&f[..n], &mut out).err(), Some(Failure::KeyData));
+    let (f, n) = group_first(&p, 3, 1, &kde);
+    assert_eq!(g.handle(&f[..n], &mut out), Ok(true));
+    assert_group_reply(&out, 3, &p[..16]);
+}

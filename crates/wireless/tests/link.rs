@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
-use wireless::sdio::link::{Bus, Config, Event, Speed, negotiate};
+use wireless::sdio::{
+    Command::{self, Cmd52},
+    CommandBus,
+    link::{Bus, Config, Event, Speed, negotiate},
+};
 
 mod common;
 use common::ready;
@@ -64,9 +68,10 @@ impl Sim {
     }
 }
 
-impl Bus for Sim {
+impl CommandBus for Sim {
     type Error = ();
-    async fn cmd52(&mut self, arg: u32) -> Result<u32, Self::Error> {
+    async fn command(&mut self, cmd: Command, arg: u32) -> Result<u32, Self::Error> {
+        assert_eq!(cmd, Cmd52);
         assert_eq!((arg >> 28) & 7, 0, "only Function 0 is accessed");
         let write = arg & (1 << 31) != 0;
         let addr = (arg >> 9) & 0x1ffff;
@@ -95,7 +100,9 @@ impl Bus for Sim {
         };
         Ok(0x1000 | u32::from(byte))
     }
+}
 
+impl Bus for Sim {
     fn set_bus(&mut self, config: Config) -> Result<(), Self::Error> {
         assert_eq!(self.width & 3, if config.four_bit { 2 } else { 0 });
         if config == F40 {

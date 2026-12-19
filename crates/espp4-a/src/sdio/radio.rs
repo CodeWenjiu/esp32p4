@@ -1,11 +1,13 @@
 use super::{Aic8800, EMPTY_BLOCK, IdentityError, TransferError};
-use esp_hal::{Async, timer::OneShotTimer};
+use core::cell::Cell;
+use esp_hal::{Async, time::Instant, timer::OneShotTimer};
 use sdio::{BlockReadCommand, sdio::Cmd53BlockRead};
 use wireless::aic8800::{
     MAX_RX_BLOCKS, Status,
     boot::{Stage, U02c},
     control,
     fullmac::{self, Info, Radio, Transport},
+    poll_rx_status, read_data_credits,
 };
 
 #[derive(Debug)]
@@ -24,15 +26,103 @@ pub enum RadioError {
 /// One full V3 aggregate in DMA-capable RAM. Keep this out of the task stack.
 // P4 internal RAM has 64-byte cache lines. Align the entire array, not
 // individual blocks: CMD53 requires the original contiguous 512-byte layout.
-#[repr(align(64))]
-pub struct RxBuffer([super::Block; MAX_RX_BLOCKS as usize]);
+#[repr(C, align(64))]
+pub struct RxBuffer {
+    blocks: [super::Block; MAX_RX_BLOCKS as usize],
+    // The block array ends on a complete cache line. DMA never touches the meter.
+    meter: RxMeter,
+}
 
 impl RxBuffer {
-    pub const EMPTY: Self = Self([const { EMPTY_BLOCK }; MAX_RX_BLOCKS as usize]);
+    pub const fn empty() -> Self {
+        Self {
+            blocks: [const { EMPTY_BLOCK }; MAX_RX_BLOCKS as usize],
+            meter: RxMeter {
+                counts: Cell::new(RxStats {
+                    blocks: 0,
+                    largest: 0,
+                    split: 0,
+                    crc_errors: 0,
+                }),
+                timing: Cell::new(None),
+            },
+        }
+    }
+}
+
+/// A single-task counter shared with an application while the driver owns the FIFO.
+pub struct RxMeter {
+    counts: Cell<RxStats>,
+    timing: Cell<Option<IoTiming>>,
+}
+
+/// Cumulative wall time in the serial FullMAC transport, including async waits.
+/// These are disjoint operation durations, not CPU cycles or wire occupancy.
+#[derive(Clone, Copy, Default)]
+pub struct IoTiming {
+    pub polls: u32,
+    pub empty: u32,
+    pub status_us: u64,
+    pub read_us: u64,
+    pub write_us: u64,
+    pub wait_us: u64,
+}
+
+impl RxMeter {
+    pub fn snapshot(&self) -> RxStats {
+        self.counts.get()
+    }
+
+    pub fn reset(&self) {
+        self.counts.set(RxStats::default());
+        self.timing.set(None);
+    }
+
+    /// Enable clock reads only for explicit throughput diagnostics.
+    pub fn start_timing(&self) {
+        self.timing.set(Some(IoTiming::default()));
+    }
+
+    pub fn finish_timing(&self) -> Option<IoTiming> {
+        self.timing.take()
+    }
+
+    fn start(&self) -> Option<Instant> {
+        self.timing.get().map(|_| Instant::now())
+    }
+
+    fn elapsed(&self, start: Option<Instant>, update: impl FnOnce(&mut IoTiming, u64)) {
+        if let (Some(start), Some(mut timing)) = (start, self.timing.get()) {
+            update(&mut timing, start.elapsed().as_micros());
+            self.timing.set(Some(timing));
+        }
+    }
+
+    fn record(&self, count: usize) {
+        let mut stats = self.snapshot();
+        stats.blocks = stats.blocks.saturating_add(count as u32);
+        stats.largest = stats.largest.max(count);
+        if count > super::RX_CHUNK_BLOCKS {
+            stats.split = stats.split.saturating_add(1);
+        }
+        self.counts.set(stats);
+    }
+}
+
+/// Complete F1 RX aggregates since the last reset, in 512-byte blocks.
+#[derive(Clone, Copy, Default)]
+pub struct RxStats {
+    pub blocks: u32,
+    pub largest: usize,
+    /// Aggregates requiring multiple fixed-address CMD53 reads.
+    pub split: u32,
+    /// F1 FIFO reads rejected by the controller. The first one ends the session.
+    pub crc_errors: u32,
 }
 
 pub struct Channel<'a> {
     device: Aic8800<'a>,
+    meter: &'a RxMeter,
     rx: Cmd53BlockRead<'a, 512>,
     delay: OneShotTimer<'static, Async>,
 }
@@ -44,9 +134,11 @@ impl<'a> Aic8800<'a> {
         rx: &'a mut RxBuffer,
     ) -> Result<(Channel<'a>, Status), RadioError> {
         let status = self.read_status().await.map_err(RadioError::Transfer)?;
+        rx.meter.reset();
         let channel = Channel {
             device: self,
-            rx: Self::rx_command(&mut rx.0),
+            meter: &rx.meter,
+            rx: Self::rx_command(&mut rx.blocks),
             delay,
         };
         Ok((channel, status))
@@ -62,7 +154,7 @@ impl<'a> Aic8800<'a> {
         if !self.fifo.is_usable() {
             return Err(RadioError::Transfer(TransferError::LinkLost));
         }
-        control::prepare(async |cmd, arg| self.bus.command(cmd, arg).await)
+        control::prepare(&mut self.bus)
             .await
             .map_err(|e| RadioError::Transfer(TransferError::Status(e)))?;
         let (channel, status) = self.open_channel(delay, rx).await?;
@@ -96,11 +188,15 @@ impl<'a> Aic8800<'a> {
     }
 }
 
-impl Channel<'_> {
+impl<'a> Channel<'a> {
+    pub fn rx_meter(&self) -> &'a RxMeter {
+        self.meter
+    }
+
     async fn attach(mut self, before: Status) -> Result<(Radio<Self>, Info), RadioError> {
         // A host reset leaves the radio's previous RX queue intact. Once
         // awake, Radio::attach drains it using the normal V3 receive path.
-        control::wake(async |cmd, arg| self.device.bus.command(cmd, arg).await)
+        control::wake(&mut self.device.bus)
             .await
             .map_err(|e| RadioError::Transfer(TransferError::Status(e)))?;
         self.delay.delay_millis_async(5).await;
@@ -123,7 +219,7 @@ impl Channel<'_> {
     }
 
     async fn acknowledge(&mut self) -> Result<(), TransferError> {
-        control::acknowledge(async |cmd, arg| self.device.bus.command(cmd, arg).await)
+        control::acknowledge(&mut self.device.bus)
             .await
             .map_err(TransferError::Status)
     }
@@ -131,7 +227,10 @@ impl Channel<'_> {
 
 impl wireless::aic8800::sta::DataTransport for Channel<'_> {
     async fn credits(&mut self) -> Result<u8, TransferError> {
-        Ok(self.device.read_status().await?.data_credits())
+        let start = self.meter.start();
+        let credits = read_data_credits(self.device.status_bus()?).await;
+        self.meter.elapsed(start, |t, us| t.status_us += us);
+        credits.map_err(TransferError::Status)
     }
 }
 
@@ -162,7 +261,9 @@ impl Transport for Channel<'_> {
         Some(mac)
     }
     async fn wait_ms(&mut self, ms: u32) {
+        let start = self.meter.start();
         self.delay.delay_millis_async(ms).await;
+        self.meter.elapsed(start, |t, us| t.wait_us += us);
     }
 
     async fn send(&mut self, frame: &[u8]) -> Result<(), TransferError> {
@@ -175,7 +276,10 @@ impl Transport for Channel<'_> {
         for (dest, src) in dma.iter_mut().zip(blocks) {
             dest.copy_from_slice(src);
         }
-        self.device.write_blocks(&dma[..blocks.len()]).await
+        let start = self.meter.start();
+        let result = self.device.write_blocks(&dma[..blocks.len()]).await;
+        self.meter.elapsed(start, |t, us| t.write_us += us);
+        result
     }
 
     fn rx_buffer(&mut self) -> &[u8] {
@@ -184,13 +288,25 @@ impl Transport for Channel<'_> {
     }
 
     async fn receive(&mut self) -> Result<usize, TransferError> {
-        let status = self.device.read_status().await?;
-        if status.has_other_irq() && status.is_soft_irq_pending() {
-            self.acknowledge().await?;
-        }
-        let count = status
-            .rx_blocks()
-            .ok_or(TransferError::UnexpectedStatus(status))?;
+        let start = self.meter.start();
+        let status = poll_rx_status(self.device.status_bus()?)
+            .await
+            .map_err(TransferError::Status)?;
+        let count = if let Some(status) = status {
+            if status.has_other_irq() && status.is_soft_irq_pending() {
+                self.acknowledge().await?;
+            }
+            status
+                .rx_blocks()
+                .ok_or(TransferError::UnexpectedStatus(status))?
+        } else {
+            0
+        };
+        self.meter.elapsed(start, |t, us| {
+            t.status_us += us;
+            t.polls += 1;
+            t.empty += u32::from(count == 0);
+        });
         if count == 0 {
             return Ok(0);
         }
@@ -200,7 +316,24 @@ impl Transport for Channel<'_> {
             .get_mut(..count)
             .ok_or(TransferError::InvalidCount(count))?;
         // Do not re-sample MISC or expose a partial aggregate between commands.
-        self.device.read_fifo(blocks, Some(status)).await?;
+        let start = self.meter.start();
+        let result = self.device.read_fifo(blocks, status).await;
+        self.meter.elapsed(start, |t, us| t.read_us += us);
+        if let Err(error) = result {
+            if matches!(
+                error,
+                TransferError::Read {
+                    source: sdio::MmcError::Crc,
+                    ..
+                }
+            ) {
+                let mut stats = self.meter.snapshot();
+                stats.crc_errors = stats.crc_errors.saturating_add(1);
+                self.meter.counts.set(stats);
+            }
+            return Err(error);
+        }
+        self.meter.record(count);
         Ok(core::mem::size_of_val(blocks))
     }
 }

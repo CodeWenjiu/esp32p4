@@ -88,9 +88,39 @@ struct Args {
     /// Linux: check the board's LAN neighbor, ping and UDP/TCP replies for 1–30 rounds.
     #[arg(long, requires = "wifi_ssid", conflicts_with = "expect", value_parser = clap::value_parser!(u8).range(1..=30))]
     net_check: Option<u8>,
+    /// Linux: benchmark the board's LAN UDP/TCP round trips for 1–30 rounds.
+    #[arg(long, requires = "wifi_ssid", conflicts_with_all = ["expect", "net_check"], value_parser = clap::value_parser!(u8).range(1..=30))]
+    bench: Option<u8>,
     /// Probe only: have the board check gateway, DNS, HTTP and NTP over Wi-Fi.
-    #[arg(long, requires = "wifi_ssid", conflicts_with_all = ["expect", "net_check", "reset_sdio"])]
+    #[arg(long, requires = "wifi_ssid", conflicts_with_all = ["expect", "net_check", "bench", "reset_sdio"])]
     self_check: bool,
+    /// Repeat the board self-check for 2–30 rounds; pass only if every round passes.
+    #[arg(long, requires = "self_check", value_parser = clap::value_parser!(u8).range(2..=30))]
+    stress: Option<u8>,
+    /// Probe self-check or download: use SDIO 40 MHz high-speed transfers.
+    #[arg(long)]
+    sdio_high_speed: bool,
+    /// Probe only: explicitly HTTP GET an http:// URL over TCP using the board's Wi-Fi link.
+    #[arg(
+        long,
+        value_name = "URL",
+        requires_all = ["wifi_ssid", "capture_ms"],
+        conflicts_with_all = [
+            "self_check",
+            "stress",
+            "http_host",
+            "ntp_host",
+            "net_check",
+            "bench",
+            "reset_sdio",
+            "sdio_timing",
+            "sdio_phase",
+            "sdio_divider",
+            "expect",
+            "no_monitor"
+        ]
+    )]
+    download: Option<String>,
     /// HTTP HEAD host for --self-check (default: example.com).
     #[arg(long, requires = "self_check")]
     http_host: Option<String>,
@@ -100,6 +130,15 @@ struct Args {
     /// Probe only: ask aic8800_boot to restart SDIO F1 and verify the running FullMAC.
     #[arg(long, requires = "capture_ms", conflicts_with = "wifi_ssid")]
     reset_sdio: bool,
+    /// Probe only: stress F1 RX with passive scans at 20 or 40 MHz.
+    #[arg(long, value_name = "MHZ", requires = "capture_ms")]
+    sdio_timing: Option<u8>,
+    /// SDIO sampling phase (0–3, default 1 at 40 MHz; only 0 at 20 MHz).
+    #[arg(long, requires = "sdio_timing")]
+    sdio_phase: Option<u8>,
+    /// PLL160M module divider (2 or 4, default 4).
+    #[arg(long, requires = "sdio_timing")]
+    sdio_divider: Option<u8>,
 }
 
 impl Args {
@@ -115,15 +154,54 @@ impl Args {
     }
 
     fn diagnostics(&self) -> Result<Option<wifi::Check>> {
-        if self.self_check {
-            let targets = wireless::provision::targets(
-                self.http_host.as_deref().unwrap_or("example.com"),
-                self.ntp_host.as_deref().unwrap_or("time.cloudflare.com"),
-            ).ok_or_else(|| miette::miette!("self-check targets must be DNS names up to 32 ASCII bytes, without scheme, port or path"))?;
+        if let Some(url) = &self.download {
+            let targets = wireless::provision::download_targets(url, self.sdio_high_speed)
+                .ok_or_else(|| {
+                    miette::miette!("download URL must be http://host[:port]/path, up to 64 bytes")
+                })?;
             Ok(Some(wifi::Check::Board(targets)))
+        } else if self.self_check {
+            let http = self.http_host.as_deref().unwrap_or("example.com");
+            let ntp = self.ntp_host.as_deref().unwrap_or("time.cloudflare.com");
+            let targets = if self.sdio_high_speed {
+                wireless::provision::high_speed_targets(http, ntp, self.stress.unwrap_or(1))
+            } else {
+                match self.stress {
+                    Some(rounds) => wireless::provision::stress_targets(http, ntp, rounds),
+                    None => wireless::provision::targets(http, ntp),
+                }
+            }
+            .ok_or_else(|| miette::miette!("self-check targets must be DNS names up to 32 ASCII bytes, without scheme, port or path"))?;
+            Ok(Some(wifi::Check::Board(targets)))
+        } else if let Some(rounds) = self.bench {
+            Ok(Some(wifi::Check::Bench(rounds)))
         } else {
             Ok(self.net_check.map(wifi::Check::Lan))
         }
+    }
+
+    fn sdio_frame(&self) -> Result<Option<wireless::provision::Frame>> {
+        if self.reset_sdio {
+            return Ok(Some(wireless::provision::sdio_reset()));
+        }
+        self.sdio_timing
+            .map(|mhz| {
+                let high = wireless::provision::SdioTiming::HIGH_SPEED;
+                wireless::provision::SdioTiming {
+                    mhz,
+                    phase: self
+                        .sdio_phase
+                        .unwrap_or(if mhz == high.mhz { high.phase } else { 0 }),
+                    divider: self.sdio_divider.unwrap_or(high.divider),
+                }
+                .encode()
+                .ok_or_else(|| {
+                    miette::miette!(
+                        "SDIO timing: 20 MHz phase 0 or 40 MHz phase 0–3; divider 2 or 4"
+                    )
+                })
+            })
+            .transpose()
     }
 
     fn validate(&self) -> Result<Option<wifi::Check>> {
@@ -131,14 +209,30 @@ impl Args {
             !matches!(self.action, Action::Check) || self.capture_ms.is_none(),
             "check is local only; use flash, probe or monitor with --capture-ms"
         );
-        if self.reset_sdio {
+        // A clap conflict can waive another flag's `requires` (for example
+        // --self-check requires --wifi-ssid). Check mode exclusivity here.
+        if self.download.is_some() {
             ensure!(
-                matches!(self.action, Action::Probe),
-                "--reset-sdio is only valid for probe"
+                self.wifi_ssid.is_some() && self.capture_ms.is_some(),
+                "--download requires --wifi-ssid and --capture-ms"
             );
+        }
+        if self.sdio_high_speed {
             ensure!(
-                self.expect.is_none(),
-                "--reset-sdio has a mandatory completion marker; omit --expect"
+                self.wifi_ssid.is_some() && self.self_check != self.download.is_some(),
+                "--sdio-high-speed requires --wifi-ssid and --self-check or --download"
+            );
+        }
+        if self.sdio_timing.is_some() {
+            ensure!(
+                !self.reset_sdio && self.wifi_ssid.is_none(),
+                "--sdio-timing cannot be combined with Wi-Fi provisioning or --reset-sdio"
+            );
+        }
+        if self.reset_sdio || self.sdio_timing.is_some() {
+            ensure!(
+                matches!(self.action, Action::Probe) && self.expect.is_none(),
+                "SDIO diagnostics require probe and a fixed completion marker; omit --expect"
             );
         }
         if let Some(ssid) = &self.wifi_ssid {
@@ -148,6 +242,7 @@ impl Args {
             );
             ensure!((1..=32).contains(&ssid.len()), "SSID must be 1–32 bytes");
         }
+
         ensure!(
             !self.no_monitor || matches!(self.action, Action::Flash),
             "--no-monitor applies only to flash"
@@ -363,7 +458,11 @@ fn main() -> Result<()> {
     let mut progress = Progress::new();
     let args = Args::parse();
     let diagnostics = args.validate()?;
-    if matches!(diagnostics, Some(wifi::Check::Lan(_))) {
+    let sdio_frame = args.sdio_frame()?;
+    if matches!(
+        diagnostics,
+        Some(wifi::Check::Lan(_) | wifi::Check::Bench(_))
+    ) {
         lan::preflight()?;
     }
     let elf = fs::read(&args.elf)
@@ -413,8 +512,8 @@ fn main() -> Result<()> {
         );
     }
     let transport = transport(&port, args.baud, use_stub)?;
-    let profile = if args.reset_sdio {
-        Some(wireless::provision::sdio_reset())
+    let profile = if let Some(frame) = sdio_frame {
+        Some(frame)
     } else {
         args.wifi_ssid
             .as_deref()

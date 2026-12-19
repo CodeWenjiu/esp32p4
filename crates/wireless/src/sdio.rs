@@ -2,7 +2,7 @@
 
 mod enumeration;
 pub mod link;
-pub use enumeration::{Card, Command, CommandError, ProbeError, probe, probe_async};
+pub use enumeration::{Card, Command, CommandBus, CommandError, ProbeError, blocking_probe, probe};
 pub(crate) use enumeration::{f0, send};
 
 // The blocking adapters only supply synchronous callbacks. Run the same protocol
@@ -42,16 +42,17 @@ pub enum CisError<E> {
     ScanLimit,
 }
 
+/// Blocking diagnostic adapter for [`read_card_id`].
+pub fn blocking_read_card_id<E>(
+    mut read_f0: impl FnMut(u32) -> Result<u8, E>,
+) -> Result<Option<CardId>, CisError<E>> {
+    immediate(read_card_id(async |addr| read_f0(addr)))
+}
+
 /// Read the first MANFID tuple after the host has enumerated and selected the card.
 /// `read_f0` performs one Function 0 byte read (CMD52), including R5 checks
 /// and a bus timeout. A terminated chain without MANFID returns `Ok(None)`.
-pub fn read_card_id<E>(
-    mut read_f0: impl FnMut(u32) -> Result<u8, E>,
-) -> Result<Option<CardId>, CisError<E>> {
-    immediate(read_card_id_async(async |addr| read_f0(addr)))
-}
-
-pub(crate) async fn read_card_id_async<E>(
+pub async fn read_card_id<E>(
     read_f0: impl AsyncFnMut(u32) -> Result<u8, E>,
 ) -> Result<Option<CardId>, CisError<E>> {
     Ok(read_tuple(CISTPL_MANFID, read_f0)
@@ -126,7 +127,7 @@ mod tests {
     use super::*;
 
     fn scan(ptr: u32, cis: &[u8]) -> Result<Option<CardId>, CisError<u32>> {
-        read_card_id(|addr| match addr {
+        blocking_read_card_id(|addr| match addr {
             9..=11 => Ok(ptr.to_le_bytes()[(addr - 9) as usize]),
             _ => cis.get((addr - ptr) as usize).copied().ok_or(addr),
         })

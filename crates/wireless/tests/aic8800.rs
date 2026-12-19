@@ -1,24 +1,22 @@
 #![forbid(unsafe_code)]
 
-use core::{
-    future::poll_fn,
-    pin::pin,
-    task::{Context, Poll, Waker},
-};
 use wireless::{
     aic8800::{
-        D40LN, Error, Info, Status, finish_interrupted_transfer, init, read_status, reset_function,
-        reset_sdio, resume_selected,
+        D40LN, Error, Info, Status, finish_interrupted_transfer, init, poll_rx_status,
+        read_data_credits, read_status, reset_function, reset_sdio, resume_selected,
     },
     sdio::{
         Card, CardId,
         Command::{self, *},
-        CommandError, ProbeError,
+        CommandBus, CommandError, ProbeError,
     },
 };
 
 mod common;
 use common::ready;
+#[path = "common/pending.rs"]
+mod pending;
+use pending::{drive_until_ready, yield_once};
 
 const OCR: u32 = 0x90ff_ff00;
 const CIS_PTR: u32 = 0x1000;
@@ -109,6 +107,13 @@ impl Sim {
     }
 }
 
+impl CommandBus for Sim {
+    type Error = ();
+    async fn command(&mut self, cmd: Command, arg: u32) -> Result<u32, Self::Error> {
+        self.handle(cmd, arg)
+    }
+}
+
 fn active_sim() -> Sim {
     let mut sim = Sim::new();
     sim.regs[0x02] = 0x03;
@@ -117,22 +122,19 @@ fn active_sim() -> Sim {
 }
 
 fn resume(sim: &mut Sim) -> Result<Info, Error<()>> {
-    ready(resume_selected(async |cmd, arg| sim.handle(cmd, arg)))
+    ready(resume_selected(sim))
 }
 
 fn reset(sim: &mut Sim) -> (Result<Info, Error<()>>, Vec<u32>) {
     let mut delays = Vec::new();
-    let result = ready(reset_sdio(
-        async |cmd, arg| sim.handle(cmd, arg),
-        async |ms: u32| delays.push(ms),
-    ));
+    let result = ready(reset_sdio(sim, async |ms: u32| delays.push(ms)));
     (result, delays)
 }
 
 fn reset_f1(sim: &mut Sim) -> (Result<Info, Error<()>>, Vec<u32>) {
     let mut delays = Vec::new();
     let result = ready(reset_function(
-        async |cmd, arg| {
+        &mut async |cmd: Command, arg: u32| -> Result<u32, ()> {
             assert_eq!(cmd, Cmd52);
             sim.handle(cmd, arg)
         },
@@ -143,33 +145,11 @@ fn reset_f1(sim: &mut Sim) -> (Result<Info, Error<()>>, Vec<u32>) {
 
 fn drive(sim: &mut Sim) -> (Result<Info, Error<()>>, Vec<u32>, usize) {
     let mut delays = Vec::new();
-    let (result, pending) = {
-        let mut future = pin!(init(
-            async |cmd: Command, arg: u32| {
-                let mut yielded = false;
-                poll_fn(|cx| {
-                    if core::mem::replace(&mut yielded, true) {
-                        Poll::Ready(())
-                    } else {
-                        cx.waker().wake_by_ref();
-                        Poll::Pending
-                    }
-                })
-                .await;
-                sim.handle(cmd, arg)
-            },
-            async |ms: u32| delays.push(ms),
-        ));
-        let mut cx = Context::from_waker(Waker::noop());
-        let mut pending = 0;
-        loop {
-            assert!(pending < 1024, "init did not complete");
-            match future.as_mut().poll(&mut cx) {
-                Poll::Ready(result) => break (result, pending),
-                Poll::Pending => pending += 1,
-            }
-        }
+    let mut command = async |cmd: Command, arg: u32| -> Result<u32, ()> {
+        yield_once().await;
+        sim.handle(cmd, arg)
     };
+    let (result, pending) = drive_until_ready(init(&mut command, async |ms: u32| delays.push(ms)));
     (result, delays, pending)
 }
 
@@ -180,7 +160,7 @@ fn finish(responses: &[u32]) -> RecoveryTrace {
     let mut delays = Vec::new();
     let mut responses = responses.iter();
     let result = ready(finish_interrupted_transfer(
-        async |cmd: Command, arg: u32| -> Result<u32, ()> {
+        &mut async |cmd: Command, arg: u32| -> Result<u32, ()> {
             calls.push((cmd, arg));
             responses.next().copied().ok_or(())
         },
@@ -192,8 +172,8 @@ fn finish(responses: &[u32]) -> RecoveryTrace {
 #[test]
 fn reads_status_registers_in_f1_order() {
     let mut calls = Vec::new();
-    let result: Result<Status, CommandError<()>> = ready(read_status(
-        async |cmd: Command, arg: u32| -> Result<u32, ()> {
+    let result = {
+        let mut command = async |cmd: Command, arg: u32| -> Result<u32, !> {
             calls.push((cmd, arg));
             Ok(match arg {
                 0x1000_0200 => 0x1000 | 0x01,
@@ -201,8 +181,9 @@ fn reads_status_registers_in_f1_order() {
                 0x1000_0800 => 0x1000 | 0x80,
                 _ => panic!("unexpected arg {arg:#x}"),
             })
-        },
-    ));
+        };
+        ready(read_status(&mut command))
+    };
     let status = result.unwrap();
     assert_eq!(
         calls,
@@ -228,16 +209,17 @@ fn reads_status_registers_in_f1_order() {
 #[test]
 fn status_r5_error_stops_remaining_reads() {
     let mut calls = Vec::new();
-    let result: Result<Status, CommandError<()>> = ready(read_status(
-        async |cmd: Command, arg: u32| -> Result<u32, ()> {
+    let result = {
+        let mut command = async |cmd: Command, arg: u32| -> Result<u32, !> {
             calls.push((cmd, arg));
             Ok(match arg {
                 0x1000_0200 => 0x1000,
                 0x1000_0600 => 0x0800,
                 _ => panic!("unexpected arg {arg:#x}"),
             })
-        },
-    ));
+        };
+        ready(read_status(&mut command))
+    };
     assert_eq!(
         result,
         Err(CommandError::Status {
@@ -252,16 +234,17 @@ fn status_r5_error_stops_remaining_reads() {
 #[test]
 fn status_host_error_stops_remaining_reads() {
     let mut calls = Vec::new();
-    let result: Result<Status, CommandError<()>> = ready(read_status(
-        async |cmd: Command, arg: u32| -> Result<u32, ()> {
+    let result: Result<Status, CommandError<()>> = {
+        let mut command = async |cmd: Command, arg: u32| -> Result<u32, ()> {
             calls.push((cmd, arg));
             match arg {
                 0x1000_0200 => Ok(0x1000),
                 0x1000_0600 => Err(()),
                 _ => panic!("unexpected arg {arg:#x}"),
             }
-        },
-    ));
+        };
+        ready(read_status(&mut command))
+    };
     assert_eq!(
         result,
         Err(CommandError::Host {
@@ -271,6 +254,82 @@ fn status_host_error_stops_remaining_reads() {
         })
     );
     assert_eq!(calls, [(Cmd52, 0x1000_0200), (Cmd52, 0x1000_0600)]);
+}
+
+fn f1(addr: u32) -> u32 {
+    (1 << 28) | (addr << 9)
+}
+
+fn r5(addr: u32) -> CommandError<!> {
+    CommandError::Status {
+        cmd: Cmd52,
+        arg: f1(addr),
+        response: 0x0800,
+    }
+}
+
+fn f1_bus<'a>(reads: &'a mut Vec<u32>, replies: &'a [u32]) -> impl CommandBus<Error = !> + 'a {
+    async move |cmd: Command, arg: u32| -> Result<u32, !> {
+        yield_once().await;
+        let addr = (arg >> 9) & 0x1ffff;
+        assert_eq!((cmd, arg), (Cmd52, f1(addr)));
+        reads.push(addr);
+        Ok(replies[reads.len() - 1])
+    }
+}
+
+#[test]
+fn poll_rx_status_misc_gate_and_pending() {
+    let mut reads = Vec::new();
+    let (result, pending) = drive_until_ready(poll_rx_status(&mut f1_bus(&mut reads, &[0x1000])));
+    assert_eq!(result, Ok(None));
+    assert_eq!(pending, 1);
+    assert_eq!(reads, [0x04]);
+
+    for misc in [52, 0x80] {
+        reads.clear();
+        let replies = [0x1000 | u32::from(misc), 0x1001, 0x1050];
+        let (result, pending) =
+            drive_until_ready(poll_rx_status(&mut f1_bus(&mut reads, &replies)));
+        assert_eq!(pending, 3);
+        assert_eq!(
+            result,
+            Ok(Some(Status {
+                pending: 1,
+                q1: 80,
+                misc
+            }))
+        );
+        assert_eq!(reads, [0x04, 0x01, 0x03]);
+    }
+}
+
+#[test]
+fn status_reads_propagate_r5_errors() {
+    let order = [0x04, 0x01, 0x03];
+    for (index, addr) in order.into_iter().enumerate() {
+        let mut reads = Vec::new();
+        let mut replies = [0x1080, 0x1001, 0x1050];
+        replies[index] = 0x0800;
+        let (result, _) = drive_until_ready(poll_rx_status(&mut f1_bus(&mut reads, &replies)));
+        assert_eq!(result, Err(r5(addr)));
+        assert_eq!(reads, order[..=index]);
+    }
+    let mut reads = Vec::new();
+    let (result, _) = drive_until_ready(read_data_credits(&mut f1_bus(&mut reads, &[0x0800])));
+    assert_eq!(result, Err(r5(0x03)));
+    assert_eq!(reads, [0x03]);
+}
+
+#[test]
+fn read_data_credits_uses_only_q1() {
+    for (q1, credits) in [(0_u8, 0_u8), (2, 0), (5, 3)] {
+        let mut reads = Vec::new();
+        let reply = [0x1000 | u32::from(q1)];
+        let (result, _) = drive_until_ready(read_data_credits(&mut f1_bus(&mut reads, &reply)));
+        assert_eq!(result, Ok(credits));
+        assert_eq!(reads, [0x03]);
+    }
 }
 
 #[test]
@@ -514,7 +573,7 @@ fn reset_sdio_resets_once_and_reenumerates_fresh_card() {
 fn stuck_transfer_never_escalates_to_card_reset() {
     let mut sim = active_sim();
     let result = ready(reset_sdio(
-        async |cmd, arg| {
+        &mut async |cmd: Command, arg: u32| -> Result<u32, ()> {
             if cmd == Cmd52 && arg == 0x03 << 9 {
                 return Ok(0x2002);
             }
@@ -627,7 +686,7 @@ fn reset_function_finishes_transfer_before_disabling_f1() {
     let mut ready_reads = 0;
     let mut delays = Vec::new();
     let result = ready(reset_function(
-        async |cmd, arg| {
+        &mut async |cmd: Command, arg: u32| -> Result<u32, ()> {
             assert_eq!(cmd, Cmd52);
             if arg == 0x03 << 9 {
                 ready_reads += 1;
@@ -675,7 +734,7 @@ fn reset_function_stops_when_disable_write_does_not_take_effect() {
     let mut attempted = Vec::new();
     let mut delays = Vec::new();
     let result = ready(reset_function(
-        async |cmd, arg| {
+        &mut async |cmd: Command, arg: u32| -> Result<u32, ()> {
             assert_eq!(cmd, Cmd52);
             let write = arg >> 31 != 0;
             let addr = (arg >> 9) & 0x1ffff;

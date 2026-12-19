@@ -333,6 +333,7 @@ fn self_check_requires_probe_wifi_capture_and_excludes_other_modes() {
     for extra in [
         &["--expect", "Online"][..],
         &["--net-check", "1"][..],
+        &["--bench", "10"][..],
         &["--reset-sdio"][..],
     ] {
         let argv = base.iter().copied().chain(extra.iter().copied());
@@ -421,6 +422,364 @@ fn net_check_requires_bounded_wifi_probe_and_owns_completion() {
 }
 
 #[test]
+fn bench_requires_bounded_wifi_probe_and_conflicts_with_net_check() {
+    let base = [
+        "p4flash",
+        "probe",
+        "app.elf",
+        "--capture-ms",
+        "30000",
+        "--bench",
+    ];
+    for n in ["0", "1", "30", "31"] {
+        let args = Args::try_parse_from(base.into_iter().chain([n, "--wifi-ssid", "Test"]));
+        assert_eq!(
+            args.is_ok_and(|a| a.validate().is_ok()),
+            matches!(n, "1" | "30")
+        );
+    }
+    let args = Args::try_parse_from(base.into_iter().chain(["10", "--wifi-ssid", "Test"])).unwrap();
+    assert!(matches!(
+        args.validate().unwrap(),
+        Some(wifi::Check::Bench(10))
+    ));
+    assert!(Args::try_parse_from(base.into_iter().chain(["10"])).is_err());
+    for extra in [&["--net-check", "1"][..], &["--expect", "Online"][..]] {
+        let argv = base
+            .into_iter()
+            .chain(["10", "--wifi-ssid", "Test"])
+            .chain(extra.iter().copied());
+        assert!(
+            Args::try_parse_from(argv).is_err(),
+            "--bench must conflict with {extra:?}"
+        );
+    }
+    assert!(
+        Args::try_parse_from([
+            "p4flash",
+            "probe",
+            "app.elf",
+            "--capture-ms",
+            "30000",
+            "--wifi-ssid",
+            "Test",
+            "--self-check",
+            "--bench",
+            "10",
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn stress_requires_self_check_and_bounded_rounds() {
+    let base = [
+        "p4flash",
+        "probe",
+        "app.elf",
+        "--capture-ms",
+        "240000",
+        "--wifi-ssid",
+        "Test",
+        "--self-check",
+        "--stress",
+    ];
+    for n in ["1", "2", "30", "31"] {
+        let args = Args::try_parse_from(base.into_iter().chain([n]));
+        assert_eq!(
+            args.is_ok_and(|a| a.validate().is_ok()),
+            matches!(n, "2" | "30")
+        );
+    }
+    assert!(
+        Args::try_parse_from([
+            "p4flash",
+            "probe",
+            "app.elf",
+            "--capture-ms",
+            "240000",
+            "--wifi-ssid",
+            "Test",
+            "--stress",
+            "3",
+        ])
+        .is_err()
+    );
+    let args = Args::try_parse_from(base.into_iter().chain([
+        "3",
+        "--http-host",
+        "http.test",
+        "--ntp-host",
+        "ntp.test",
+    ]))
+    .unwrap();
+    let Some(wifi::Check::Board(plan)) = args.validate().unwrap() else {
+        panic!("stress must stay a board self-check");
+    };
+    let plan = wireless::provision::decode_plan(&plan).unwrap();
+    assert_eq!(
+        (plan.http, plan.ntp, plan.rounds, plan.high_speed),
+        ("http.test", "ntp.test", 3, false)
+    );
+    let single = Args::try_parse_from([
+        "p4flash",
+        "probe",
+        "app.elf",
+        "--capture-ms",
+        "90000",
+        "--wifi-ssid",
+        "Test",
+        "--self-check",
+    ])
+    .unwrap();
+    let Some(wifi::Check::Board(plan)) = single.validate().unwrap() else {
+        panic!("self-check must be a board check");
+    };
+    let plan = wireless::provision::decode_plan(&plan).unwrap();
+    assert_eq!(
+        (plan.http, plan.ntp, plan.rounds, plan.high_speed),
+        ("example.com", "time.cloudflare.com", 1, false)
+    );
+}
+
+#[test]
+fn download_requires_probe_wifi_capture_valid_url_and_excludes_other_modes() {
+    for (url, host, port) in [
+        ("http://example.test/1MB.zip", "example.test", 80),
+        ("http://example.test:8080/1MB.zip", "example.test", 8080),
+    ] {
+        let args = Args::try_parse_from([
+            "p4flash",
+            "probe",
+            "app.elf",
+            "--capture-ms",
+            "180000",
+            "--wifi-ssid",
+            "Test",
+            "--download",
+            url,
+            "--sdio-high-speed",
+        ])
+        .unwrap();
+        let Some(wifi::Check::Board(targets)) = args.validate().unwrap() else {
+            panic!("download must be a board check");
+        };
+        let plan = wireless::provision::decode_download(&targets).unwrap();
+        assert_eq!((plan.host, plan.port, plan.high_speed), (host, port, true));
+        assert!(wireless::provision::decode_plan(&targets).is_none());
+    }
+    let self_targets = wireless::provision::targets("example.test", "ntp.test").unwrap();
+    assert!(wireless::provision::decode_download(&self_targets).is_none());
+
+    let base = [
+        "p4flash",
+        "probe",
+        "app.elf",
+        "--capture-ms",
+        "180000",
+        "--wifi-ssid",
+        "Test",
+        "--download",
+        "http://example.test:8080/1MB.zip",
+    ];
+    let args = Args::try_parse_from(base).unwrap();
+    let Some(wifi::Check::Board(targets)) = args.validate().unwrap() else {
+        panic!("download must be a board check");
+    };
+    let plan = wireless::provision::decode_download(&targets).unwrap();
+    assert_eq!(
+        (plan.host, plan.port, plan.high_speed),
+        ("example.test", 8080, false)
+    );
+
+    for action in ["monitor", "flash", "check"] {
+        let mut argv = base;
+        argv[1] = action;
+        assert!(!Args::try_parse_from(argv).is_ok_and(|args| args.validate().is_ok()));
+    }
+    for missing in [
+        &[
+            "p4flash",
+            "probe",
+            "app.elf",
+            "--wifi-ssid",
+            "Test",
+            "--download",
+            "http://example.test/1MB.zip",
+        ][..],
+        &[
+            "p4flash",
+            "probe",
+            "app.elf",
+            "--capture-ms",
+            "5000",
+            "--download",
+            "http://example.test/1MB.zip",
+        ][..],
+        &[
+            "p4flash",
+            "probe",
+            "app.elf",
+            "--capture-ms",
+            "5000",
+            "--wifi-ssid",
+            "Test",
+            "--sdio-high-speed",
+        ][..],
+    ] {
+        assert!(!Args::try_parse_from(missing).is_ok_and(|args| args.validate().is_ok()));
+    }
+    for extra in [
+        &["--self-check"][..],
+        &["--self-check", "--stress", "2"][..],
+        &["--http-host", "http.test"][..],
+        &["--ntp-host", "ntp.test"][..],
+        &["--net-check", "1"][..],
+        &["--bench", "10"][..],
+        &["--reset-sdio"][..],
+        &["--sdio-timing", "40"][..],
+        &["--sdio-timing", "40", "--sdio-phase", "1"][..],
+        &["--sdio-timing", "40", "--sdio-divider", "2"][..],
+        &["--expect", "Online"][..],
+    ] {
+        let argv = base.iter().copied().chain(extra.iter().copied());
+        assert!(
+            !Args::try_parse_from(argv).is_ok_and(|args| args.validate().is_ok()),
+            "--download must conflict with {extra:?}"
+        );
+    }
+
+    let long = format!("http://example.test/{}", "x".repeat(45));
+    for url in [
+        "ftp://example.test/1MB.zip",
+        "https://example.test/1MB.zip",
+        "http://example.test",
+        "http://user:secret@example.test/1MB.zip",
+        "http://example.test/a b",
+        long.as_str(),
+    ] {
+        let args = Args::try_parse_from([
+            "p4flash",
+            "probe",
+            "app.elf",
+            "--capture-ms",
+            "180000",
+            "--wifi-ssid",
+            "Test",
+            "--download",
+            url,
+        ])
+        .unwrap();
+        assert!(
+            args.validate().is_err(),
+            "--download must reject {url:?} before device access"
+        );
+    }
+}
+
+#[test]
+fn sdio_high_speed_requires_probe_wifi_self_check_and_excludes_other_modes() {
+    let base = [
+        "p4flash",
+        "probe",
+        "app.elf",
+        "--capture-ms",
+        "90000",
+        "--wifi-ssid",
+        "Test",
+        "--self-check",
+    ];
+    let args = Args::try_parse_from(base.into_iter().chain(["--sdio-high-speed"])).unwrap();
+    let Some(wifi::Check::Board(plan)) = args.validate().unwrap() else {
+        panic!("sdio high-speed self-check must be a board check");
+    };
+    let plan = wireless::provision::decode_plan(&plan).unwrap();
+    assert_eq!(
+        (plan.http, plan.ntp, plan.rounds, plan.high_speed),
+        ("example.com", "time.cloudflare.com", 1, true)
+    );
+
+    let args = Args::try_parse_from(base.into_iter().chain([
+        "--sdio-high-speed",
+        "--stress",
+        "5",
+        "--http-host",
+        "http.test",
+        "--ntp-host",
+        "ntp.test",
+    ]))
+    .unwrap();
+    let Some(wifi::Check::Board(plan)) = args.validate().unwrap() else {
+        panic!("sdio high-speed stress must be a board check");
+    };
+    let plan = wireless::provision::decode_plan(&plan).unwrap();
+    assert_eq!(
+        (plan.http, plan.ntp, plan.rounds, plan.high_speed),
+        ("http.test", "ntp.test", 5, true)
+    );
+
+    assert!(
+        !Args::try_parse_from([
+            "p4flash",
+            "probe",
+            "app.elf",
+            "--capture-ms",
+            "90000",
+            "--wifi-ssid",
+            "Test",
+            "--sdio-high-speed",
+        ])
+        .is_ok_and(|args| args.validate().is_ok())
+    );
+    assert!(
+        !Args::try_parse_from([
+            "p4flash",
+            "probe",
+            "app.elf",
+            "--capture-ms",
+            "90000",
+            "--self-check",
+            "--sdio-high-speed",
+        ])
+        .is_ok_and(|args| args.validate().is_ok())
+    );
+    for action in ["monitor", "flash", "check"] {
+        let argv = [
+            "p4flash",
+            action,
+            "app.elf",
+            "--capture-ms",
+            "90000",
+            "--wifi-ssid",
+            "Test",
+            "--self-check",
+            "--sdio-high-speed",
+        ];
+        assert!(
+            !Args::try_parse_from(argv).is_ok_and(|args| args.validate().is_ok()),
+            "--sdio-high-speed must reject {action}"
+        );
+    }
+    for extra in [
+        &["--reset-sdio"][..],
+        &["--sdio-timing", "40"][..],
+        &["--net-check", "1"][..],
+        &["--bench", "10"][..],
+        &["--expect", "Online"][..],
+    ] {
+        let argv = base
+            .iter()
+            .copied()
+            .chain(["--sdio-high-speed"])
+            .chain(extra.iter().copied());
+        assert!(
+            !Args::try_parse_from(argv).is_ok_and(|args| args.validate().is_ok()),
+            "--sdio-high-speed must conflict with {extra:?}"
+        );
+    }
+}
+
+#[test]
 fn sdio_reset_requires_explicit_bounded_probe_without_credentials() {
     for action in ["probe", "monitor", "flash", "check"] {
         let args = Args::try_parse_from([
@@ -444,6 +803,88 @@ fn sdio_reset_requires_explicit_bounded_probe_without_credentials() {
                 .chain(extra),
         );
         assert!(!args.is_ok_and(|args| args.validate().is_ok()));
+    }
+}
+
+#[test]
+fn sdio_timing_requires_bounded_probe_valid_phase_divider_and_exclusive_modes() {
+    for action in ["probe", "monitor", "flash", "check"] {
+        let args = Args::try_parse_from([
+            "p4flash",
+            action,
+            "app.elf",
+            "--capture-ms",
+            "5000",
+            "--sdio-timing",
+            "40",
+        ])
+        .unwrap();
+        assert_eq!(args.validate().is_ok(), action == "probe");
+    }
+    let base = ["p4flash", "probe", "app.elf", "--capture-ms", "5000"];
+    assert!(Args::try_parse_from(["p4flash", "probe", "app.elf", "--sdio-timing", "40"]).is_err());
+    for option in ["--sdio-divider", "--sdio-phase"] {
+        assert!(Args::try_parse_from(base.into_iter().chain([option, "2"])).is_err());
+    }
+    let plan = |params: &[&str]| {
+        let args = Args::try_parse_from(base.into_iter().chain(params.iter().copied())).unwrap();
+        let frame = args.sdio_frame().ok()??;
+        wireless::provision::SdioTiming::decode(&frame)
+    };
+    use wireless::provision::SdioTiming;
+    for (rate, mhz, phase) in [("20", 20, 0), ("40", 40, 1)] {
+        assert_eq!(
+            plan(&["--sdio-timing", rate]),
+            Some(SdioTiming {
+                mhz,
+                phase,
+                divider: 4
+            })
+        );
+    }
+    assert_eq!(
+        plan(&["--sdio-timing", "40", "--sdio-phase", "0"])
+            .unwrap()
+            .phase,
+        0
+    );
+    assert_eq!(
+        plan(&[
+            "--sdio-timing",
+            "40",
+            "--sdio-phase",
+            "3",
+            "--sdio-divider",
+            "2"
+        ]),
+        Some(SdioTiming {
+            mhz: 40,
+            phase: 3,
+            divider: 2
+        })
+    );
+    assert_eq!(plan(&["--sdio-timing", "30"]), None);
+    assert_eq!(plan(&["--sdio-timing", "20", "--sdio-phase", "1"]), None);
+    assert_eq!(plan(&["--sdio-timing", "40", "--sdio-phase", "4"]), None);
+    assert_eq!(plan(&["--sdio-timing", "40", "--sdio-divider", "3"]), None);
+
+    for extra in [
+        &["--wifi-ssid", "Test"][..],
+        &["--wifi-password", "TestOnly"][..],
+        &["--self-check"][..],
+        &["--net-check", "1"][..],
+        &["--bench", "10"][..],
+        &["--expect", "ready"][..],
+        &["--reset-sdio"][..],
+    ] {
+        let argv = base
+            .into_iter()
+            .chain(["--sdio-timing", "40"])
+            .chain(extra.iter().copied());
+        assert!(
+            !Args::try_parse_from(argv).is_ok_and(|args| args.validate().is_ok()),
+            "--sdio-timing must conflict with {extra:?}"
+        );
     }
 }
 

@@ -1,11 +1,13 @@
 //! Opt-in responder for p4flash. No arbitrary echo and no heap or extra sockets.
 use core::net::Ipv4Addr;
 use network::{Config, Instant, Progress, Stack, State, tcp};
+use wireless::provision::BENCH_SIZE;
 
 const PORT: u16 = 42424;
 
 pub struct Check {
     cookie: u64,
+    size: usize,
     udp: u32,
     tcp: u32,
     lease: Option<Config>,
@@ -14,9 +16,10 @@ pub struct Check {
 }
 
 impl Check {
-    pub fn new(cookie: u64) -> Self {
+    pub fn new(cookie: u64, bench: bool) -> Self {
         Self {
             cookie,
+            size: if bench { BENCH_SIZE } else { 9 },
             udp: 0,
             tcp: 0,
             lease: None,
@@ -76,8 +79,11 @@ impl Check {
     }
 
     // Flip the direction bit so an unrelated echo service cannot pass the test.
-    fn reply(&self, packet: &mut [u8; 9]) -> bool {
-        if packet[..8] != self.cookie.to_be_bytes() || !(1..=30).contains(&packet[8]) {
+    fn reply(&self, packet: &mut [u8]) -> bool {
+        if packet[..8] != self.cookie.to_be_bytes()
+            || !(1..=30).contains(&packet[8])
+            || !packet[9..].iter().all(|&b| b == 0x5a)
+        {
             return false;
         }
         packet[8] |= 0x80;
@@ -85,17 +91,19 @@ impl Check {
     }
 
     fn poll(&mut self, stack: &mut Stack<'_>, ip: Ipv4Addr) -> Result<(), ()> {
-        let mut packet = [0; 9];
+        let mut storage = [0; BENCH_SIZE];
+        let packet = &mut storage[..self.size];
         let udp = stack.udp();
         if !udp.is_open() {
             udp.bind((ip, PORT)).map_err(|_| ())?;
         }
         if udp.can_send()
-            && let Ok((9, from)) = udp.recv_slice(&mut packet)
+            && let Ok((len, from)) = udp.recv_slice(packet)
+            && len == packet.len()
             && from.local_address == Some(ip.into())
-            && self.reply(&mut packet)
+            && self.reply(packet)
         {
-            udp.send_slice(&packet, from.endpoint).map_err(|_| ())?;
+            udp.send_slice(packet, from.endpoint).map_err(|_| ())?;
             self.udp = self.udp.wrapping_add(1);
         }
 
@@ -108,11 +116,11 @@ impl Check {
             && tcp.recv_queue() >= packet.len()
             && tcp.send_capacity() - tcp.send_queue() >= packet.len()
         {
-            if tcp.recv_slice(&mut packet) != Ok(packet.len()) || !self.reply(&mut packet) {
+            if tcp.recv_slice(packet) != Ok(packet.len()) || !self.reply(packet) {
                 tcp.abort();
                 return Ok(());
             }
-            if tcp.send_slice(&packet) != Ok(packet.len()) {
+            if tcp.send_slice(packet) != Ok(packet.len()) {
                 return Err(());
             }
             self.tcp = self.tcp.wrapping_add(1);
