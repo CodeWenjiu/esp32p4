@@ -2,13 +2,12 @@
 #![no_std]
 #![no_main]
 
+use board::{Board, Button, Model, smartarduino::P4DevKit};
 use core::sync::atomic::{AtomicU32, Ordering};
 use esp_hal::{
     time::Duration,
     timer::{OneShotTimer, PeriodicTimer, timg::Timer},
 };
-use espp4_a::{Board, BootButton};
-use espp4_board::{Board as _, Button};
 use firmware_common::runtime;
 
 static IDLE_RETURNS: AtomicU32 = AtomicU32::new(0);
@@ -16,7 +15,7 @@ static IDLE_RETURNS: AtomicU32 = AtomicU32::new(0);
 #[esp_hal::main]
 fn main() -> ! {
     let peripherals = esp_hal::init(Default::default());
-    let parts = Board::new(peripherals).into_parts();
+    let parts = Board::<P4DevKit>::new(peripherals);
     runtime::run_with_idle_hook(
         parts.runtime,
         |spawner, timers| {
@@ -52,7 +51,7 @@ async fn heartbeat(timer: Timer<'static>) {
 }
 
 #[embassy_executor::task]
-async fn monitor_boot(mut boot: BootButton, timer: Timer<'static>) {
+async fn monitor_boot(mut boot: <P4DevKit as Model>::Button, timer: Timer<'static>) {
     let mut debounce = OneShotTimer::new(timer).into_async();
     let mut pressed = boot.is_pressed();
     loop {

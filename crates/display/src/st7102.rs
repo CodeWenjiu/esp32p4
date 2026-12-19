@@ -11,7 +11,32 @@
 // Tuple fields: (command, parameter bytes, delay in milliseconds).
 // A null `data` pointer in the C source is represented as `&[]`.
 
-pub(super) const INIT: &[(u8, &[u8], u32)] = &[
+use crate::{Profile, Timing};
+
+/// SmartArduino 4.96-inch portrait module. These are module timings, not
+/// defaults for every display containing an ST7102.
+pub const PORTRAIT_480X854: Profile = Profile {
+    width: 480,
+    height: 854,
+    lanes: 2,
+    lane_mbps: 440,
+    pixel_clock_mhz: 36,
+    horizontal: Timing {
+        sync: 5,
+        back_porch: 20,
+        front_porch: 60,
+    },
+    vertical: Timing {
+        sync: 5,
+        back_porch: 6,
+        front_porch: 195,
+    },
+    low_power_vact: true,
+    reset_ms: [100, 100, 120],
+    init: INIT,
+};
+
+const INIT: &[crate::Command] = &[
     (0x10, &[], 5),
     (0x28, &[], 5),
     (0x99, &[0x71, 0x02, 0xa2], 0),

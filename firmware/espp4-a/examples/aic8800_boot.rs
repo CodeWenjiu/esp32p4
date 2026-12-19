@@ -11,15 +11,14 @@ mod ipv4;
 #[path = "aic8800_boot/session.rs"]
 mod session;
 
+use board::{
+    Board, Button, Console, Model,
+    smartarduino::{
+        P4DevKit,
+        sdio::{RxBuffer, WirelessHost, link::Speed},
+    },
+};
 use esp_hal::sdmmc::{Config, DelayPhase, SlotConfig};
-use espp4_a::{
-    Board, BootButton, WirelessParts,
-    sdio::{RxBuffer, WirelessHost, link::Speed},
-};
-use espp4_board::{
-    Board as _, Button, Console,
-    p4::{DebugRx, Entropy},
-};
 use firmware_common::runtime::{self, OneShot, Timers};
 use session::Target;
 use static_cell::ConstStaticCell;
@@ -28,8 +27,8 @@ use wireless::{aic8800::boot::U02c, provision};
 static RX: ConstStaticCell<RxBuffer> = ConstStaticCell::new(RxBuffer::empty());
 
 struct Provisioning {
-    rx: DebugRx,
-    entropy: Entropy,
+    rx: <P4DevKit as Model>::Console,
+    entropy: <P4DevKit as Model>::Entropy,
 }
 
 impl Provisioning {
@@ -102,7 +101,7 @@ async fn read_frame(
 
 #[esp_hal::main]
 fn main() -> ! {
-    let parts = Board::new(esp_hal::init(Default::default())).into_parts();
+    let parts = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
     let images = wireless::include_u02c!().expect("invalid U02C firmware");
     let input = Provisioning {
         rx: parts.debug_rx,
@@ -117,7 +116,7 @@ fn main() -> ! {
 
 // The UART adapter can disappear during a module power cycle. Replay the
 // terminal result on BOOT without resetting either chip or touching the FIFO.
-async fn replay(button: &mut BootButton, log: impl Fn()) -> ! {
+async fn replay(button: &mut impl Button, log: impl Fn()) -> ! {
     loop {
         log();
         button.wait_for_release().await;
@@ -153,10 +152,10 @@ async fn recover_sdio(mut host: WirelessHost, mut delay: OneShot, timeout: OneSh
 
 #[embassy_executor::task]
 async fn boot(
-    network: WirelessParts,
+    network: <P4DevKit as Model>::Network,
     timers: Timers,
     images: U02c<'static>,
-    mut button: BootButton,
+    mut button: <P4DevKit as Model>::Button,
     mut input: Provisioning,
 ) {
     let (mut delay, timeout) = timers.into_one_shots();

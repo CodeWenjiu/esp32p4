@@ -17,12 +17,14 @@ component Key inherits Rectangle {
 
 export component Beat inherits Window {
     width: 480px; height: 854px;
-    background: #f3f1ea;
+    private property <color> paper: #f3f1ea;
+    background: paper;
     default-font-size: 16px;
     in-out property <int> bpm: 120;
     in-out property <bool> playing: true;
     in-out property <int> bank: 0;
     in property <int> step;
+    in property <[bool]> current-columns;
     in property <float> phase;
     in property <[bool]> pads;
     in-out property <[bool]> muted;
@@ -41,6 +43,31 @@ export component Beat inherits Window {
     Text { x: 300px; y: 30px; width: 160px; horizontal-alignment: right;
         text: "VISUAL LOOP"; letter-spacing: 2px; color: #5b5c60; }
 
+    // Keep the two changed columns together before the meter animation consumes
+    // the software renderer's three damage rectangles. The active column clears
+    // its own backdrop, including the gaps between pads.
+    for current[column] in root.current-columns : Rectangle {
+        x: 94px + column * 46px; y: 391px; width: 46px; height: 278px;
+        background: current ? root.paper : transparent;
+        Rectangle {
+            x: 0px; y: 0px; width: 46px; height: 34px;
+            border-radius: 12px;
+            background: current ? root.ink : transparent;
+            Text { width: parent.width; height: parent.height;
+                horizontal-alignment: center; vertical-alignment: center;
+                text: "\{column + 1}"; color: current ? #fffdf7 : #636469; }
+        }
+        for lane in 4 : Rectangle {
+            property <bool> lit: root.pads[root.base + lane * 8 + column];
+            x: 3px; y: lane * 60px + 46px;
+            width: 40px; height: 52px; border-radius: 10px;
+            background: lit ? (root.muted[lane] ? #a6a6a4 : root.colors[lane]) : (current ? #475065 : root.ink);
+            Rectangle {
+                width: 18px; height: 5px; border-radius: 2px;
+                background: current ? #ffffff : parent.lit ? root.ink : #3c4151;
+            }
+        }
+    }
     Rectangle {
         x: 18px; y: 80px; width: 444px; height: 152px;
         background: root.ink; border-radius: 22px;
@@ -54,12 +81,15 @@ export component Beat inherits Window {
             property <float> strength: active ? (1 - root.phase) : 0;
             property <length> peak: [52px, 74px, 64px, 39px][mod(i + lane, 4)];
             x: 170px + 16px * i; y: 105px - self.height;
-            width: 11px; height: 9px + peak * strength;
+            // Integer caps stay on the cached RGB565 path even at rest.
+            width: 11px; height: 10px + round(peak * strength / 1px) * 1px;
             background: root.muted[lane] ? #444653 : root.colors[lane];
             border-radius: 5px;
         }
+        // The step indicators share the meters' damage rectangle. Keep the
+        // large, usually static tempo digits completely outside it.
         for i in 8 : Rectangle {
-            x: 20px + i * 51px; y: 124px; width: 47px; height: 8px;
+            x: 170px + i * 32px; y: 124px; width: 27px; height: 8px;
             background: i == root.step ? #fffdf7 : i < root.step ? #818796 : #3c4151;
             border-radius: 3px;
         }
@@ -96,14 +126,7 @@ export component Beat inherits Window {
     }
 
     Text { x: 26px; y: 400px; text: "MUTE"; color: #636469; }
-    for i in 8 : Rectangle {
-        x: 94px + 46px * i; y: 391px; width: 46px; height: 34px;
-        border-radius: 12px;
-        background: i == root.step ? root.ink : transparent;
-        Text { width: parent.width; height: parent.height;
-            horizontal-alignment: center; vertical-alignment: center;
-            text: "\{i + 1}"; color: i == root.step ? #fffdf7 : #636469; }
-    }
+
     for name[i] in ["Kick", "Clap", "Hat", "Bass"] : Key {
         x: 18px; y: 437px + i * 60px; width: 72px; height: 52px;
         label: root.muted[i] ? "Off" : name; type-size: 16px;
@@ -112,18 +135,6 @@ export component Beat inherits Window {
     }
     Rectangle {
         x: 94px; y: 433px; width: 368px; height: 240px;
-        for i in 32 : Rectangle {
-            property <int> lane: floor(i / 8);
-            property <bool> lit: root.pads[root.base + i];
-            property <bool> current: root.step == mod(i, 8);
-            x: mod(i, 8) * 46px + 3px; y: lane * 60px + 4px;
-            width: 40px; height: 52px; border-radius: 10px;
-            background: lit ? (root.muted[lane] ? #a6a6a4 : root.colors[lane]) : (current ? #475065 : root.ink);
-            Rectangle {
-                width: 18px; height: 5px; border-radius: 2px;
-                background: parent.current ? #ffffff : parent.lit ? root.ink : #3c4151;
-            }
-        }
         TouchArea {
             property <int> first;
             property <int> last;

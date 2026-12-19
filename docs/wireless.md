@@ -6,7 +6,7 @@
 
 ## 硬件事实与来源
 
-- `espp4-a` BSP 将 SDMMC Slot 1 的资源封装在不透明 `WirelessParts` 中：D0–D3（GPIO14–17）、CLK（GPIO18）、CMD（GPIO19）和复位（GPIO54）；TF 卡使用 Slot 0，两者共享 SDHOST，不可同时独占。应用不直接接触这些引脚，默认固件也不操作无线芯片。
+- SmartArduino ESPP4-A BSP（`board::smartarduino`）将 SDMMC Slot 1 的资源封装在不透明 `board::smartarduino::WirelessParts` 中：D0–D3（GPIO14–17）、CLK（GPIO18）、CMD（GPIO19）和复位（GPIO54）；TF 卡使用 Slot 0，两者共享 SDHOST，不可同时独占。应用不直接接触这些引脚，默认固件也不操作无线芯片。
 - GPIO54 的复位极性和保持时间未确认，**不要主动驱动**。参考 [D40N 平台复位](https://github.com/OpenSiFli/SiFli-SDK/blob/538c8074d9b43bbb7e823709251beab28a7e9145/customer/peripherals/wifi/aic8800d40-n/platform/hal/plat_port.c#L316-L343)通过电源脚复位整芯片；[板商资料](https://github.com/SmartArduino/ESPP4-A/blob/1513a0f4daa1107b44c1489dde1b1c387af8c7ad/components/p4_wireless/README.md#L206-L214)未给出 GPIO54 的极性和时序。
 - [Doiting ESPP4-A 手册](https://github.com/doit-open-org/chip_specification_sheet/blob/74e7c0e8f8259ad9976b33c9b138ec8cd23f01af/ESP32_P4/ESPP4-A_User_Manual.pdf)第 9 页将引脚 70（GPIO54）标为 AIC `PWR_EN`，69（GPIO53）标为唤醒，71 是模组 `EN`。第 20 页的低有效、至少 1 ms 只针对 `EN`。该手册列的是 D40LS-N，不能代替本板 D40LN 的电气资料。[DevKit v1.1 原理图](https://github.com/SmartArduino/ESPP4-A/blob/1513a0f4daa1107b44c1489dde1b1c387af8c7ad/hardware/ESP32-P4_DevKit_v1.1.pdf)只将 IO54 引到 JP2 第 6 脚，未展示模组内电路。需板商确认本版有效电平、电压域、最短关断时间、上电到 CMD5 的延时及 SDIO 引脚在断电期间的要求。不能把 P4 复位、F1 重启或 FullMAC 管理复位当成 AIC 电源循环。
 - 不写 eFuse。无线 MAC 全零时，BSP 只读 P4 出厂 MAC 并设置本地管理位，在 `MM_ADD_IF` 时传给模组。禁止写入 `BLOCK_KEY5`。
@@ -38,13 +38,13 @@ just run espp4-a sdio
 just run espp4-a aic
 ```
 
-`just monitor`、`just wifi`、`just net` 和 `just sdio` 的 `reset`/`timing` 都使用与板上应用匹配的 ELF；默认仍会通过 `cargo build --message-format=json-render-diagnostics` 准备该 ELF，已有匹配镜像时可用 `--elf PATH` 跳过构建并省去应用选择器（建议保留板型校验 MAC）。串口自动选择，必要时用 `--port /dev/ttyUSB0` 或设置 `ESPFLASH_PORT=/dev/ttyUSB0`；`--release` 选择发布构建。示例将 `parts.network` 移交给 `espp4_a::sdio::blocking_probe` 或 `WirelessHost::new` 时才初始化 SDMMC。`esp-hal/unstable` 用于访问 SDMMC 等外设接口。
+`just monitor`、`just wifi`、`just net` 和 `just sdio` 的 `reset`/`timing` 都使用与板上应用匹配的 ELF；默认仍会通过 `cargo build --message-format=json-render-diagnostics` 准备该 ELF，已有匹配镜像时可用 `--elf PATH` 跳过构建并省去应用选择器（建议保留板型校验 MAC）。串口自动选择，必要时用 `--port /dev/ttyUSB0` 或设置 `ESPFLASH_PORT=/dev/ttyUSB0`；`--release` 选择发布构建。示例将 `board.network` 移交给 `board::smartarduino::sdio::blocking_probe` 或 `WirelessHost::new` 时才初始化 SDMMC；SDIO 诊断专用路径为 `board::smartarduino::sdio`，行为不变。`esp-hal/unstable` 用于访问 SDMMC 等外设接口。
 
 ### `sdio_probe`：只读枚举
 
-`crates/espp4-a/src/sdio.rs` 按[厂商 Slot 1 接线](https://github.com/SmartArduino/ESPP4-A/tree/main/components/p4_wireless)配置四根数据线，在 400 kHz、1 位模式发初始化时钟。`wireless::sdio::blocking_probe` 用 CMD0、CMD5、CMD3、CMD7 完成空闲、3.3 V 协商、取相对地址和选卡，再用 CMD52 只读 Function 0；不切高速或四位，不加载固件。探测一次后仍监听 BOOT。
+`crates/board/src/smartarduino/sdio.rs`（`board::smartarduino::sdio` 诊断路径）按[厂商 Slot 1 接线](https://github.com/SmartArduino/ESPP4-A/tree/main/components/p4_wireless)配置四根数据线，在 400 kHz、1 位模式发初始化时钟。`wireless::sdio::blocking_probe` 用 CMD0、CMD5、CMD3、CMD7 完成空闲、3.3 V 协商、取相对地址和选卡，再用 CMD52 只读 Function 0；不切高速或四位，不加载固件。探测一次后仍监听 BOOT。
 
-接口命名：`espp4_a::sdio::probe` 已改为 `blocking_probe`；`wireless::sdio` 的旧同步 `probe` 改为 `blocking_probe`，原 `probe_async` 改为 `probe(&mut impl CommandBus, delay_async)`。`read_card_id` 为异步入口，旧同步入口为 `blocking_read_card_id`。`CommandBus::command` 只发送带超时的命令，R1/R5 等响应检查由协议层完成；`link::Bus` 提供链路协商所需的能力扩展，AIC 控制路径直接接收 `&mut` 总线。
+接口命名：BSP 的 `board::smartarduino::sdio::blocking_probe` 提供只读枚举；`wireless::sdio` 的旧同步 `probe` 改为 `blocking_probe`，原 `probe_async` 改为 `probe(&mut impl CommandBus, delay_async)`。`read_card_id` 为异步入口，旧同步入口为 `blocking_read_card_id`。`CommandBus::command` 只发送带超时的命令，R1/R5 等响应检查由协议层完成；`link::Bus` 提供链路协商所需的能力扩展，AIC 控制路径直接接收 `&mut` 总线。
 
 查看 `SDIO:` 行：`OCR`、`RCA`、`functions` 反映枚举，`manufacturer`/`product` 是设备上报的十六进制 ID（不一定唯一确定型号），`no MANFID` 表示公共 CIS 无该元组。典型读数 `OCR=0x90ffff00`、`RCA=0x7217`（不固定）、`functions=1`，公共 CIS ID `0xc8a1:0x9085`。`Cmd5` 超时先彻底断电重试；超时不能证明没有无线芯片。
 
@@ -309,13 +309,14 @@ async fn app<S: Session>(
 - `wireless`：聚合分段 CRC、超时、I/O 失败和中途取消后禁止续读；错卡、复位与重枚举失败；固定测试向量下连续 32 次模拟断线、管理重启和重新关联；退避与长期缺失 AP 的重扫策略及缺 AP 不消耗关联预算；模拟 GTK 组密钥更新（重复安装、G2、校验拒绝与安装失败关闭会话）；配网帧、压力计划帧及目标域名校验。
 - `network`：两栈间 ARP、ICMP、DNS、TCP、UDP 和自检；丢弃 ICMP 应答后继续自检但最终失败；ICMP 槽位仅清空发送队列后复用、未发出时移除；多轮自检轮间 16 秒与不同 nonce；`Resources<TCP, UDP>` 池上限与槽位/端口释放；TCP 监听器 `accept`/超时/丢弃及跨栈收发；大于发送缓冲区的 TCP 写入、零长度 UDP 与发送背压、DHCP 超时和续租、租约变更、取消后复用槽位以及跨 32 位毫秒边界的计时。
 - `p4`：CLI 参数约束、伪终端握手、拒绝未封装的成功标记、LAN 路由与邻居检查、UDP/TCP 响应及板端计数核对、1024 字节往返基准帧与 TCP 跨轮复用；设备与绑定逻辑。
+- `board`/`board-core`：`Model::map` 资源组合、可选 LED、独占取引脚和 `Display`/`Touch` 能力约束（见 `tests/parts.rs`）。
 
 入口：
 
 ```sh
 cargo test --locked -p wireless --target host-tuple --test fifo --test aic8800 --test boot
 cargo test --locked -p p4 --target host-tuple sdio_reset
-cargo test --locked -p network -p espp4-board --target host-tuple
+cargo test --locked -p network -p board -p board-core --target host-tuple
 just test
 ```
 

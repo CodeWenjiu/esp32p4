@@ -548,6 +548,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "board"
+version = "0.1.0"
+dependencies = [
+ "aligned",
+ "board-core",
+ "display",
+ "embassy-futures",
+ "embedded-io 0.7.1",
+ "esp-hal",
+ "esp-log",
+ "sdio",
+ "static_cell",
+ "touch",
+ "wireless",
+ "zeroize",
+]
+
+[[package]]
+name = "board-core"
+version = "0.1.0"
+dependencies = [
+ "esp-hal",
+]
+
+[[package]]
 name = "borsh"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1510,6 +1535,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "display"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "embassy-futures",
+ "esp-hal",
+]
+
+[[package]]
 name = "displaydoc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2312,31 +2346,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "espp4-a"
-version = "0.1.0"
-dependencies = [
- "aligned",
- "bytemuck",
- "embassy-futures",
- "embedded-io 0.7.1",
- "esp-hal",
- "esp-log",
- "espp4-board",
- "sdio",
- "static_cell",
- "touch",
- "wireless",
- "zeroize",
-]
-
-[[package]]
-name = "espp4-board"
-version = "0.1.0"
-dependencies = [
- "esp-hal",
-]
-
-[[package]]
 name = "euclid"
 version = "0.22.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2415,10 +2424,10 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 name = "firmware-common"
 version = "0.1.0"
 dependencies = [
+ "board-core",
  "defmt 1.2.0",
  "esp-bootloader-esp-idf",
  "esp-hal",
- "espp4-board",
  "network",
  "p4-runtime",
 ]
@@ -2427,11 +2436,11 @@ dependencies = [
 name = "firmware-espp4-a"
 version = "0.1.0"
 dependencies = [
+ "board",
  "defmt 1.2.0",
+ "display",
  "embassy-executor",
  "esp-hal",
- "espp4-a",
- "espp4-board",
  "firmware-common",
  "network",
  "static_cell",
@@ -2443,16 +2452,14 @@ dependencies = [
 name = "firmware-espp4-a-ui"
 version = "0.1.0"
 dependencies = [
- "bytemuck",
+ "board",
  "defmt 1.2.0",
- "embassy-futures",
+ "display",
  "embedded-alloc",
  "esp-hal",
- "espp4-a",
- "espp4-board",
  "firmware-common",
- "riscv",
  "slint",
+ "slint-backend",
  "slint-build",
  "touch",
 ]
@@ -4750,9 +4757,9 @@ dependencies = [
 name = "p4-runtime"
 version = "0.1.0"
 dependencies = [
+ "board-core",
  "embassy-executor",
  "esp-hal",
- "espp4-board",
  "static_cell",
 ]
 
@@ -5812,6 +5819,22 @@ dependencies = [
  "pin-weak",
  "slint-macros",
  "vtable",
+]
+
+[[package]]
+name = "slint-backend"
+version = "0.1.0"
+dependencies = [
+ "board-core",
+ "bytemuck",
+ "defmt 1.2.0",
+ "display",
+ "embassy-futures",
+ "esp-hal",
+ "i-slint-renderer-software",
+ "riscv",
+ "slint",
+ "touch",
 ]
 
 [[package]]

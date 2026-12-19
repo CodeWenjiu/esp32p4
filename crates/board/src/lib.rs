@@ -1,74 +1,66 @@
-//! Owned resources shared by ESP32-P4 board packages.
+//! Select a pin map and its drivers once at the firmware entry point.
 #![no_std]
 #![forbid(unsafe_code)]
 
 #[cfg(target_os = "none")]
-pub mod p4;
+pub mod smartarduino;
 
-/// A BSP maps peripherals once. Only request individual capabilities in application code.
-pub trait Board: Sized {
+#[cfg(target_os = "none")]
+pub use board_core::p4;
+pub use board_core::{Button, Console, Header, Io, Led};
+
+/// A static wiring description. An absent device can be `()`; only consumers
+/// that need that capability require its trait. No feature flags or registry.
+pub trait Model: Sized {
+    type Peripherals;
     type Button: Button;
     type Indicator: Led;
     type Console: Console;
     type Io: Io;
     type Network;
-    type Onboard;
+    type Display;
+    type Touch;
+    type Graphics;
     type Runtime;
     type Entropy;
+    type Extras;
 
-    fn into_parts(self) -> Parts<Self>;
+    fn map(peripherals: Self::Peripherals) -> Board<Self>;
 }
 
-/// Each field can move to its own task. `network` is the uninitialized transport,
-/// and `onboard` groups the remaining devices specific to this board.
-pub struct Parts<B: Board> {
-    pub boot: B::Button,
-    pub led: Option<B::Indicator>,
-    pub debug_rx: B::Console,
-    pub io: B::Io,
-    pub network: B::Network,
-    pub onboard: B::Onboard,
-    pub runtime: B::Runtime,
-    pub entropy: B::Entropy,
+/// Each resource is independently movable. Moving a display does not initialize
+/// the touch bus, graphics accelerator or network transport.
+pub struct Board<M: Model> {
+    pub boot: M::Button,
+    pub led: Option<M::Indicator>,
+    pub debug_rx: M::Console,
+    pub io: M::Io,
+    pub network: M::Network,
+    pub display: M::Display,
+    pub touch: M::Touch,
+    pub graphics: M::Graphics,
+    pub runtime: M::Runtime,
+    pub entropy: M::Entropy,
+    pub extras: M::Extras,
 }
 
-/// Logical levels, before debouncing.
-pub trait Button {
-    fn is_pressed(&self) -> bool;
-    fn wait_for_press(&mut self) -> impl Future<Output = ()>;
-    fn wait_for_release(&mut self) -> impl Future<Output = ()>;
+impl<M: Model> Board<M> {
+    pub fn new(peripherals: M::Peripherals) -> Self {
+        M::map(peripherals)
+    }
 }
 
-pub trait Led {
-    fn set(&mut self, on: bool);
-    fn is_on(&self) -> bool;
-}
-
-pub trait Console {
+/// Consume the panel wiring and its backing memory on first use.
+pub trait Display {
+    type Panel;
     type Error: core::fmt::Debug;
 
-    /// Read available bytes without waiting. An empty FIFO returns `Ok(0)`.
-    fn try_read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error>;
+    fn into_panel(self) -> Result<Self::Panel, Self::Error>;
 }
 
-/// Logical expansion pins. An unsupported or already claimed pin returns `None`.
-pub trait Io {
-    type Pin;
-    fn take(&mut self, index: usize) -> Option<Self::Pin>;
-}
+/// Keep initialization separate so integrated controllers can share panel reset.
+pub trait Touch {
+    type Error: core::fmt::Debug;
 
-pub struct Header<P, const N: usize>([Option<P>; N]);
-
-impl<P, const N: usize> Header<P, N> {
-    pub fn new(pins: [P; N]) -> Self {
-        Self(pins.map(Some))
-    }
-}
-
-impl<P, const N: usize> Io for Header<P, N> {
-    type Pin = P;
-
-    fn take(&mut self, index: usize) -> Option<P> {
-        self.0.get_mut(index)?.take()
-    }
+    fn into_controller(self) -> Result<impl touch::Controller, Self::Error>;
 }

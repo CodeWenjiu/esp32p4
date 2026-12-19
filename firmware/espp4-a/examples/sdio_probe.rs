@@ -1,15 +1,17 @@
 #![no_std]
 #![no_main]
 
-use espp4_a::Board;
-use espp4_board::Board as _;
+use board::{
+    Board,
+    smartarduino::{P4DevKit, sdio},
+};
 
 #[esp_hal::main]
 fn main() -> ! {
     let peripherals = esp_hal::init(Default::default());
-    let parts = Board::new(peripherals).into_parts();
+    let parts = Board::<P4DevKit>::new(peripherals);
     defmt::info!("SDIO: probing slot 1 at 400 kHz, 1-bit");
-    match espp4_a::sdio::blocking_probe(parts.network) {
+    match sdio::blocking_probe(parts.network) {
         Ok(card) => {
             defmt::info!(
                 "SDIO: OCR={=u32:#010x} RCA={=u16:#06x} functions={=u8}",

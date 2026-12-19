@@ -1,0 +1,19 @@
+[package]
+name = "slint-backend"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck = { version = "1", default-features = false }
+display.workspace = true
+i-slint-renderer-software.workspace = true
+slint.workspace = true
+touch.workspace = true
+
+[target.'cfg(target_os = "none")'.dependencies]
+board-core.workspace = true
+defmt.workspace = true
+embassy-futures = "0.1"
+esp-hal = { workspace = true, features = ["defmt", "unstable"] }
+riscv = "0.15"

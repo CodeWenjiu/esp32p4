@@ -13,7 +13,7 @@ use esp_hal::{
     },
 };
 
-use espp4_board::p4::RuntimeParts;
+use board_core::p4::RuntimeParts;
 
 pub type OneShot = OneShotTimer<'static, Async>;
 

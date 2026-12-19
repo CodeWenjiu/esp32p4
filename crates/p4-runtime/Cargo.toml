@@ -10,7 +10,7 @@ bench = false
 doctest = false
 
 [dependencies]
+board-core.workspace = true
 embassy-executor.workspace = true
-espp4-board.workspace = true
 esp-hal = { workspace = true, features = ["unstable"] }
 static_cell = "2"

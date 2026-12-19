@@ -26,7 +26,7 @@ use wireless::{
     sdio::{self as protocol, Card, Command, ProbeError},
 };
 
-use crate::{WirelessParts, WirelessPins};
+use super::{WirelessParts, WirelessPins};
 
 #[derive(Debug)]
 pub enum Error {

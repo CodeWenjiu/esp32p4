@@ -1,0 +1,564 @@
+//! P4 BLEND engine and DMA2D window copies. See Espressif esp_driver_ppa/src/ppa_{fill,blend}.c,
+//! esp_driver_dma/src/async_color_convert_dma2d.c and esp_hal_dma/dma2d_hal.c.
+use super::Panel;
+use crate::{
+    Accelerator, Mask,
+    layout::{self, Layout, Tile},
+};
+use core::ops::Range;
+use esp_hal::{
+    Blocking,
+    dma::aligned::{DmaAlignedMut, DmaAlignedRef, InternalMemory},
+    peripherals::{DMA2D, DMA2D_RX_CH0, DMA2D_TX_CH0, DMA2D_TX_CH1, PPA},
+    ppa::srm::Srm,
+    time::Instant,
+};
+
+const RX: usize = 0;
+const BG: usize = 0;
+const FG: usize = 1;
+const RGB565: u8 = 2;
+const A8: u8 = 6;
+const RX_EVENTS: u32 = 0x3fff;
+const TX_EVENTS: u32 = 0x1fff;
+// DONE and SUC_EOF (and TOTAL_EOF for TX) are the only normal events.
+const RX_ERRORS: u32 = RX_EVENTS & !0b11;
+const TX_ERRORS: u32 = TX_EVENTS & !0b1011;
+
+fn dma_fence() {
+    // SAFETY: only a barrier, ordering cacheable RAM and MMIO in both directions.
+    unsafe { core::arch::asm!("fence iorw, iorw", options(nostack)) };
+}
+
+pub struct Graphics {
+    pub ppa: PPA<'static>,
+    pub background: DMA2D_TX_CH0<'static>,
+    pub foreground: DMA2D_TX_CH1<'static>,
+    pub rx: DMA2D_RX_CH0<'static>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PpaError {
+    Unsupported,
+    Bounds,
+    Rx(u32),
+    Tx(usize, u32),
+    Parameter,
+    Timeout,
+    Readback,
+}
+
+pub struct Ppa<'a> {
+    engine: Engine,
+    layout: Layout,
+    scratch: &'a mut [u8],
+    blend_error: Option<PpaError>,
+    copy_error: Option<PpaError>,
+}
+
+impl<'a> Ppa<'a> {
+    pub const SCRATCH_BYTES: usize = layout::SCRATCH_BYTES;
+
+    /// Probe before drawing; reserves and clears the first six rows of both
+    /// idle frames. Failure of either optional probe leaves FILL available.
+    pub fn new(
+        parts: Graphics,
+        panel: &mut Panel,
+        scratch: &'a mut [u8],
+    ) -> Result<Self, PpaError> {
+        let layout = panel.layout;
+        if esp_hal::efuse::flash_encryption()
+            || layout.width < 76
+            || layout.height < 6
+            || !layout.width.is_multiple_of(2)
+        {
+            return Err(PpaError::Unsupported);
+        }
+        let mut ppa = Self {
+            engine: Engine {
+                _owner: Srm::new(parts.ppa, parts.background, parts.rx),
+                _foreground: parts.foreground,
+            },
+            layout,
+            scratch,
+            blend_error: None,
+            copy_error: None,
+        };
+        ppa.engine.stop(&[])?;
+        let [source, pixels] = panel.frames_mut();
+        let n = layout.width * 6;
+        pixels[..n].fill(0x1234);
+        let result = ppa.fill(pixels, 12..76, 1..5, 0xe359);
+        let valid = pixels[..n].iter().enumerate().all(|(i, &p)| {
+            let inside =
+                (12..76).contains(&(i % layout.width)) && (1..5).contains(&(i / layout.width));
+            p == if inside { 0xe359 } else { 0x1234 }
+        });
+        pixels[..n].fill(0);
+        result?;
+        if !valid {
+            return Err(PpaError::Readback);
+        }
+        ppa.blend_error = ppa.probe_blend(pixels).err();
+        ppa.copy_error = ppa.probe_copy(source, pixels).err();
+        source[..n].fill(0);
+        pixels[..n].fill(0);
+        Ok(ppa)
+    }
+
+    pub fn blend_error(&self) -> Option<PpaError> {
+        self.blend_error
+    }
+
+    pub fn copy_error(&self) -> Option<PpaError> {
+        self.copy_error
+    }
+
+    fn probe_copy(&mut self, source: &mut [u16], frame: &mut [u16]) -> Result<(), PpaError> {
+        self.engine.stop(&[BG])?;
+        let stride = self.layout.width;
+        let n = stride * 6;
+        for (i, pixel) in source[..n].iter_mut().enumerate() {
+            *pixel = (i as u16).wrapping_mul(0x9e37);
+        }
+        frame[..n].fill(0x1234);
+        self.copy(frame, source, 14..60, 1..5)?;
+        for (i, &pixel) in frame[..n].iter().enumerate() {
+            let inside = (14..60).contains(&(i % stride)) && (1..5).contains(&(i / stride));
+            let expected = (i as u16).wrapping_mul(0x9e37);
+            let output = if inside { expected } else { 0x1234 };
+            if pixel != output || source[i] != expected {
+                return Err(PpaError::Readback);
+            }
+        }
+        Ok(())
+    }
+
+    fn probe_blend(&mut self, frame: &mut [u16]) -> Result<(), PpaError> {
+        if self.scratch.len() < Self::SCRATCH_BYTES {
+            return Err(PpaError::Unsupported);
+        }
+        self.engine.stop(&[BG, FG])?;
+        // Transparent, opaque and half-alpha red over blue. Allow a one-level
+        // quantization difference in RGB565 at the partially covered edge.
+        let width = self.layout.width;
+        let alpha = core::array::from_fn::<_, 128, _>(|i| [0, 255, 128, 0][i % 4]);
+        frame[..6 * width].fill(0x001f);
+        self.blend(
+            frame,
+            3..35,
+            1..5,
+            Mask {
+                data: &alpha,
+                stride: 32,
+                rgb: [255, 0, 0],
+            },
+        )?;
+        for (i, &pixel) in frame[..6 * width].iter().enumerate() {
+            let col = i % width;
+            let valid = if (3..35).contains(&col) && (1..5).contains(&(i / width)) {
+                match (col - 3) % 4 {
+                    1 => pixel == 0xf800,
+                    2 => {
+                        (15..=16).contains(&(pixel >> 11))
+                            && (14..=16).contains(&(pixel & 31))
+                            && pixel & 0x7e0 == 0
+                    }
+                    _ => pixel == 0x001f,
+                }
+            } else {
+                pixel == 0x001f
+            };
+            if !valid {
+                return Err(PpaError::Readback);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Accelerator for Ppa<'_> {
+    type Error = PpaError;
+
+    fn fill(
+        &mut self,
+        frame: &mut [u16],
+        x: Range<usize>,
+        y: Range<usize>,
+        color: u16,
+    ) -> Result<(), PpaError> {
+        if !self.layout.contains(frame.len(), &x, &y) || (x.start | x.end) & 1 != 0 {
+            return Err(PpaError::Bounds);
+        }
+        let rows = self.layout.band(&y);
+        let stride = self.layout.width;
+        let mut band = DmaAlignedMut::new(&mut frame[rows.start * stride..rows.end * stride])
+            .map_err(|_| PpaError::Unsupported)?;
+        band.writeback();
+        let desc = descriptor(
+            band.as_mut_ptr() as u32,
+            stride,
+            rows.len(),
+            x.start,
+            y.start - rows.start,
+            3,
+        );
+        // SAFETY: layout and ranges bound the only output; it remains exclusively
+        // borrowed, clean and stationary until the DMA master drains.
+        let result = unsafe {
+            self.engine
+                .run(desc, x.len(), y.len(), Operation::Fill(color))
+        };
+        band.invalidate();
+        result
+    }
+
+    fn copy(
+        &mut self,
+        frame: &mut [u16],
+        source: &[u16],
+        x: Range<usize>,
+        y: Range<usize>,
+    ) -> Result<(), PpaError> {
+        if let Some(err) = self.copy_error {
+            return Err(err);
+        }
+        if source.len() != frame.len()
+            || !self.layout.contains(frame.len(), &x, &y)
+            || (x.start | x.end) & 1 != 0
+        {
+            return Err(PpaError::Bounds);
+        }
+        let rows = self.layout.band(&y);
+        let stride = self.layout.width;
+        let pixels = rows.start * stride..rows.end * stride;
+        let src = DmaAlignedRef::new(&source[pixels.clone()]).map_err(|_| PpaError::Unsupported)?;
+        let mut dst = DmaAlignedMut::new(&mut frame[pixels]).map_err(|_| PpaError::Unsupported)?;
+        src.writeback();
+        dst.writeback();
+        let window = |address| {
+            descriptor(
+                address,
+                stride,
+                rows.len(),
+                x.start,
+                y.start - rows.start,
+                3,
+            )
+        };
+        let input = window(src.as_ptr() as u32);
+        let output = window(dst.as_mut_ptr() as u32);
+        // SAFETY: identical checked windows, disjoint DMA-aligned source and
+        // destination. Both borrows survive the synchronous TX0/RX0 drain.
+        let result = unsafe {
+            self.engine
+                .run(output, x.len(), y.len(), Operation::Copy(input))
+        };
+        dst.invalidate();
+        if let Err(err) = result {
+            self.copy_error = Some(err);
+        }
+        result
+    }
+
+    fn blend(
+        &mut self,
+        frame: &mut [u16],
+        x: Range<usize>,
+        y: Range<usize>,
+        mask: Mask<'_>,
+    ) -> Result<(), PpaError> {
+        if let Some(err) = self.blend_error {
+            return Err(err);
+        }
+        let tile =
+            Tile::stage(self.scratch, frame, self.layout, &x, &y, mask).ok_or(PpaError::Bounds)?;
+        let mut bg =
+            DmaAlignedMut::new(&mut *tile.background).map_err(|_| PpaError::Unsupported)?;
+        let mut fg = DmaAlignedMut::new(&mut *tile.alpha).map_err(|_| PpaError::Unsupported)?;
+        bg.writeback();
+        fg.writeback();
+        let output = descriptor(bg.as_mut_ptr() as u32, tile.pitch, y.len(), 0, 0, 3);
+        let alpha = descriptor(fg.as_mut_ptr() as u32, tile.pitch, y.len(), 0, 0, 1);
+        // SAFETY: the PPA permits identical BG and output geometry. Their single
+        // exclusive borrow and the disjoint alpha input outlive all three channels.
+        let result = unsafe {
+            self.engine.run(
+                output,
+                tile.pitch,
+                y.len(),
+                Operation::Blend {
+                    alpha,
+                    rgb: mask.rgb,
+                },
+            )
+        };
+        bg.invalidate();
+        if let Err(err) = result {
+            self.blend_error = Some(err);
+            return Err(err);
+        }
+        tile.commit(frame, self.layout.width, x, y);
+        Ok(())
+    }
+}
+
+// HAL guard owns the PPA and exact TX0/RX0 singletons. SRM is never run.
+struct Engine {
+    _owner: Srm<'static, Blocking>,
+    _foreground: DMA2D_TX_CH1<'static>,
+}
+
+type Descriptor = [u32; 6];
+
+// DMA2D single block, null successor. pbyte encodes 16-bit as 3 and 8-bit as 1.
+fn descriptor(
+    address: u32,
+    stride: usize,
+    rows: usize,
+    x: usize,
+    y: usize,
+    pbyte: u32,
+) -> Descriptor {
+    [
+        0,
+        (pbyte << 28) | ((stride as u32) << 14) | rows as u32,
+        ((x as u32) << 14) | y as u32,
+        address,
+        0,
+        0,
+    ]
+}
+
+enum Operation {
+    Fill(u16),
+    Copy(Descriptor),
+    Blend { alpha: Descriptor, rgb: [u8; 3] },
+}
+
+impl Engine {
+    // SAFETY: addresses and geometry must refer to clean, live DMA ranges.
+    // RX is exclusive until completion; only in-place BLEND may alias TX0.
+    unsafe fn run(
+        &mut self,
+        mut output: Descriptor,
+        width: usize,
+        height: usize,
+        op: Operation,
+    ) -> Result<(), PpaError> {
+        let ppa = PPA::regs();
+        let dma = DMA2D::regs();
+        let copy = matches!(op, Operation::Copy(_));
+        let tx: &[usize] = match op {
+            Operation::Fill(_) => &[],
+            Operation::Copy(_) => &[BG],
+            Operation::Blend { .. } => &[BG, FG],
+        };
+        // 2D, last descriptor, DMA owner. All descriptors have the same block size.
+        output[0] = (7 << 29) | ((width as u32) << 14) | height as u32;
+        let mut rx = InternalMemory::new(output);
+        let mut inputs = InternalMemory::new(match op {
+            Operation::Fill(_) => [[0; 6]; 2],
+            Operation::Copy(mut source) => {
+                source[0] = output[0];
+                [source, [0; 6]]
+            }
+            Operation::Blend { mut alpha, .. } => {
+                alpha[0] = output[0];
+                [output, alpha]
+            }
+        });
+        let mut rx = rx.get_mut();
+        let mut inputs = inputs.get_mut();
+        rx.writeback();
+        if !tx.is_empty() {
+            inputs.writeback();
+        }
+        ppa.blend_trans_mode().write(|w| w.blend_rst().set_bit());
+        ppa.blend_trans_mode().reset();
+        ppa.int_clr().write(|w| {
+            w.blend_eof().clear_bit_by_one();
+            w.blend_param_cfg_err().clear_bit_by_one()
+        });
+        dma.in_int_ena_ch(RX).reset();
+        dma.in_int_clr_ch(RX)
+            .write(|w| unsafe { w.bits(RX_EVENTS) });
+        // M2M connects sibling channels with dummy trigger IDs (RX 3..7,
+        // TX 4..7 on P4). No PPA transaction or colour conversion is involved.
+        dma.in_peri_sel_ch(RX)
+            .write(|w| unsafe { w.in_peri_sel_ch().bits(if copy { 3 } else { 2 }) });
+        dma.in_conf0_ch(RX).write(|w| unsafe {
+            w.in_mem_trans_en_ch().bit(copy);
+            w.in_page_bound_en_ch().set_bit();
+            w.in_mem_burst_length_ch().bits(4); // 128 bytes
+            w.in_macro_block_size_ch().bits(3); // single block, no tiling
+            w.indscr_burst_en_ch().set_bit()
+        });
+        let tx_base = inputs.as_mut_ptr();
+        for &ch in tx {
+            let trigger = if copy {
+                4
+            } else if ch == BG {
+                2
+            } else {
+                3
+            };
+            dma.out_int_ena_ch(ch).reset();
+            dma.out_int_clr_ch(ch)
+                .write(|w| unsafe { w.bits(TX_EVENTS) });
+            dma.out_peri_sel_ch(ch)
+                .write(|w| unsafe { w.out_peri_sel_ch().bits(trigger) });
+            dma.out_conf0_ch(ch).write(|w| unsafe {
+                w.out_page_bound_en_ch().set_bit();
+                w.out_mem_burst_length_ch().bits(4);
+                w.out_macro_block_size_ch().bits(3);
+                w.outdscr_burst_en_ch().set_bit()
+            });
+            // Each 24-byte descriptor is 8-byte aligned within a single
+            // isolated SRAM cache line. Take all addresses before starting TX.
+            let address = tx_base.wrapping_add(ch) as u32;
+            dma.out_link_addr_ch(ch)
+                .write(|w| unsafe { w.outlink_addr_ch().bits(address) });
+        }
+        let address = rx.as_mut_ptr() as u32;
+        dma.in_link_addr_ch(RX)
+            .write(|w| unsafe { w.inlink_addr_ch().bits(address) });
+        dma_fence();
+        if !copy {
+            for &ch in tx {
+                dma.out_link_conf_ch(ch)
+                    .write(|w| w.outlink_start_ch().set_bit());
+            }
+        }
+        dma.in_link_conf_ch(RX).write(|w| {
+            w.inlink_auto_ret_ch().clear_bit();
+            w.inlink_start_ch().set_bit()
+        });
+        match op {
+            Operation::Copy(_) => {
+                // Arm the sink before the memory source starts producing data.
+                dma.out_link_conf_ch(BG)
+                    .write(|w| w.outlink_start_ch().set_bit());
+            }
+            Operation::Fill(color) => {
+                // Fixed pixel is ARGB8888 even for RGB565 output.
+                let c = u32::from(color);
+                let argb =
+                    0xff00_0000 | ((c & 0xf800) << 8) | ((c & 0x07e0) << 5) | ((c & 0x1f) << 3);
+                ppa.blend_fix_pixel()
+                    .write(|w| unsafe { w.blend_tx_fix_pixel().bits(argb) });
+                ppa.blend_color_mode()
+                    .write(|w| unsafe { w.blend_tx_cm().bits(RGB565) });
+            }
+            Operation::Blend { rgb: [r, g, b], .. } => {
+                // Straight alpha, no channel swaps or color keys (low > high).
+                ppa.blend_byte_order().reset();
+                ppa.blend_fix_alpha().reset();
+                ppa.ck_bg_low().reset();
+                ppa.ck_bg_high().reset();
+                ppa.ck_fg_low().reset();
+                ppa.ck_fg_high().reset();
+                ppa.ck_default().reset();
+                ppa.blend_color_mode().write(|w| unsafe {
+                    w.blend0_rx_cm().bits(RGB565);
+                    w.blend1_rx_cm().bits(A8);
+                    w.blend_tx_cm().bits(RGB565)
+                });
+                ppa.blend_rgb().write(|w| unsafe {
+                    w.blend1_rx_r().bits(r);
+                    w.blend1_rx_g().bits(g);
+                    w.blend1_rx_b().bits(b)
+                });
+            }
+        }
+        if !copy {
+            ppa.blend_tx_size().write(|w| unsafe {
+                w.blend_hb().bits(width as u16);
+                w.blend_vb().bits(height as u16)
+            });
+            ppa.blend_trans_mode().write(|w| {
+                w.blend_fix_pixel_fill_en().bit(tx.is_empty());
+                w.blend_en().set_bit()
+            });
+            ppa.blend_trans_mode().modify(|_, w| w.update().set_bit());
+        }
+        let result = self.wait(tx);
+        // Never give a frame or stack descriptor back to the CPU while an AXI
+        // master can still access it, including after a transfer timeout.
+        if self.stop(tx).is_err() {
+            esp_hal::system::software_reset();
+        }
+        dma_fence();
+        rx.invalidate();
+        if !tx.is_empty() {
+            inputs.invalidate();
+        }
+        result
+    }
+
+    fn wait(&self, tx: &[usize]) -> Result<(), PpaError> {
+        let dma = DMA2D::regs();
+        let start = Instant::now();
+        loop {
+            let status = dma.in_int_raw_ch(RX).read();
+            if status.bits() & RX_ERRORS != 0 {
+                return Err(PpaError::Rx(status.bits()));
+            }
+            for &ch in tx {
+                let flags = dma.out_int_raw_ch(ch).read().bits();
+                if flags & TX_ERRORS != 0 {
+                    return Err(PpaError::Tx(ch, flags));
+                }
+            }
+            if PPA::regs().int_raw().read().blend_param_cfg_err().bit() {
+                return Err(PpaError::Parameter);
+            }
+            if status.in_suc_eof_ch_int_raw().bit() {
+                return Ok(());
+            }
+            if start.elapsed().as_micros() >= 20_000 {
+                return Err(PpaError::Timeout);
+            }
+        }
+    }
+
+    fn stop(&mut self, tx: &[usize]) -> Result<(), PpaError> {
+        let dma = DMA2D::regs();
+        for &ch in tx {
+            dma.out_link_conf_ch(ch)
+                .modify(|_, w| w.outlink_stop_ch().set_bit());
+            dma.out_conf0_ch(ch)
+                .modify(|_, w| w.out_cmd_disable_ch().set_bit());
+        }
+        dma.in_link_conf_ch(RX)
+            .modify(|_, w| w.inlink_stop_ch().set_bit());
+        dma.in_conf0_ch(RX)
+            .modify(|_, w| w.in_cmd_disable_ch().set_bit());
+        let drain = Instant::now();
+        while !dma.in_state_ch(RX).read().in_reset_avail_ch().bit()
+            || tx
+                .iter()
+                .any(|&ch| !dma.out_state_ch(ch).read().out_reset_avail_ch().bit())
+        {
+            if drain.elapsed().as_micros() >= 1_000 {
+                return Err(PpaError::Timeout);
+            }
+        }
+        for &ch in tx {
+            dma.out_conf0_ch(ch).modify(|_, w| w.out_rst_ch().set_bit());
+            dma.out_conf0_ch(ch)
+                .modify(|_, w| w.out_rst_ch().clear_bit());
+            dma.out_conf0_ch(ch).reset();
+            dma.out_color_convert_ch(ch).reset();
+            dma.out_scramble_ch(ch).reset();
+            dma.out_peri_sel_ch(ch).reset();
+        }
+        dma.in_conf0_ch(RX).modify(|_, w| w.in_rst_ch().set_bit());
+        dma.in_conf0_ch(RX).modify(|_, w| w.in_rst_ch().clear_bit());
+        dma.in_conf0_ch(RX).reset();
+        dma.in_color_convert_ch0().reset();
+        dma.in_scramble_ch0().reset();
+        dma.in_peri_sel_ch(RX).reset();
+        Ok(())
+    }
+}

@@ -9,13 +9,18 @@ version = "0.1.0"
 publish = false
 
 [workspace.dependencies]
+board = { path = "crates/board" }
+board-core = { path = "crates/board-core" }
 defmt = "1"
+display = { path = "crates/display" }
 embassy-executor = "0.10"
 esp-hal = { version = "1.3", features = ["esp32p4"] }
-espp4-a = { path = "crates/espp4-a" }
-espp4-board = { path = "crates/board" }
 firmware-common = { path = "crates/firmware-common" }
+# The experimental RGB565 hooks must match Slint's software renderer.
+i-slint-renderer-software = { version = "=1.19.1", default-features = false, features = ["experimental"] }
 network = { path = "crates/network" }
+slint = { version = "=1.19.1", default-features = false, features = ["compat-1-18", "unsafe-single-threaded", "libm", "renderer-software"] }
+slint-backend = { path = "crates/slint-backend" }
 touch = { path = "crates/touch" }
 wireless = { path = "crates/wireless" }
 

@@ -1,7 +1,9 @@
 //! Station policy for the example. Only a provisioned WPA2 target may reconnect.
 use super::{Provisioning, ipv4};
-use espp4_a::sdio::{Channel, TransferError};
-use espp4_board::Button;
+use board::{
+    Button,
+    smartarduino::sdio::{Channel, TransferError},
+};
 use static_cell::ConstStaticCell;
 use wireless::aic8800::{
     AuthenticationError,

@@ -42,13 +42,13 @@ name = "espp4-a-aic8800_boot"
 path = "examples/aic8800_boot.rs"
 
 [dependencies]
+board.workspace = true
 esp-hal = { workspace = true, features = ["defmt"] }
-espp4-a.workspace = true
-espp4-board.workspace = true
 firmware-common.workspace = true
 
 [dev-dependencies]
 defmt.workspace = true
+display.workspace = true
 embassy-executor.workspace = true
 network.workspace = true
 static_cell = "2"

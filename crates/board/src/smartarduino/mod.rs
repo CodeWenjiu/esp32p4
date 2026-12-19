@@ -1,47 +1,42 @@
 //! SmartArduino ESPP4-A DevKit v1.1.
-#![no_std]
-
 mod console;
-pub mod display;
-pub mod onboard;
+mod onboard;
 pub mod sdio;
 
+use crate::{
+    Board, Header, Model,
+    p4::{DebugRx, Entropy, GpioButton, GpioLed, RuntimeParts},
+};
+use display::{p4::Graphics, st7102::PORTRAIT_480X854};
 use esp_hal::{
     gpio::{AnyPin, Input, InputConfig, Level, Pull},
     peripherals::{GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO54, Peripherals, SDHOST},
 };
-use espp4_board::{
-    Header, Parts,
-    p4::{DebugRx, Entropy, GpioLed, RuntimeParts},
-};
-use onboard::{Audio, Camera, Display, Onboard, SdCardPins, Touch};
+pub use onboard::{Audio, Camera, Extras, SdCardPins};
+use onboard::{DsiDisplay, St7123Touch};
 
-pub use espp4_board::p4::GpioButton as BootButton;
+pub struct P4DevKit;
 
-pub struct Board(Parts<Self>);
-
-impl espp4_board::Board for Board {
-    type Button = BootButton;
+impl Model for P4DevKit {
+    type Peripherals = Peripherals;
+    type Button = GpioButton;
     type Indicator = GpioLed;
     type Console = DebugRx;
     type Io = Header<AnyPin<'static>, 12>;
     type Network = WirelessParts;
-    type Onboard = Onboard;
+    type Display = DsiDisplay;
+    type Touch = St7123Touch;
+    type Graphics = Graphics;
     type Runtime = RuntimeParts;
     type Entropy = Entropy;
+    type Extras = Extras;
 
-    fn into_parts(self) -> Parts<Self> {
-        self.0
-    }
-}
-
-impl Board {
     /// Only UART-DEBUG and BOOT are configured here. All other tokens stay idle.
-    pub fn new(p: Peripherals) -> Self {
+    fn map(p: Peripherals) -> Board<Self> {
         let debug_rx = console::init(p.UART0, p.GPIO37, p.GPIO38);
         let boot = Input::new(p.GPIO35, InputConfig::default().with_pull(Pull::Up));
-        Self(Parts {
-            boot: BootButton::new(boot, Level::Low),
+        Board {
+            boot: GpioButton::new(boot, Level::Low),
             // LED1 is wired to the 3.3 V rail.
             led: None,
             debug_rx,
@@ -77,21 +72,28 @@ impl Board {
                     _reset: p.GPIO54,
                 },
             },
-            onboard: Onboard {
+            display: DsiDisplay {
+                profile: &PORTRAIT_480X854,
                 psram: p.PSRAM,
-                display: Display {
-                    dsi: p.MIPI_DSI,
-                    vdma: p.VDMA_CH0,
-                    reset: p.GPIO46,
-                    touch_reset: p.GPIO47,
-                    backlight: p.GPIO24,
-                },
-                touch: Touch {
-                    i2c: p.I2C1,
-                    sda: p.GPIO49,
-                    scl: p.GPIO48,
-                    interrupt: p.GPIO50,
-                },
+                dsi: p.MIPI_DSI,
+                vdma: p.VDMA_CH0,
+                reset: p.GPIO46,
+                touch_reset: p.GPIO47,
+                backlight: p.GPIO24,
+            },
+            graphics: Graphics {
+                ppa: p.PPA,
+                background: p.DMA2D_TX_CH0,
+                foreground: p.DMA2D_TX_CH1,
+                rx: p.DMA2D_RX_CH0,
+            },
+            touch: St7123Touch {
+                i2c: p.I2C1,
+                sda: p.GPIO49,
+                scl: p.GPIO48,
+                _interrupt: p.GPIO50,
+            },
+            extras: Extras {
                 camera: Camera {
                     i2c: p.LP_I2C0,
                     sda: p.GPIO9,
@@ -123,7 +125,7 @@ impl Board {
                 },
                 usb_hs: p.USB_HS,
             },
-        })
+        }
     }
 }
 

@@ -2,19 +2,21 @@
 #![no_std]
 #![no_main]
 
-use espp4_a::{
-    Board, BootButton,
-    sdio::{
-        Progress, WirelessHost,
-        link::{Event, Speed},
+use board::{
+    Board, Button, Model,
+    smartarduino::{
+        P4DevKit,
+        sdio::{
+            Progress, WirelessHost,
+            link::{Event, Speed},
+        },
     },
 };
-use espp4_board::{Board as _, Button};
 use firmware_common::runtime;
 
 #[esp_hal::main]
 fn main() -> ! {
-    let parts = Board::new(esp_hal::init(Default::default())).into_parts();
+    let parts = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
     let host = match WirelessHost::new(parts.network) {
         Ok(host) => host,
         Err(err) => {
@@ -28,7 +30,11 @@ fn main() -> ! {
 }
 
 #[embassy_executor::task]
-async fn probe(mut host: WirelessHost, timers: runtime::Timers, mut button: BootButton) {
+async fn probe(
+    mut host: WirelessHost,
+    timers: runtime::Timers,
+    mut button: <P4DevKit as Model>::Button,
+) {
     let (mut delay, timeout) = timers.into_one_shots();
     defmt::info!("AIC: async SDIO slot 1, 400 kHz, 1-bit");
     let mut device = match host

@@ -95,11 +95,13 @@ just sdio espp4-a timing [--mhz 40 --phase 1 --divider 4]
 根工作区自动收录 `firmware/*`（默认成员）、`crates/*` 和 `tools/*`。所有包共享 `Cargo.lock` 和 `target/`，各包显式声明依赖。
 
 - `firmware/espp4-a/`：ESPP4-A 的裸机入口（`src/main.rs`）与同名示例源码。包和主 bin 名为 `firmware-espp4-a`；示例源码保留原名，Cargo target 和 ELF 统一为 `espp4-a-<原名>`。`esp-bootloader-esp-idf` 仅生成兼容标准启动镜像的应用描述符，不构建或链接 ESP-IDF SDK。
-- `firmware/espp4-a-ui/`：独立的 Slint UI 固件包，包名为 `firmware-espp4-a-ui`，包含同包的 `ui`（bin 和 ELF `espp4-a-ui`）与 `beat`（bin 和 ELF `espp4-a-beat`）两个应用；声明板型 `espp4-a` 和别名 `ui = bin:espp4-a-ui`、`beat = bin:espp4-a-beat`。原 `ui`、默认固件和无堆的 `display` 自检均不变。
+- `firmware/espp4-a-ui/`：ESPP4-A 的 Slint UI 固件包，包名为 `firmware-espp4-a-ui`，包含同包的 `ui`（bin 和 ELF `espp4-a-ui`）与 `beat`（bin 和 ELF `espp4-a-beat`）两个应用；声明板型 `espp4-a` 和别名 `ui = bin:espp4-a-ui`、`beat = bin:espp4-a-beat`。应用在此编译 `.slint`、初始化具体板、决定 CPU/堆/工作区、BOOT 与应用策略，并在裸机 release 链接 `slint-ram.x` 放置 Slint 热点；通用渲染来自 `slint-backend`。原 `ui`、默认固件和无堆的 `display` 自检均不变。
 - [`crates/firmware-common/`](crates/firmware-common/src/lib.rs)：共享的 `firmware_common::monitor_boot`、`firmware_common::runtime`（重导出 `p4-runtime`）和 [`firmware_common::wifi::Wifi`](crates/firmware-common/src/wifi.rs)，提供 panic 处理与应用描述符，不选择具体板级 BSP。
-- [`crates/board/`](crates/board/src/lib.rs) 定义 `Board`、`Parts`、按钮、可选状态灯、调试输入与逻辑 IO。P4 实现还提供运行时资源和硬件熵源。换板步骤与 JP2 引脚表见[板级资源](docs/board.md)。
-- `crates/espp4-a/`：SmartArduino ESPP4-A 的具体 BSP，负责引脚和外设所有权；`BootButton` 封装 GPIO35 低电平有效，`console` 将 GPIO37/38 的 UART0 接到 `esp-log`，AIC8800 的 SDHOST/GPIO 通过不透明 `WirelessParts` 交给驱动。
-- [`crates/touch/`](crates/touch/src/lib.rs)：无堆触控接口，提供异步 `Controller::read` 和通用 `Report`（`Unchanged`、`Released`、`Single`、`Multiple`）；具体芯片由 BSP 选择，应用不依赖芯片或私有错误。
+- [`crates/board-core/`](crates/board-core/src/lib.rs)：共享能力接口 `Button`、`Led`、`Console`、`Io` 与 `Header`，以及 [`p4`](crates/board-core/src/p4.rs) 的 GPIO 按钮/状态灯、UART 接收、硬件熵源和运行时资源。仅需通用能力的库依赖 `board-core`，不依赖具体板型或外设驱动。
+- [`crates/board/`](crates/board/src/lib.rs)：定义 `Model`、`Board<M>`、`Display` 和 `Touch` 能力，重导出 `board-core` 的接口与 `p4`。[`smartarduino`](crates/board/src/smartarduino/mod.rs) 是 SmartArduino ESPP4-A 的具体 BSP，`P4DevKit` 负责引脚和外设所有权；`boot` 封装 GPIO35 低电平有效，`console` 将 GPIO37/38 的 UART0 接到 `esp-log`，AIC8800 的 SDHOST/GPIO 通过不透明 `WirelessParts` 交给驱动；显示与触控引脚保持私有，SDIO 诊断路径为 `board::smartarduino::sdio`。换板步骤、API 与 JP2 引脚表见[板级资源](docs/board.md)。
+- [`crates/display/`](crates/display/src/lib.rs)：无堆 RGB565 显示与光栅操作库，不依赖板级 BSP、执行器或 Slint。根模块定义 `Profile`、`Mask` 和 `Accelerator`，`st7102::PORTRAIT_480X854` 是 ST7102 4.96 寸竖屏配置，`p4::{Panel, Display, Ppa}` 提供 ESP32-P4 的 DSI/VDMA 扫描输出与 PPA/DMA2D 光栅加速。
+- [`crates/slint-backend/`](crates/slint-backend/src/lib.rs)：`no_std` 通用 RGB565 Slint 适配（`platform`、`input`、`scene`、`cache`、`surface`），`p4` 模块仅用于裸机并接收应用传入的 `Panel`、`Graphics`、单次定时器、按钮和延迟启动的 `touch::Controller` 工厂。不依赖具体 BSP、应用或 `firmware-common`，也不注册全局分配器；Slint 仍需应用堆。
+- [`crates/touch/`](crates/touch/src/lib.rs)：无堆触控接口，提供异步 `Controller::read` 和通用 `Report`（`Unchanged`、`Released`、`Single`、`Multiple`）；具体芯片由 BSP 选择，应用不依赖芯片或私有错误，本库不依赖 Slint。
 - `crates/wireless/`：SDIO 探测、AIC8800 固件校验与加载、Wi-Fi 关联、WPA2 和配网协议。向上提供以太网帧，不管理 IP 地址，不依赖 HAL 或执行器。
 - `crates/network/`：基于 `smoltcp` 的无堆 IPv4 协议栈，负责 DHCP、ARP、ICMP、DNS、UDP 和 TCP；`Device`/`Session` 是网络芯片到 IP 栈的统一边界，提供按需的 `Resources<TCP, UDP>` 缓冲池，不依赖具体网卡。
 - `crates/p4-runtime/`：单核 Embassy 后端，管理 SWI2、WFI 和 `TIMG0`。`firmware_common::runtime` 重导出它；固件入口决定启动哪些任务，BSP 和协议库不依赖执行器。
@@ -107,17 +109,20 @@ just sdio espp4-a timing [--mhz 40 --phase 1 --divider 4]
 
 `aic8800_boot` 用 `wireless` 建立关联，由 [`SessionAdapter`](firmware/espp4-a/examples/aic8800_boot/adapter.rs) 将其适配为 `network::Session`，再交给 [`Wifi<S>`](crates/firmware-common/src/wifi.rs)。`Wifi::run` 通过 `network::run_with` 同时驱动设备和[异步应用](docs/wireless.md#使用-wifirun)。提供以太网帧的其他网络芯片可以复用这一层。两个协议库的生产代码互不依赖。
 
-`firmware/espp4-a/` 的入口和 `async_probe` 直接构造 `espp4_a::Board`，入口只初始化一次芯片；BSP 安装日志、配置 BOOT，其他资源按需使用。
+`firmware/espp4-a/` 的入口和 `async_probe` 直接用 `Board::<P4DevKit>::new` 构造 SmartArduino 板，入口只初始化一次芯片；BSP 安装日志、配置 BOOT，其他资源按需使用。
 
 ```rust
-use espp4_board::Board as _;
+use board::{Board, Button, Io, Led, smartarduino::P4DevKit};
 
-let peripherals = esp_hal::init(Default::default());
-let parts = espp4_a::Board::new(peripherals).into_parts();
-firmware_common::monitor_boot(parts.boot)
+let mut board = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
+if let Some(led) = &mut board.led {
+    led.set(board.boot.is_pressed());
+}
+let pin = board.io.take(0);
+firmware_common::monitor_boot(board.boot)
 ```
 
-`display`、`sdio_probe`、`aic8800_probe` 和 `aic8800_boot` 专用于 ESPP4-A，使用原板接线；其他板需提供自己的 `Board` 实现和入口，不能直接复用这些示例。
+`display`、`sdio_probe`、`aic8800_probe` 和 `aic8800_boot` 专用于 ESPP4-A，使用原板接线；其他板需提供自己的 `Model` 实现和入口，不能直接复用这些示例。
 
 ## 示例用途
 
@@ -151,8 +156,8 @@ firmware_common::monitor_boot(parts.boot)
 ```rust
 use firmware_common::runtime;
 
-runtime::run(parts.runtime, |spawner, timers| {
-    spawner.spawn(probe(host, timers, parts.boot).expect("probe already spawned"));
+runtime::run(board.runtime, |spawner, timers| {
+    spawner.spawn(probe(host, timers, board.boot).expect("probe already spawned"));
 })
 ```
 
@@ -164,13 +169,17 @@ runtime::run(parts.runtime, |spawner, timers| {
 
 ### 运行 Slint UI
 
-`just check espp4-a ui --release` 只构建并检查本地 ELF，不打开串口。完成[安全前置](#安全前置确认版本备份和分区兼容)后，`just run espp4-a ui --release` 会烧录并监视。界面在 480×854 RGB565 原生竖屏上显示运行时间、UI 堆用量、PSRAM 容量、末次渲染耗时和扫描异常；点击底部按钮或按一下 BOOT 都可在显示统计与内存信息之间切换。
+`just check espp4-a ui --release` 只构建并检查本地 ELF，不打开串口。完成[安全前置](#安全前置确认版本备份和分区兼容)后，`just run espp4-a ui --release` 会烧录并监视。界面在 480×854 RGB565 原生竖屏上显示运行时间、UI 堆用量、PSRAM 容量、末次绘制耗时（含画布同步）和扫描异常；点击底部按钮或按一下 BOOT 都可在显示统计与内存信息之间切换。
 
-- Slint 1.19 使用 `unsafe-single-threaded` 和软件渲染器，仅在启动 hart 的主线程前台 future 中运行，不在中断上下文驱动。
-- UI 使用上限固定为 128 KiB 的全局堆（`LlffHeap`）；PSRAM 双帧缓冲由显示驱动独立预留，不属于该堆；[`touch`](crates/touch/src/lib.rs) 协议包本身不分配内存。
+- `ui` 和 `beat` 选择 400 MHz CPU，其他固件保持 HAL 默认时钟。两个应用都通过 [`device::run`](firmware/espp4-a-ui/src/device.rs) 构造 `Board::<P4DevKit>`，在 `board.display.into_panel()` 后把 `|| board.touch.into_controller()` 作为延迟工厂传入，确保触控在 `panel.start` 之后初始化。Slint 1.19 使用 `unsafe-single-threaded` 和软件渲染器，只在启动 hart 的主线程运行。
+- [`Scene`](crates/slint-backend/src/scene.rs) 用 `ReusedBuffer` 在独立画布上提前绘制。首帧写入两块扫描缓冲；此后等 VDMA 交还后缓冲，再从最新画布同步最近两帧的脏区，不访问扫描中的帧。无画布时退回 `SwappedBuffers` 直接绘制。
+- [`display`](crates/display/src/lib.rs) 用 PPA 填充纯色矩形、混合 A8 字形，用 DMA2D 复制 RGB565 窗口；失败时回退 CPU。[`RenderCache`](crates/slint-backend/src/cache.rs) 缓存圆角覆盖度和字形结果；圆角半径限整数 1–24，未裁切的小数坐标圆角按 Slint 1.19 边界取整后使用缓存。阈值及探测流程见[板级资源](docs/board.md#espp4-a-的-io-与共享资源)。
+- 首帧单独统计。之后每 120 次提交采样一次，记录平均 `wait`（等后缓冲）、`draw`（绘制与画布同步，不含等待）、`submit`（提交含缓存回写）和 `peak draw`，单位 µs。另报 FILL、BLEND、DMA2D 复制的调用次数、耗时及圆角/字形缓存命中数与查询数；计数清零不会清空缓存。窗口结果分多行，串口每轮事件循环至多发送一行（含空闲轮）。
+- `draw >16.67 ms` 计绘制较慢的帧，不等于丢帧。`ready gap >25 ms` 和 `peak` 统计相邻两次提交取得后缓冲的间隔。它们和应用提交速率 `submits/s` 都包含触控、等待与空闲，不是面板刷新率。比较主频时请保持相同预设和播放状态。连续提交已由换帧节奏推进，不再额外强制等待 1 ms，仍检查 BOOT。
+- 应用注册上限 128 KiB 的全局堆（`LlffHeap`）供 Slint 使用；`slint-backend` 不注册全局分配器。两块扫描缓冲、额外的 819840 字节画布和 222720 字节暂存与缓存区均由应用安排且不占堆；[`touch`](crates/touch/src/lib.rs) 协议包本身不分配内存。应用仅在裸机 release 构建链接 [`slint-ram.x`](firmware/espp4-a-ui/slint-ram.x)，将 Slint 热点路径放入片内 SRAM；需保留至少 96 KiB 栈，编译器或 Slint 升级时复核实际节区，不扩大堆，也不改动 PSRAM 帧。
 - Nix 开发环境设置 `SLINT_DEFAULT_FONT` 指向 DejaVu Sans 字体路径。
-- 单指按下底部按钮时边框高亮，松手切页；拖出按钮再松开不会切页。多指或读失败会取消当前手势，等全部松开后再接受新手势。
-- `UI: touch online` 表示控制器已响应，仍需实板确认触点方向和点击效果。读取失败时每秒重试，仍可使用 BOOT。接线与协议来源见[板级资源](docs/board.md#espp4-a-的-io-与共享资源)。
+- 单指按下底部按钮时边框高亮，松手切页；拖出按钮再松开不会切页。多指会取消当前手势，等全部松开后再接受新手势；读取失败也取消手势并 1 s 后重试。
+- `UI: touch online` 表示控制器已响应，仍需实板确认触点方向和点击效果。状态无更新时直接返回 `Unchanged`；在线空闲以 16 ms、跟踪单指以 8 ms 为最早轮询间隔，事件循环每轮至多读取一次，不保证采样率。仍可使用 BOOT，接线与协议来源见[板级资源](docs/board.md#espp4-a-的-io-与共享资源)。
 
 ### 运行 Slint 节奏应用 beat
 
@@ -183,7 +192,7 @@ runtime::run(parts.runtime, |spawner, timers| {
 
 ## 本地验证
 
-`just check` 不带参数时一次执行格式检查、裸机构建、发布构建、主机测试和两端 Clippy；带板名参数时只检查所选板型/应用，`just check --elf PATH` 检查指定本地镜像。工程级命令如下：
+`just check` 不带参数时一次执行格式检查、裸机构建、发布构建、主机测试和两端 Clippy；主机测试覆盖 `board`、`board-core`、`display`、`slint-backend`、`network`、`touch`、`wireless`、`p4` 与 `firmware-espp4-a-ui`。带板名参数时只检查所选板型/应用，`just check --elf PATH` 检查指定本地镜像。工程级命令如下：
 
 ```sh
 just build                # 构建裸机工作区、固件及示例；单板应用用 just build espp4-a [应用]
@@ -193,8 +202,9 @@ just lint                 # 裸机和主机 Clippy
 just check                # 完整本地验证
 just test [过滤器...]      # 主机测试，支持 cargo test 过滤器
 cargo test --locked -p p4 --target host-tuple   # 单包主机测试示例
+cargo test --locked -p board -p board-core --target host-tuple   # 板级接口与板型主机测试
 ```
 
-以上只验证编译、主机测试和静态检查，不能替代实板验证；需要烧录或访问串口的步骤见上文及无线参考。下载命令的说明仅描述用法与行为，不代表性能或实板验证结论。
+以上只验证编译、主机测试和静态检查，不能替代实板验证。PPA/DMA2D 和渲染缓存的实板检查范围见[板级资源](docs/board.md#espp4-a-的-io-与共享资源)。需要烧录或访问串口的步骤见上文及无线参考。下载命令的说明仅描述用法与行为，不代表性能或实板验证结论。
 
 以下为旧版记录（迁移前的命令未含板名 `espp4-a`，示例 ELF 也未使用 `espp4-a-` 前缀，后续才迁移至 `p4` 命令）：ESP32-P4 v3.2 上已通过旧版 `net` 和 3 轮 `stress`。一次 30 轮实测连续通过前 21 轮，第 22 轮 HTTP 未取得状态码；尚未验证完整 30 轮。详见[无线模块参考的验证状态汇总](docs/wireless.md#验证状态汇总)。

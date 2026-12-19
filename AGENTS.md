@@ -11,11 +11,11 @@
 - 目标选择器为 `bin:<目标名>` 或 `example:<目标名>`；`targets` 缺省暴露包内全部可执行目标，显式给出时须为非空子集。`default` 缺省回落包的 `default-run`（`bin:<名称>`），否则无默认；整板最多一个默认，别名键不得重复、含 `:` 或使用保留名 `firmware`，默认和别名都必须指向对应贡献的可见目标，非空 `description` 不得冲突。
 - 解析出的目标所属包决定 cargo `-p`，多包板型无需额外选包。不同包不得贡献同名可执行目标；同包跨板复用同一 ELF 仅在接线、BSP 假设和运行行为确实兼容时才安全。元数据格式与占位 TOML 示例见 `docs/board.md`。
 - `async_probe` 在单核上验证独立 Embassy 执行器。任务调度放在 `firmware`，BSP 和协议库不依赖执行器。不要在协作式任务里直接调用阻塞式 SDIO 探测。
-- `crates/espp4-a/` 是板级支持包（BSP），负责引脚映射、外设所有权和硬件适配。`crates/wireless/` 等协议库应独立于 HAL 和具体引脚，可在主机测试。优先复用现有依赖。
+- `crates/board/` 统一板级支持（BSP）：按 `Model` 组合引脚、外设所有权和驱动，SmartArduino ESPP4-A 在 `src/smartarduino/`。只需通用能力或 P4 基础资源的库依赖 `crates/board-core/`，不依赖具体板型。`crates/wireless/` 等协议库应独立于 HAL 和具体引脚，可在主机测试。优先复用现有依赖。
 
 ## API 和资源生命周期
 
-- 入口调用一次 `esp_hal::init(Default::default())`，再用 `Board::new(peripherals)` 接管外设。板级构造安装 UART 日志、配置 BOOT，不启动无线模块。
+- 入口调用一次 `esp_hal::init(Default::default())`，再用 `Board::<P4DevKit>::new(peripherals)` 接管外设。板级构造安装 UART 日志、配置 BOOT，不启动无线模块。
 - 主构造函数用 `Type::new(...)`，系统级或内部硬件初始化用 `init()`。通过所有权和 RAII 管理资源，避免可变全局硬件状态。配置优先用 `Config` 和 `Default`。
 - 耗时外设在首次使用时初始化；确有多个操作共享此逻辑时，在驱动内部使用私有 `ensure_initialized()`。已知必须尽早进入安全电平的输出不要延后配置。
 - `take()` 表示独占获取单例，`probe()` 表示探测，`connect()` 表示建立连接，布尔查询用 `is_*()`。可恢复错误返回 `Result<T, Error>`，不要在驱动层随意 `unwrap()`。
@@ -48,7 +48,7 @@ cargo build --examples --locked
 cargo build --release --locked --bins --examples
 cargo clippy --workspace --exclude p4 --bins --lib --examples --locked -- -D warnings
 cargo build --release --locked -p p4 --target host-tuple
-cargo test --locked -p espp4-board -p network -p wireless -p p4 --target host-tuple
+cargo test --locked -p board -p board-core -p network -p wireless -p p4 --target host-tuple
 cargo clippy --locked -p p4 --target host-tuple --all-targets -- -D warnings
 ```
 

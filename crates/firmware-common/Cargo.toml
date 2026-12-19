@@ -10,9 +10,9 @@ bench = false
 doctest = false
 
 [dependencies]
+board-core.workspace = true
 defmt.workspace = true
 esp-bootloader-esp-idf = { version = "0.7", default-features = false, features = ["esp32p4"] }
 esp-hal.workspace = true
-espp4-board.workspace = true
 network.workspace = true
 p4-runtime = { path = "../p4-runtime" }

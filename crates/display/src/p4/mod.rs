@@ -1,51 +1,50 @@
-//! ESPP4-A DevKit v1.1 with the 4.96-inch ST7102 panel (portrait RGB565).
-mod st7102;
+//! ESP32-P4 MIPI DSI scanout and independent DMA2D raster operations.
+mod ppa;
+
+use crate::{
+    Profile,
+    layout::{ALIGN, Layout},
+};
+pub use ppa::{Graphics, Ppa, PpaError};
 
 use embassy_futures::select::{Either, select};
 use esp_hal::{
     Async,
     dma::{DmaBufError, aligned::DmaAlignedMut},
-    gpio::{Level, Output},
+    gpio::Output,
     mipi_dsi::{
         self, DataLanes, MipiDsi,
         dpi::{ColorFormat, DpiClockSource, DpiConfig, DsiDpi, FrameTiming},
     },
-    peripherals::{MIPI_DSI_BRIDGE, MIPI_DSI_HOST, PSRAM},
+    peripherals::{MIPI_DSI, MIPI_DSI_BRIDGE, MIPI_DSI_HOST, PSRAM},
     psram::Psram,
     timer::OneShotTimer,
 };
 
-use crate::onboard;
-
-pub const WIDTH: usize = 480;
-pub const HEIGHT: usize = 854;
-const FRAME_BYTES: usize = WIDTH * HEIGHT * size_of::<u16>();
-const BUFFER_BYTES: usize = FRAME_BYTES * 2;
-// Covers both the DSI driver's 64-byte alignment and P4 PSRAM cache lines.
-const ALIGN: usize = 128;
-const _: () = assert!(FRAME_BYTES.is_multiple_of(ALIGN));
-
-// SmartArduino board_devices.yaml: the HAL compensates HFP for PLL divider rounding.
-const DPI: DpiConfig = DpiConfig {
-    virtual_channel: 0,
-    pixel_clock_mhz: 36.0,
-    dpi_clk_src: DpiClockSource::PllF240m,
-    in_color_format: ColorFormat::Rgb565,
-    out_color_format: ColorFormat::Rgb565,
-    timing: FrameTiming {
-        h_active: WIDTH as u32,
-        hsw: 5,
-        hbp: 20,
-        hfp: 60,
-        v_active: HEIGHT as u32,
-        vsw: 5,
-        vbp: 6,
-        vfp: 195,
-    },
-};
+fn dpi_config(profile: &Profile) -> DpiConfig {
+    let (h, v) = (profile.horizontal, profile.vertical);
+    DpiConfig {
+        virtual_channel: 0,
+        pixel_clock_mhz: profile.pixel_clock_mhz.into(),
+        dpi_clk_src: DpiClockSource::PllF240m,
+        in_color_format: ColorFormat::Rgb565,
+        out_color_format: ColorFormat::Rgb565,
+        timing: FrameTiming {
+            h_active: profile.width as u32,
+            hsw: h.sync.into(),
+            hbp: h.back_porch.into(),
+            hfp: h.front_porch.into(),
+            v_active: profile.height as u32,
+            vsw: v.sync.into(),
+            vbp: v.back_porch.into(),
+            vfp: v.front_porch.into(),
+        },
+    }
+}
 
 #[derive(Debug)]
 pub enum Error {
+    InvalidProfile,
     Psram {
         available: usize,
     },
@@ -74,12 +73,16 @@ pub struct Panel {
     pins: Pins,
     memory: Psram,
     frames: &'static mut [u8],
+    profile: &'static Profile,
+    layout: Layout,
+    workspace_taken: bool,
 }
 
-struct Pins {
-    reset: Output<'static>,
-    _touch_reset: Output<'static>,
-    backlight: Output<'static>,
+/// The board sets initial levels. Keep any shared enable pin alive throughout scanout.
+pub struct Pins {
+    pub reset: Output<'static>,
+    pub enable: Option<Output<'static>>,
+    pub backlight: Output<'static>,
 }
 
 impl Drop for Pins {
@@ -90,34 +93,68 @@ impl Drop for Pins {
 
 impl Panel {
     /// Run the HAL's synchronous PSRAM and D-PHY setup before starting the executor.
-    pub fn new(parts: onboard::Display, psram: PSRAM<'static>) -> Result<Self, Error> {
-        let backlight = Output::new(parts.backlight, Level::Low, Default::default());
+    pub fn new(
+        dsi: MIPI_DSI<'static>,
+        vdma: impl mipi_dsi::VdmaDmaChannel + 'static,
+        psram: PSRAM<'static>,
+        pins: Pins,
+        profile: &'static Profile,
+    ) -> Result<Self, Error> {
+        let layout = Layout::new(profile.width, profile.height).ok_or(Error::InvalidProfile)?;
+        let lanes = match profile.lanes {
+            1 => DataLanes::_1,
+            2 => DataLanes::_2,
+            _ => return Err(Error::InvalidProfile),
+        };
+        if !(1..=240).contains(&profile.pixel_clock_mhz) {
+            return Err(Error::InvalidProfile);
+        }
+        let bytes = 2 * layout.frame_bytes();
         let memory = Psram::new(psram, Default::default());
         let (base, available) = memory.raw_parts();
-        if base.is_null() || available < BUFFER_BYTES || !base.addr().is_multiple_of(ALIGN) {
+        if base.is_null() || available < bytes || !base.addr().is_multiple_of(ALIGN) {
             return Err(Error::Psram { available });
         }
         // SAFETY: the unique PSRAM token is consumed here and never exported. raw_parts
         // excludes any HAL-reserved PSRAM. Initialize the checked range before forming
         // references; only the DPI driver will access it after start consumes Panel.
         let frames = unsafe {
-            base.write_bytes(0, BUFFER_BYTES);
-            core::slice::from_raw_parts_mut(base, BUFFER_BYTES)
+            base.write_bytes(0, bytes);
+            core::slice::from_raw_parts_mut(base, bytes)
         };
         let config = mipi_dsi::Config::default()
-            .with_num_data_lanes(DataLanes::_2)
-            .with_lane_bit_rate_mbps(440.0);
-        let bus = MipiDsi::new(parts.dsi, parts.vdma, config).map_err(Error::Dsi)?;
-        let pins = Pins {
-            _touch_reset: Output::new(parts.touch_reset, Level::High, Default::default()),
-            reset: Output::new(parts.reset, Level::High, Default::default()),
-            backlight,
-        };
+            .with_num_data_lanes(lanes)
+            .with_lane_bit_rate_mbps(profile.lane_mbps.into());
+        let bus = MipiDsi::new(dsi, vdma, config).map_err(Error::Dsi)?;
         Ok(Self {
             bus,
             pins,
             memory,
             frames,
+            profile,
+            layout,
+            workspace_taken: false,
+        })
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.layout.width, self.layout.height)
+    }
+
+    /// One optional, fixed-size reservation after the two DMA frames, never a heap.
+    pub fn take_workspace(&mut self, bytes: usize) -> Option<&'static mut [u8]> {
+        let (base, available) = self.memory.raw_parts();
+        let offset = self.frames.len();
+        if self.workspace_taken || bytes == 0 || bytes > available.checked_sub(offset)? {
+            return None;
+        }
+        self.workspace_taken = true;
+        // SAFETY: P4 PSRAM stays mapped for this boot. Its singleton is never
+        // released; this disjoint suffix is initialized and handed out only once.
+        Some(unsafe {
+            let ptr = base.add(offset);
+            ptr.write_bytes(0, bytes);
+            core::slice::from_raw_parts_mut(ptr, bytes)
         })
     }
 
@@ -151,33 +188,35 @@ impl Panel {
 
     /// Both buffers are idle until `start`. Pixels are native-endian RGB565.
     pub fn frames_mut(&mut self) -> [&mut [u16]; 2] {
-        let (a, b) = self.frames.split_at_mut(FRAME_BYTES);
+        let (a, b) = self.frames.split_at_mut(self.layout.frame_bytes());
         [bytemuck::cast_slice_mut(a), bytemuck::cast_slice_mut(b)]
     }
 
     pub async fn start(mut self, timer: &mut OneShotTimer<'_, Async>) -> Result<Display, Error> {
-        // TP_RST stays high throughout the LCD reset and the entire video session.
-        timer.delay_millis_async(100).await;
+        let [before, pulse, after] = self.profile.reset_ms;
+        timer.delay_millis_async(before).await;
         self.pins.reset.set_low();
-        timer.delay_millis_async(100).await;
+        timer.delay_millis_async(pulse).await;
         self.pins.reset.set_high();
-        timer.delay_millis_async(120).await;
+        timer.delay_millis_async(after).await;
         let mut dbi = self.bus.dbi(0);
-        for &(cmd, params, ms) in st7102::INIT {
+        for &(cmd, params, ms) in self.profile.init {
             dbi.write_cmd(cmd, params)
                 .map_err(|source| Error::Command { cmd, source })?;
             if ms != 0 {
                 timer.delay_millis_async(ms).await;
             }
         }
-        // Match the ST7102 reference's disable_lp=false. esp-hal 1.3 preserves
-        // LP_VACT_EN in dpi(); leaving it clear caused DPI_BUFF_PLD_UNDER even
-        // on a static frame. Set it in command mode, before starting video.
+        // esp-hal 1.3 preserves LP_VACT_EN in dpi(); set it in command mode.
+        // Leaving it clear caused DPI_BUFF_PLD_UNDER on the ST7102.
         MIPI_DSI_HOST::regs()
             .vid_mode_cfg()
-            .modify(|_, w| w.lp_vact_en().set_bit());
-        let (a, b) = self.frames.split_at_mut(FRAME_BYTES);
-        let dpi = self.bus.dpi(DPI, &[a, b]).map_err(Error::Dsi)?;
+            .modify(|_, w| w.lp_vact_en().bit(self.profile.low_power_vact));
+        let (a, b) = self.frames.split_at_mut(self.layout.frame_bytes());
+        let dpi = self
+            .bus
+            .dpi(dpi_config(self.profile), &[a, b])
+            .map_err(Error::Dsi)?;
         let mut display = Display {
             pins: self.pins,
             dpi,

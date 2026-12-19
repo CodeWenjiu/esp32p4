@@ -1,9 +1,9 @@
 //! Shared runtime and BOOT button monitor for the firmware and board examples.
 #![no_std]
 
+use board_core::Button;
 use core::{hint::spin_loop, panic::PanicInfo};
 use esp_hal::time::{Duration, Instant};
-use espp4_board::Button;
 
 pub use p4_runtime as runtime;
 pub mod wifi;

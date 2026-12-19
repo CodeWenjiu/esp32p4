@@ -1,7 +1,7 @@
 //! Application policy for one authorized association. Only LAN needs raw sockets.
 use super::{adapter::SessionAdapter, check::Check};
 
-use espp4_a::sdio::{Channel, RxMeter, TransferError};
+use board::smartarduino::sdio::{Channel, RxMeter, TransferError};
 use firmware_common::wifi::Wifi;
 use network::{
     Network, State,

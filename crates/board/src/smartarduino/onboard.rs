@@ -1,43 +1,70 @@
 //! Unconfigured DevKit v1.1 resources. GPIO types preserve peripheral pin constraints.
-use crate::WirelessParts;
+use super::WirelessParts;
+use display::{
+    Profile,
+    p4::{Error, Panel, Pins},
+};
 use esp_hal::{
+    gpio::{Level, Output},
     i2c::master::{Config, ConfigError, I2c},
     peripherals as p,
     time::Rate,
 };
 use touch::{Controller, st7123::St7123};
 
-pub struct Onboard {
-    pub psram: p::PSRAM<'static>,
-    pub display: Display,
-    pub touch: Touch,
+pub struct Extras {
     pub camera: Camera,
     pub audio: Audio,
     pub sd_card: SdCardPins,
     pub usb_hs: p::USB_HS<'static>,
 }
 
-pub struct Display {
-    pub dsi: p::MIPI_DSI<'static>,
-    pub vdma: p::VDMA_CH0<'static>,
-    pub reset: p::GPIO46<'static>,
+pub struct DsiDisplay {
+    pub(super) profile: &'static Profile,
+    pub(super) psram: p::PSRAM<'static>,
+    pub(super) dsi: p::MIPI_DSI<'static>,
+    pub(super) vdma: p::VDMA_CH0<'static>,
+    pub(super) reset: p::GPIO46<'static>,
     /// ST7102 integrates display and touch; keep TP reset released while streaming.
-    pub touch_reset: p::GPIO47<'static>,
-    pub backlight: p::GPIO24<'static>,
+    pub(super) touch_reset: p::GPIO47<'static>,
+    pub(super) backlight: p::GPIO24<'static>,
 }
 
-pub struct Touch {
-    pub i2c: p::I2C1<'static>,
-    pub sda: p::GPIO49<'static>,
-    pub scl: p::GPIO48<'static>,
-    pub interrupt: p::GPIO50<'static>,
+impl crate::Display for DsiDisplay {
+    type Panel = Panel;
+    type Error = Error;
+
+    fn into_panel(self) -> Result<Self::Panel, Self::Error> {
+        let pins = Pins {
+            backlight: Output::new(self.backlight, Level::Low, Default::default()),
+            // The TDDI touch controller shares the display's reset lifetime.
+            enable: Some(Output::new(
+                self.touch_reset,
+                Level::High,
+                Default::default(),
+            )),
+            reset: Output::new(self.reset, Level::High, Default::default()),
+        };
+        Panel::new(self.dsi, self.vdma, self.psram, pins, self.profile)
+    }
 }
 
-impl Touch {
+pub struct St7123Touch {
+    pub(super) i2c: p::I2C1<'static>,
+    pub(super) sda: p::GPIO49<'static>,
+    pub(super) scl: p::GPIO48<'static>,
+    pub(super) _interrupt: p::GPIO50<'static>,
+}
+
+impl crate::Touch for St7123Touch {
+    type Error = ConfigError;
+
     /// Call after `Panel::start`. The panel owns TP_RST; like the board vendor,
     /// poll the controller instead of assuming an interrupt polarity on GPIO50.
-    pub fn into_controller(self) -> Result<impl Controller, ConfigError> {
-        let config = Config::default().with_frequency(Rate::from_khz(100));
+    fn into_controller(self) -> Result<impl Controller, Self::Error> {
+        // Leave timing margin below the ST7123 protocol's 400 kHz ceiling:
+        // every update requires reading through the last supported slot.
+        let config = Config::default().with_frequency(Rate::from_khz(300));
         let bus = I2c::new(self.i2c, config)?
             .with_sda(self.sda)
             .with_scl(self.scl)

@@ -23,19 +23,19 @@ path = "src/beat.rs"
 bench = false
 
 [dependencies]
+slint.workspace = true
+slint-backend.workspace = true
+
+[dev-dependencies]
+display.workspace = true
 touch.workspace = true
-bytemuck = { version = "1", default-features = false }
-slint = { version = "1.19.1", default-features = false, features = ["compat-1-18", "unsafe-single-threaded", "libm", "renderer-software"] }
 
 [target.'cfg(target_os = "none")'.dependencies]
+board.workspace = true
 defmt.workspace = true
-embassy-futures = "0.1"
 embedded-alloc = { version = "0.7", default-features = false, features = ["llff"] }
 esp-hal = { workspace = true, features = ["defmt", "unstable"] }
-espp4-a.workspace = true
-espp4-board.workspace = true
 firmware-common.workspace = true
-riscv = "0.15"
 
 [build-dependencies]
 slint-build = "1.19.1"
