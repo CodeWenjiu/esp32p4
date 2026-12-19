@@ -38,7 +38,7 @@
     in {
       packages.${system}.aic8800-firmware = aicFirmware;
       devShells.${system}.default = pkgs.mkShell {
-        packages = [ rust pkgs.just ];
+        packages = [ rust pkgs.just pkgs.nushell ];
         AIC8800_FIRMWARE_DIR = aicFirmware;
       };
     };
