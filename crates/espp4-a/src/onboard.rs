@@ -1,8 +1,14 @@
 //! Unconfigured DevKit v1.1 resources. GPIO types preserve peripheral pin constraints.
 use crate::WirelessParts;
-use esp_hal::peripherals as p;
+use esp_hal::{
+    i2c::master::{Config, ConfigError, I2c},
+    peripherals as p,
+    time::Rate,
+};
+use touch::{Controller, st7123::St7123};
 
 pub struct Onboard {
+    pub psram: p::PSRAM<'static>,
     pub display: Display,
     pub touch: Touch,
     pub camera: Camera,
@@ -15,6 +21,8 @@ pub struct Display {
     pub dsi: p::MIPI_DSI<'static>,
     pub vdma: p::VDMA_CH0<'static>,
     pub reset: p::GPIO46<'static>,
+    /// ST7102 integrates display and touch; keep TP reset released while streaming.
+    pub touch_reset: p::GPIO47<'static>,
     pub backlight: p::GPIO24<'static>,
 }
 
@@ -22,8 +30,20 @@ pub struct Touch {
     pub i2c: p::I2C1<'static>,
     pub sda: p::GPIO49<'static>,
     pub scl: p::GPIO48<'static>,
-    pub reset: p::GPIO47<'static>,
     pub interrupt: p::GPIO50<'static>,
+}
+
+impl Touch {
+    /// Call after `Panel::start`. The panel owns TP_RST; like the board vendor,
+    /// poll the controller instead of assuming an interrupt polarity on GPIO50.
+    pub fn into_controller(self) -> Result<impl Controller, ConfigError> {
+        let config = Config::default().with_frequency(Rate::from_khz(100));
+        let bus = I2c::new(self.i2c, config)?
+            .with_sda(self.sda)
+            .with_scl(self.scl)
+            .into_async();
+        Ok(St7123::new(bus))
+    }
 }
 
 /// Camera control signals. The HAL does not expose a CSI receiver token.

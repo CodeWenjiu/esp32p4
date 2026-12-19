@@ -2,7 +2,8 @@
 
 ## 工程边界
 
-- 固件使用 stable Rust、官方预编译目标 `riscv32imafc-unknown-none-elf` 和 `#![no_std]`，不依赖堆、ESP-IDF SDK 或 FreeRTOS。`esp-bootloader-esp-idf` 仅提供应用描述符。
+- 固件使用 stable Rust、官方预编译目标 `riscv32imafc-unknown-none-elf` 和 `#![no_std]`，不依赖 ESP-IDF SDK 或 FreeRTOS。`esp-bootloader-esp-idf` 仅提供应用描述符。
+- 默认不依赖堆。仅 Slint UI 应用允许使用容量有上限的分配器；帧缓冲独立预留，BSP、执行器、网络及无线协议库保持无堆。
 - 全仓库统一使用根 Cargo 工作区，共享 `Cargo.lock` 和 `target/`。成员为 `firmware/*`、`crates/*`（库）和 `tools/*`（主机工具）。除非有明确的独立发布或版本管理需求，不创建嵌套工作区。
 - 板型由工作区成员包的 `package.metadata.board` 声明，不从目录名或 `default-members` 推断。单板兼容 `[package.metadata.board]`，多板用 `[[package.metadata.board]]`；一个板型可跨多个包，一个包也可声明多个板型，同一包不能重复声明同一板型。
 - 各包显式声明依赖，不让固件依赖主机工具。不为尚未实现的功能建立空 crate、占位驱动或引入执行器。

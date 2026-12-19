@@ -1,0 +1,162 @@
+// Pulse / 08 — a silent, editable eight-step visual sequencer.
+component Key inherits Rectangle {
+    in property <string> label;
+    in property <color> fill: #deddd6;
+    in property <color> ink: #191c26;
+    in property <length> type-size: 20px;
+    callback activate();
+    background: hit.pressed ? fill.darker(15%) : fill;
+    border-radius: 15px;
+    Text {
+        width: parent.width; height: parent.height;
+        horizontal-alignment: center; vertical-alignment: center;
+        text: root.label; color: root.ink; font-size: root.type-size;
+    }
+    hit := TouchArea { clicked => { root.activate(); } }
+}
+
+export component Beat inherits Window {
+    width: 480px; height: 854px;
+    background: #f3f1ea;
+    default-font-size: 16px;
+    in-out property <int> bpm: 120;
+    in-out property <bool> playing: true;
+    in-out property <int> bank: 0;
+    in property <int> step;
+    in property <float> phase;
+    in property <[bool]> pads;
+    in-out property <[bool]> muted;
+    callback paint(int, int, bool);
+    callback reset-bank(int, bool);
+    private property <[color]> colors: [#ff6947, #ffc54a, #44d6b2, #ac96ff];
+    private property <color> ink: #191c26;
+    private property <int> base: bank * 32;
+
+    for i in 4 : Rectangle {
+        x: 20px + i * 9px; y: 46px - i * 7px;
+        width: 7px; height: 10px + i * 7px;
+        background: root.colors[i]; border-radius: 3px;
+    }
+    Text { x: 68px; y: 19px; text: "Pulse / 08"; color: root.ink; font-size: 32px; }
+    Text { x: 300px; y: 30px; width: 160px; horizontal-alignment: right;
+        text: "VISUAL LOOP"; letter-spacing: 2px; color: #5b5c60; }
+
+    Rectangle {
+        x: 18px; y: 80px; width: 444px; height: 152px;
+        background: root.ink; border-radius: 22px;
+        Text { x: 20px; y: 18px; text: "TEMPO / BPM"; color: #b7bac5; letter-spacing: 1px; }
+        Text { x: 16px; y: 40px; text: "\{root.bpm}"; font-size: 60px; color: #fffdf7; }
+
+        // Four banks of meters. A hit lights its lane, then decays over one step.
+        for i in 16 : Rectangle {
+            property <int> lane: floor(i / 4);
+            property <bool> active: root.playing && !root.muted[lane] && root.pads[root.base + lane * 8 + root.step];
+            property <float> strength: active ? (1 - root.phase) : 0;
+            property <length> peak: [52px, 74px, 64px, 39px][mod(i + lane, 4)];
+            x: 170px + 16px * i; y: 105px - self.height;
+            width: 11px; height: 9px + peak * strength;
+            background: root.muted[lane] ? #444653 : root.colors[lane];
+            border-radius: 5px;
+        }
+        for i in 8 : Rectangle {
+            x: 20px + i * 51px; y: 124px; width: 47px; height: 8px;
+            background: i == root.step ? #fffdf7 : i < root.step ? #818796 : #3c4151;
+            border-radius: 3px;
+        }
+    }
+
+    Key { x: 18px; y: 246px; width: 58px; height: 56px;
+        label: "-"; type-size: 32px; activate => { root.bpm = max(60, root.bpm - 1); } }
+    Rectangle {
+        x: 90px; y: 244px; width: 300px; height: 60px;
+        property <length> pos: 18px + (root.bpm - 60) * 264px / 120;
+        Rectangle { x: 18px; y: 26px; width: 264px; height: 8px; border-radius: 4px; background: #d0d0ca; }
+        Rectangle { x: 18px; y: 26px; width: parent.pos - 18px; height: 8px; background: root.ink; }
+        Rectangle {
+            x: parent.pos - 17px; y: 13px; width: 34px; height: 34px;
+            border-radius: 17px; background: root.ink;
+            Rectangle { width: 14px; height: 14px; border-radius: 7px; background: slider.pressed ? #ffffff : #ff6947; }
+        }
+        slider := TouchArea {
+            function adjust() {
+                root.bpm = clamp(60 + round((self.mouse-x - 18px) / 264px * 120), 60, 180);
+            }
+            pointer-event(e) => { if (e.kind == PointerEventKind.down) { self.adjust(); } }
+            moved => { self.adjust(); }
+        }
+    }
+    Key { x: 404px; y: 246px; width: 58px; height: 56px;
+        label: "+"; type-size: 32px; activate => { root.bpm = min(180, root.bpm + 1); } }
+
+    for name[i] in ["Metro", "Disco", "Orbit"] : Key {
+        x: 18px + 150px * i; y: 322px; width: 144px; height: 54px;
+        label: name; fill: root.bank == i ? root.ink : #deddd6;
+        ink: root.bank == i ? #fffdf7 : root.ink;
+        activate => { root.bank = i; }
+    }
+
+    Text { x: 26px; y: 400px; text: "MUTE"; color: #636469; }
+    for i in 8 : Rectangle {
+        x: 94px + 46px * i; y: 391px; width: 46px; height: 34px;
+        border-radius: 12px;
+        background: i == root.step ? root.ink : transparent;
+        Text { width: parent.width; height: parent.height;
+            horizontal-alignment: center; vertical-alignment: center;
+            text: "\{i + 1}"; color: i == root.step ? #fffdf7 : #636469; }
+    }
+    for name[i] in ["Kick", "Clap", "Hat", "Bass"] : Key {
+        x: 18px; y: 437px + i * 60px; width: 72px; height: 52px;
+        label: root.muted[i] ? "Off" : name; type-size: 16px;
+        fill: root.muted[i] ? #deddd6 : root.colors[i];
+        activate => { root.muted[i] = !root.muted[i]; }
+    }
+    Rectangle {
+        x: 94px; y: 433px; width: 368px; height: 240px;
+        for i in 32 : Rectangle {
+            property <int> lane: floor(i / 8);
+            property <bool> lit: root.pads[root.base + i];
+            property <bool> current: root.step == mod(i, 8);
+            x: mod(i, 8) * 46px + 3px; y: lane * 60px + 4px;
+            width: 40px; height: 52px; border-radius: 10px;
+            background: lit ? (root.muted[lane] ? #a6a6a4 : root.colors[lane]) : (current ? #475065 : root.ink);
+            Rectangle {
+                width: 18px; height: 5px; border-radius: 2px;
+                background: parent.current ? #ffffff : parent.lit ? root.ink : #3c4151;
+            }
+        }
+        TouchArea {
+            property <int> first;
+            property <int> last;
+            property <bool> value;
+            function column() -> int { return clamp(floor(self.mouse-x / 46px), 0, 7); }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) {
+                    self.first = root.base + 8 * clamp(floor(self.mouse-y / 60px), 0, 3);
+                    self.last = self.first + self.column();
+                    self.value = !root.pads[self.last];
+                    root.paint(self.last, self.last, self.value);
+                }
+            }
+            moved => {
+                let next = self.first + self.column();
+                if (next != self.last) {
+                    root.paint(self.last, next, self.value);
+                    self.last = next;
+                }
+            }
+        }
+    }
+    Text {
+        x: 18px; y: 690px; width: 444px; horizontal-alignment: center;
+        text: "Tap a track to mute   /   Drag across pads to draw"; color: #5b5c60;
+    }
+
+    Key { x: 18px; y: 738px; width: 204px; height: 90px;
+        label: root.playing ? "Pause" : "Play"; type-size: 24px;
+        fill: root.playing ? #ff6947 : #44d6b2;
+        activate => { root.playing = !root.playing; } }
+    Key { x: 232px; y: 738px; width: 110px; height: 90px;
+        label: "Clear"; activate => { root.reset-bank(root.bank, false); } }
+    Key { x: 352px; y: 738px; width: 110px; height: 90px;
+        label: "Reset"; activate => { root.reset-bank(root.bank, true); } }
+}

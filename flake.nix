@@ -41,6 +41,7 @@
       devShells.${system}.default = pkgs.mkShell {
         packages = [ rust pkgs.just ];
         AIC8800_FIRMWARE_DIR = aicFirmware;
+        SLINT_DEFAULT_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
       };
     };
 }

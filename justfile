@@ -1,7 +1,7 @@
 set positional-arguments
 
 tool := 'cargo run --quiet --release --locked -p p4 --target host-tuple --'
-host := '--locked --target host-tuple -p espp4-board -p network -p wireless -p p4'
+host := '--locked --target host-tuple -p espp4-board -p network -p touch -p wireless -p p4'
 firmware := '--locked --workspace --exclude p4'
 
 [private]
@@ -79,7 +79,7 @@ fmt:
 
 # 主机测试，可追加测试过滤条件
 test *args:
-    cargo test {{ host }} "$@"
+    cargo test {{ host }} -p firmware-espp4-a-ui "$@"
 
 # 检查裸机及主机代码，警告视作错误
 lint:

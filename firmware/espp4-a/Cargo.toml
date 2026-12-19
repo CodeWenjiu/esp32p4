@@ -11,6 +11,7 @@ description = "SmartArduino ESPP4-A DevKit v1.1"
 
 [package.metadata.board.aliases]
 async = "example:espp4-a-async_probe"
+display = "example:espp4-a-display"
 sdio = "example:espp4-a-sdio_probe"
 aic = "example:espp4-a-aic8800_probe"
 wifi = "example:espp4-a-aic8800_boot"
@@ -23,6 +24,10 @@ bench = false
 [[example]]
 name = "espp4-a-async_probe"
 path = "examples/async_probe.rs"
+
+[[example]]
+name = "espp4-a-display"
+path = "examples/display.rs"
 
 [[example]]
 name = "espp4-a-sdio_probe"

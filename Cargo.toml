@@ -16,6 +16,7 @@ espp4-a = { path = "crates/espp4-a" }
 espp4-board = { path = "crates/board" }
 firmware-common = { path = "crates/firmware-common" }
 network = { path = "crates/network" }
+touch = { path = "crates/touch" }
 wireless = { path = "crates/wireless" }
 
 [profile.dev]

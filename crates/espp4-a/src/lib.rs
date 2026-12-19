@@ -2,6 +2,7 @@
 #![no_std]
 
 mod console;
+pub mod display;
 pub mod onboard;
 pub mod sdio;
 
@@ -77,17 +78,18 @@ impl Board {
                 },
             },
             onboard: Onboard {
+                psram: p.PSRAM,
                 display: Display {
                     dsi: p.MIPI_DSI,
                     vdma: p.VDMA_CH0,
                     reset: p.GPIO46,
+                    touch_reset: p.GPIO47,
                     backlight: p.GPIO24,
                 },
                 touch: Touch {
                     i2c: p.I2C1,
                     sda: p.GPIO49,
                     scl: p.GPIO48,
-                    reset: p.GPIO47,
                     interrupt: p.GPIO50,
                 },
                 camera: Camera {

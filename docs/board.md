@@ -73,7 +73,7 @@ let pin = parts.io.take(0);
 | `runtime` | 移交给 `runtime::run` 或 `runtime::run_with_idle_hook` | SWI2 和 TIMG0 |
 | `entropy` | `fill` 一次填充多个缓冲区，返回前关闭本次启用的熵源 | RNG 和 ADC1 |
 | `network` | 交给对应 BSP 的驱动，启动和关联按需进行 | `WirelessParts` 独占 SDHOST 和 Slot 1 接线 |
-| `onboard` | BSP 的[专用资源组](../crates/espp4-a/src/onboard.rs) | 显示、触摸、摄像头控制、音频、TF 卡引脚和 USB HS |
+| `onboard` | BSP 的[专用资源组](../crates/espp4-a/src/onboard.rs) | PSRAM、显示（含 GPIO47 的 TDDI 触摸复位 `touch_reset`，保持高电平）、触摸（I2C1，SDA49/SCL48，GPIO50 中断脚保留未配置）、摄像头控制、音频、TF 卡引脚和 USB HS |
 
 ## ESPP4-A 的 IO 与共享资源
 
@@ -87,7 +87,11 @@ let pin = parts.io.take(0);
 映射依据为[开发板介绍](https://github.com/SmartArduino/ESPP4-A/blob/1513a0f4daa1107b44c1489dde1b1c387af8c7ad/docs/02_开发板介绍.md)和[原理图](https://github.com/SmartArduino/ESPP4-A/blob/1513a0f4daa1107b44c1489dde1b1c387af8c7ad/hardware/ESP32-P4_DevKit_v1.1.pdf)。通用排针集合避开板载功能、外部 JTAG 与启动配置相关引脚。GPIO53 的唤醒用途存在资料差异，GPIO54 的复位极性和时序未确认，两者都不主动驱动。详见[无线硬件资料](wireless.md#硬件事实与来源)。
 
 - TF 卡 Slot 0 和无线 Slot 1 共用唯一的 SDHOST。`parts.onboard.sd_card.with_host(parts.network)` 将控制器交给 TF 卡，消耗同一个 `WirelessParts`，此后无法再用它构造 `WirelessHost`。
-- [板商配置](https://github.com/SmartArduino/ESPP4-A/tree/1513a0f4daa1107b44c1489dde1b1c387af8c7ad/components/espp4_a_boards/esp32_p4_devkit)中显示和触摸共用 ST7102，初始化时需协调复位。相机与显示共用 MIPI 供电。相机当前只提供控制引脚和 LP I2C，尚无 CSI 数据通路。
+- [板商配置](https://github.com/SmartArduino/ESPP4-A/blob/1513a0f4daa1107b44c1489dde1b1c387af8c7ad/components/espp4_a_boards/esp32_p4_devkit/board_devices.yaml)中显示和触摸共用 ST7102，触控使用与 ST7123 兼容的协议，参见 [Espressif ESP LCD Touch ST7123 1.0.2 说明](https://components.espressif.com/components/espressif/esp_lcd_touch_st7123/versions/1.0.2/readme)。`onboard.display.touch_reset` 接管 GPIO47（TDDI 触摸复位，显示会话期间保持高电平），`onboard.touch.into_controller()` 使用 I2C1（SDA49、SCL48），时钟 100 kHz，7 位地址 `0x55`。BSP 选用 [`touch::st7123::St7123`](../crates/touch/src/st7123.rs)，应用通过 [`touch::Controller::read()`](../crates/touch/src/lib.rs) 异步读取 `touch::Report`，无需解析芯片寄存器。触控按该组件示例定时轮询读取，不配置 GPIO50，也不依赖中断极性；坐标按面板原生 480×854 竖屏直接使用，不做镜像或交换。相机与显示共用 MIPI 供电。相机当前只提供控制引脚和 LP I2C，尚无 CSI 数据通路。
+- [显示驱动](../crates/espp4-a/src/display/mod.rs)按板商的 4.96 寸屏配置使用 480×854 RGB565 竖屏、2 × 440 Mbps、目标像素时钟 36 MHz。`Panel::new` 独占 `onboard.psram`，为两帧预留 2 × 819840 字节（128 字节对齐），不使用堆。
+  - `Panel::start` 复位并初始化面板，确认 VDMA 开始读帧后等待两次 VSYNC。第一次可能是已挂起的事件，第二次才能确认扫描仍在进行。此后才点亮背光，释放 `Display` 时先关闭背光。
+  - `Display::next_frame` 等待上次切换完成才开放后缓冲，`Frame::commit` 提交换帧。不再绘制时，可用 `Display::wait_for_commit` 单独确认最后一次切换。
+  - `Display::take_errors` 读取主机状态和桥接器欠载标志，只显式清除后者，不清除 HAL 的 VSYNC 标志。`CommitTimeout` 和 `VsyncTimeout` 都携带 `Option<ScanErrors>` 快照，见[显示验证](../README.md#验证-st7102-显示)。
 - BSP 为显示分配 `VDMA_CH0`，为 I2S 音频分配 AHB `DMA_CH0`。这两项是软件选择。`onboard` 只移交资源，构造时不会启动外设或 DMA。
 
 ## 加入另一块 P4 板
