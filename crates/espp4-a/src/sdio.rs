@@ -9,7 +9,6 @@ use embassy_futures::select::{Either, select};
 use esp_hal::{
     Async, Blocking,
     delay::Delay,
-    peripherals::SDHOST,
     sdmmc::{self, BlockingError, BusWidth, CommandFlags, ResponseLen, SdHostController, Slot},
     timer::OneShotTimer,
 };
@@ -27,7 +26,7 @@ use wireless::{
     sdio::{self as protocol, Card, Command, ProbeError},
 };
 
-use crate::WirelessPins;
+use crate::{WirelessParts, WirelessPins};
 
 #[derive(Debug)]
 pub enum Error {
@@ -67,7 +66,8 @@ fn wireless_slot<'a>(
 
 /// Use the shared SDHOST exclusively for this diagnostic. GPIO54's reset
 /// polarity is undocumented; leave it at its board-defined power-on level.
-pub fn blocking_probe(host: SDHOST<'static>, pins: WirelessPins) -> Result<Card, Error> {
+pub fn blocking_probe(parts: WirelessParts) -> Result<Card, Error> {
+    let WirelessParts { host, pins } = parts;
     let controller = SdHostController::new(host, Default::default()).map_err(Error::Configure)?;
     let mut slot = wireless_slot(&controller, pins, Default::default())?;
     slot.set_bus_low_level(BusWidth::Bit1, INIT_HZ)
@@ -108,18 +108,18 @@ pub enum Progress<'a> {
 }
 
 impl WirelessHost {
-    pub fn new(host: SDHOST<'static>, pins: WirelessPins) -> Result<Self, Error> {
-        Self::with_config(host, pins, Default::default(), Default::default())
+    pub fn new(parts: WirelessParts) -> Result<Self, Error> {
+        Self::with_config(parts, Default::default(), Default::default())
     }
 
     /// Select controller-wide clocking and Slot 1 sampling once at startup.
     /// The HAL resets SDHOST synchronously; do this before other tasks need service.
     pub fn with_config(
-        host: SDHOST<'static>,
-        pins: WirelessPins,
+        parts: WirelessParts,
         config: sdmmc::Config,
         slot_config: sdmmc::SlotConfig,
     ) -> Result<Self, Error> {
+        let WirelessParts { host, pins } = parts;
         let controller = SdHostController::new(host, config).map_err(Error::Configure)?;
         Ok(Self {
             controller,

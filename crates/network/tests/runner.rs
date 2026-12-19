@@ -1,12 +1,14 @@
 mod common;
 
 use core::{
+    future::poll_fn,
     net::Ipv4Addr,
     pin::pin,
     task::{Context, Poll, Waker},
 };
 use network::{
-    Buffers, Config, Counters, Device, Error, Exit, Instant, Ipv4Cidr, Progress, Stack, State, run,
+    Buffers, Config, Counters, Device, Error, Exit, Instant, Ipv4Cidr, Progress, Session, Stack,
+    State, run,
 };
 use smoltcp::wire::{
     ArpOperation, ArpPacket, EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress,
@@ -18,7 +20,7 @@ const PEER: EthernetAddress = EthernetAddress([2, 0, 0, 0, 0, 2]);
 const IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const PEER_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkError {
     Rx,
     Tx,
@@ -38,6 +40,9 @@ struct Mock {
     attempts: Vec<Vec<u8>>,
     idle_ms: i64,
     wait_ms: i64,
+    close: Rc<Cell<CloseLog>>,
+    close_fails: bool,
+    close_pending: bool,
 }
 
 impl Device for Mock {
@@ -70,6 +75,31 @@ impl Device for Mock {
     async fn wait_ms(&mut self, ms: u32) {
         assert_eq!(ms, 1);
         self.clock.set(self.clock.get() + self.wait_ms);
+    }
+}
+
+impl Session for Mock {
+    async fn close(self, cause: Option<&Self::Error>) -> Result<(), Self::Error> {
+        let (calls, _) = self.close.get();
+        self.close.set((calls + 1, cause.copied()));
+        if self.close_pending {
+            let mut first = true;
+            poll_fn(|cx| {
+                let pending = core::mem::replace(&mut first, false);
+                if pending {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+        }
+        if self.close_fails {
+            Err(LinkError::Tx)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -248,4 +278,71 @@ fn link_errors_end_the_session_without_retry() {
     mock.credits.push_back(Err(LinkError::Tx));
     assert_eq!(mock.send_udp().0, Exit::Link(LinkError::Tx));
     assert_eq!(mock.attempts.len(), 1);
+}
+
+type CloseLog = (u32, Option<LinkError>);
+
+fn finish<R>(
+    mock: Mock,
+    result: Result<R, Exit<LinkError>>,
+) -> (Result<R, Exit<LinkError>>, CloseLog) {
+    let log = mock.close.clone();
+    let mut task = pin!(mock.finish(result));
+    let Poll::Ready(out) = task.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("close must not suspend")
+    };
+    (out, log.get())
+}
+
+#[test]
+fn finish_maps_results_and_close_cause() {
+    let (out, log) = finish(Mock::default(), Ok(7));
+    assert_eq!((out, log), (Ok(7), (1, None)));
+    let (out, log) = finish::<()>(Mock::default(), Err(Exit::Stack(Error::InvalidFrame)));
+    assert_eq!(
+        (out, log),
+        (Err(Exit::Stack(Error::InvalidFrame)), (1, None))
+    );
+    for error in [LinkError::Rx, LinkError::Tx] {
+        let (out, log) = finish::<()>(Mock::default(), Err(Exit::Link(error)));
+        assert_eq!((out, log), (Err(Exit::Link(error)), (1, Some(error))));
+    }
+}
+
+#[test]
+fn finish_replaces_result_with_close_error() {
+    let (out, log) = finish(
+        Mock {
+            close_fails: true,
+            ..Mock::default()
+        },
+        Ok(7),
+    );
+    assert_eq!((out, log), (Err(Exit::Link(LinkError::Tx)), (1, None)));
+    let (out, log) = finish::<()>(
+        Mock {
+            close_fails: true,
+            ..Mock::default()
+        },
+        Err(Exit::Link(LinkError::Rx)),
+    );
+    assert_eq!(
+        (out, log),
+        (Err(Exit::Link(LinkError::Tx)), (1, Some(LinkError::Rx)))
+    );
+}
+
+#[test]
+fn finish_polls_close_after_one_pending() {
+    let mock = Mock {
+        close_pending: true,
+        ..Mock::default()
+    };
+    let log = mock.close.clone();
+    let mut task = pin!(mock.finish(Ok(7)));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(task.as_mut().poll(&mut cx), Poll::Pending);
+    assert_eq!(log.get(), (1, None));
+    assert_eq!(task.as_mut().poll(&mut cx), Poll::Ready(Ok(7)));
+    assert_eq!(log.get(), (1, None));
 }

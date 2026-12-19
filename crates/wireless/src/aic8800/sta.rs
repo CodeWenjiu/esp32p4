@@ -427,6 +427,17 @@ impl<T: DataTransport> Association<'_, T> {
         }))
     }
 
+    /// A lost association or a failed transport must never trigger another bus command.
+    pub async fn disconnect_after(
+        self,
+        cause: Option<&Error<T::Error>>,
+    ) -> Result<(), Error<T::Error>> {
+        match cause {
+            Some(Error::Disconnected(_) | Error::ConnectionLost(_) | Error::Transport(_)) => Ok(()),
+            _ => self.disconnect().await,
+        }
+    }
+
     /// End the local session even if the AP disconnects before the confirmation.
     pub async fn disconnect(self) -> Result<(), Error<T::Error>> {
         match self

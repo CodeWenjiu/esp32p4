@@ -1,100 +1,100 @@
 set positional-arguments
 
-profile := 'debug'
-sdio := '20'
-target_app := 'firmware'
-wireless_app := 'wifi'
-project_script := 'scripts/project.nu'
+tool := 'cargo run --quiet --release --locked -p p4 --target host-tuple --'
+host := '--locked --target host-tuple -p espp4-board -p network -p wireless -p p4'
+firmware := '--locked --workspace --exclude p4'
 
 [private]
 _default:
     @just --list
 
-# 通用应用入口：应用可写 firmware、example:名称、bin:名称，或现有短别名。
-# 例如：just app probe example:aic8800_boot --capture-ms=5000
-app *args:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} app "$@"
+# 列出板型、应用和别名
+[no-cd]
+boards *args:
+    @{{ tool }} "$0" "$@"
 
-# 编译指定应用；省略应用时编译 firmware。
+# 枚举串口；--identify 会复位指定设备
+[no-cd]
+devices *args:
+    @{{ tool }} "$0" "$@"
+
+# 更换板卡时清除本机 MAC 绑定
+[no-cd]
+unbind *args:
+    @{{ tool }} "$0" "$@"
+
+# 烧录并监视：just run espp4-a [应用]
+[no-cd]
+run *args:
+    @{{ tool }} "$0" "$@"
+
+# 烧录后退出：just flash espp4-a [应用]
+[no-cd]
+flash *args:
+    @{{ tool }} "$0" "$@"
+
+# 复位并检查设备，不烧录
+[no-cd]
+probe *args:
+    @{{ tool }} "$0" "$@"
+
+# 只监听 defmt 日志，不请求复位
+[no-cd]
+monitor *args:
+    @{{ tool }} "$0" "$@"
+
+# 复位并配网：just wifi espp4-a [SSID]
+[no-cd]
+wifi *args:
+    @{{ tool }} "$0" "$@"
+
+# 复位并测试网络：just net espp4-a [SSID] [选项]
+[no-cd]
+net *args:
+    @{{ tool }} "$0" "$@"
+
+# 复位并诊断 SDIO：just sdio espp4-a reset|timing
+[no-cd]
+sdio *args:
+    @{{ tool }} "$0" "$@"
+
+# 构建裸机工作区及示例；指定板型时只构建所选应用
+[no-cd]
 build *args:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} build "$@"
+    @if [ "$#" -eq 0 ]; then just _build; else {{ tool }} "$0" "$@"; fi
 
-# 编译所有示例
-examples:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} examples
+[private]
+_build:
+    cargo build {{ firmware }} --lib --bins --examples
 
 # 构建发布版固件、示例和主机工具
 release:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} release
+    cargo build {{ firmware }} --release --bins --examples
+    cargo build --release --locked -p p4 --target host-tuple
 
 # 格式化 Rust 源码和 justfile
 fmt:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} fmt
+    just --fmt
+    cargo fmt --all
+
+# 主机测试，可追加测试过滤条件
+test *args:
+    cargo test {{ host }} "$@"
 
 # 检查裸机及主机代码，警告视作错误
 lint:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} lint
+    cargo clippy {{ firmware }} --bins --lib --examples -- -D warnings
+    cargo clippy {{ host }} --all-targets -- -D warnings
 
-# 主机测试：全部或指定包，可追加测试过滤条件
-test *args:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} test "$@"
+# 完整本地验证；指定板型或 --elf 时只检查本地镜像
+[no-cd]
+check *args:
+    @if [ "$#" -eq 0 ]; then just _check; else {{ tool }} "$0" "$@"; fi
 
-# 完整本地验证，不访问设备、不修改源码
-check:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} check
+[private]
+_check: _format _build release test lint
 
-# 编译并检查本地镜像，不打开串口
-elf *args:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} elf "$@"
-
-# 烧录并复位，不启动监视器
-flash *args:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} flash "$@"
-
-# 烧录并监视；给定毫秒数后限时采集，可等待指定日志
-run *args:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} run "$@"
-
-# 仅读取运行中板卡的日志，使用已有 ELF，不请求复位
-monitor *args:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} monitor "$@"
-
-# 复位并校验芯片和分区，不烧录；可追加采集时长和期望日志
-probe *args:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} probe "$@"
-
-# 复位并配网；省略密码时隐藏输入。用 wireless_app=... 选择承载应用。
-wifi *args:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} wifi "$@"
-
-# 板端 HTTP 下载测速（默认 5 MiB），用 sdio=40 测试高速模式
-download *args:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} download "$@"
-
-# 板端自检：网关 ARP/Ping、DNS、HTTP、UDP/NTP，电脑只用串口
-net *args:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} net "$@"
-
-# Linux 同一局域网双向检查：ARP / Ping / UDP / TCP
-lan *args:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} lan "$@"
-
-# Linux 同一局域网吞吐基准：UDP / TCP 往返 1–30 轮
-bench *args:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} bench "$@"
-
-# 板端多轮压力自检：网关、DNS、HTTP 和 NTP 全部通过才输出 PASS
-stress *args:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} stress "$@"
-
-# 复位 P4、重启 SDIO F1 并检查 FullMAC，会中断无线连接
-reset-sdio *args:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} reset-sdio "$@"
-
-# 复位并被动扫描，验证 SDIO 大块接收：MHz、相位、模块分频，不配网
-sdio-timing *args:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} sdio-timing "$@"
-
-# 按需获取并运行独立 espflash CLI，确认芯片版本
-board-info:
-    @nu {{ quote(project_script) }} {{ quote(profile) }} {{ quote(sdio) }} {{ quote(target_app) }} {{ quote(wireless_app) }} board-info
+[private]
+_format:
+    just --fmt --check
+    cargo fmt --all -- --check

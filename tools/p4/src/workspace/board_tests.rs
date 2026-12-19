@@ -1,0 +1,418 @@
+use serde_json::{Value, json};
+
+use super::*;
+
+fn exe(name: &str, kind: &str) -> Value {
+    json!({"name": name, "kind": [kind], "crate_types": ["bin"]})
+}
+
+fn pkg(id: &str, name: &str, board: Value, targets: Vec<Value>) -> Value {
+    json!({"id": id, "name": name, "metadata": {"board": board}, "targets": targets})
+}
+
+fn ws(packages: Vec<Value>) -> Value {
+    let members: Vec<Value> = packages.iter().map(|p| p["id"].clone()).collect();
+    json!({
+        "workspace_root": "/tmp/espp4-workspace",
+        "target_directory": "/tmp/espp4-target",
+        "workspace_members": members,
+        "workspace_default_members": members.clone(),
+        "packages": packages,
+    })
+}
+
+fn parse(metadata: Value) -> miette::Result<Catalog> {
+    let json = metadata.to_string();
+    Catalog::parse(json.as_bytes())
+}
+
+fn names(catalog: &Catalog) -> Vec<&str> {
+    catalog.boards.keys().map(String::as_str).collect()
+}
+
+fn target(package_id: &str, package: &str, kind: &str, name: &str) -> Target {
+    Target {
+        package: package.to_owned(),
+        package_id: package_id.to_owned(),
+        kind: kind.to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+fn one() -> Value {
+    let mut package = pkg(
+        "w/one",
+        "firmware-one",
+        json!({"name": "one", "aliases": {"wifi": "example:one-probe"}}),
+        vec![
+            exe("firmware-one", "bin"),
+            exe("one-probe", "example"),
+            exe("probe", "example"),
+        ],
+    );
+    package["default_run"] = json!("firmware-one");
+    package
+}
+
+fn two() -> Value {
+    let mut package = pkg(
+        "w/two",
+        "firmware-two",
+        json!({"name": "two", "aliases": {"wifi": "example:two-probe"}}),
+        vec![exe("firmware-two", "bin"), exe("two-probe", "example")],
+    );
+    package["default_run"] = json!("firmware-two");
+    package
+}
+
+#[test]
+fn resolves_aliases_defaults_prefix_and_workspace_members() {
+    let catalog = parse(ws(vec![one(), two()])).unwrap();
+    assert_eq!(names(&catalog), ["one", "two"]);
+    assert!(valid_board_name("espp4-a"));
+    assert!(!valid_board_name("bad name"));
+    assert!(catalog.require_board("one").is_ok());
+    assert!(catalog.require_board("missing").is_err());
+    assert_eq!(
+        catalog.resolve("one", "wifi").unwrap(),
+        &target("w/one", "firmware-one", "example", "one-probe")
+    );
+    assert_eq!(catalog.resolve("two", "wifi").unwrap().name, "two-probe");
+    assert_eq!(
+        catalog.resolve("two", "example:probe").unwrap().name,
+        "two-probe"
+    );
+    assert_eq!(
+        catalog.resolve("one", "firmware").unwrap(),
+        &target("w/one", "firmware-one", "bin", "firmware-one")
+    );
+    assert_eq!(catalog.resolve("one", "probe").unwrap().name, "probe");
+    assert!(catalog.resolve("one", "example:two-probe").is_err());
+    assert!(catalog.resolve("missing", "firmware").is_err());
+
+    let mut stale = one();
+    stale["metadata"]["board"]["aliases"]["wifi"] = json!("example:two-probe");
+    assert!(parse(ws(vec![stale, two()])).is_err());
+
+    let mut restricted = ws(vec![one(), two()]);
+    restricted["workspace_default_members"] = json!(["w/one"]);
+    assert_eq!(names(&parse(restricted).unwrap()), ["one", "two"]);
+
+    let plain = ws(vec![
+        one(),
+        json!({"id": "w/plain", "name": "plain", "metadata": {}, "targets": []}),
+    ]);
+    assert_eq!(names(&parse(plain).unwrap()), ["one"]);
+
+    let mut filtered = ws(vec![one(), two()]);
+    filtered["workspace_members"] = json!(["w/one"]);
+    assert_eq!(names(&parse(filtered).unwrap()), ["one"]);
+
+    let mut nonmember = ws(vec![one(), two()]);
+    nonmember["workspace_members"] = json!(["w/one"]);
+    nonmember["packages"][1]["metadata"]["board"]["name"] = json!("bad name");
+    assert_eq!(names(&parse(nonmember).unwrap()), ["one"]);
+}
+
+#[test]
+fn supports_explicit_defaults_no_default_and_visible_subset() {
+    let explicit = pkg(
+        "w/explicit",
+        "firmware-explicit",
+        json!({
+            "name": "explicit",
+            "default": "example:special",
+            "aliases": {"main": "bin:fw-explicit"},
+        }),
+        vec![exe("fw-explicit", "bin"), exe("special", "example")],
+    );
+    let catalog = parse(ws(vec![explicit])).unwrap();
+    assert_eq!(
+        catalog.resolve("explicit", "firmware").unwrap(),
+        &target("w/explicit", "firmware-explicit", "example", "special")
+    );
+    assert_eq!(catalog.resolve("explicit", "main").unwrap().kind, "bin");
+
+    let none = pkg(
+        "w/none",
+        "firmware-none",
+        json!({"name": "none", "aliases": {"probe": "example:none-probe"}}),
+        vec![exe("firmware-none", "bin"), exe("none-probe", "example")],
+    );
+    let catalog = parse(ws(vec![none])).unwrap();
+    assert_eq!(catalog.resolve("none", "probe").unwrap().name, "none-probe");
+    assert!(catalog.resolve("none", "firmware").is_err());
+
+    let bad = pkg(
+        "w/bad",
+        "firmware-bad",
+        json!({"name": "bad", "default": "example:missing"}),
+        vec![exe("firmware-bad", "bin")],
+    );
+    let bad_subset = pkg(
+        "w/bad2",
+        "firmware-bad2",
+        json!({"name": "bad2", "targets": ["example:missing"]}),
+        vec![exe("firmware-bad2", "bin")],
+    );
+    assert!(parse(ws(vec![bad])).is_err());
+    assert!(parse(ws(vec![bad_subset])).is_err());
+
+    let subset = pkg(
+        "w/subset",
+        "firmware-subset",
+        json!({
+            "name": "subset",
+            "default": "example:subset-probe",
+            "aliases": {"probe": "example:subset-probe"},
+            "targets": ["example:subset-probe", "example:subset-extra"],
+        }),
+        vec![
+            exe("firmware-subset", "bin"),
+            exe("subset-probe", "example"),
+            exe("subset-extra", "example"),
+            exe("subset-hidden", "example"),
+        ],
+    );
+    let catalog = parse(ws(vec![subset.clone()])).unwrap();
+    assert_eq!(
+        catalog.resolve("subset", "probe").unwrap().name,
+        "subset-probe"
+    );
+    assert_eq!(
+        catalog.resolve("subset", "firmware").unwrap().name,
+        "subset-probe"
+    );
+    assert!(catalog.resolve("subset", "example:subset-hidden").is_err());
+    assert!(catalog.resolve("subset", "bin:firmware-subset").is_err());
+
+    let mut narrowed = subset.clone();
+    narrowed["metadata"]["board"]["targets"] = json!(["example:subset-extra"]);
+    assert!(parse(ws(vec![narrowed])).is_err());
+    let mut empty = subset;
+    empty["metadata"]["board"]["targets"] = json!([]);
+    assert!(parse(ws(vec![empty])).is_err());
+}
+
+#[test]
+fn supports_multiple_declarations_and_merged_packages() {
+    let dual = pkg(
+        "w/dual",
+        "firmware-dual",
+        json!([
+            {
+                "name": "dual-a",
+                "default": "example:dual-a",
+                "aliases": {"probe": "example:dual-a"},
+                "targets": ["example:dual-a", "example:dual-shared"],
+            },
+            {
+                "name": "dual-b",
+                "default": "example:dual-b",
+                "aliases": {"probe": "example:dual-b"},
+                "targets": ["example:dual-b", "example:dual-shared"],
+            },
+        ]),
+        vec![
+            exe("firmware-dual", "bin"),
+            exe("dual-a", "example"),
+            exe("dual-b", "example"),
+            exe("dual-shared", "example"),
+        ],
+    );
+    let catalog = parse(ws(vec![dual])).unwrap();
+    assert_eq!(names(&catalog), ["dual-a", "dual-b"]);
+    assert_eq!(catalog.resolve("dual-a", "probe").unwrap().name, "dual-a");
+    assert_eq!(
+        catalog.resolve("dual-b", "probe").unwrap().package,
+        "firmware-dual"
+    );
+    assert_eq!(
+        catalog
+            .resolve("dual-a", "example:dual-shared")
+            .unwrap()
+            .package,
+        "firmware-dual"
+    );
+    assert_eq!(
+        catalog
+            .resolve("dual-b", "example:dual-shared")
+            .unwrap()
+            .name,
+        "dual-shared"
+    );
+    assert!(catalog.resolve("dual-a", "example:dual-b").is_err());
+
+    let ma = pkg(
+        "w/ma",
+        "firmware-ma",
+        json!({
+            "name": "merged",
+            "default": "bin:firmware-ma",
+            "aliases": {"alpha": "example:ma-probe"},
+        }),
+        vec![exe("firmware-ma", "bin"), exe("ma-probe", "example")],
+    );
+    let mb = pkg(
+        "w/mb",
+        "firmware-mb",
+        json!({
+            "name": "merged",
+            "aliases": {"beta": "example:mb-probe"},
+        }),
+        vec![exe("firmware-mb", "bin"), exe("mb-probe", "example")],
+    );
+    let catalog = parse(ws(vec![ma.clone(), mb.clone()])).unwrap();
+    assert_eq!(
+        catalog.resolve("merged", "alpha").unwrap(),
+        &target("w/ma", "firmware-ma", "example", "ma-probe")
+    );
+    assert_eq!(
+        catalog.resolve("merged", "beta").unwrap().package,
+        "firmware-mb"
+    );
+    assert_eq!(
+        catalog.resolve("merged", "firmware").unwrap().selector(),
+        "bin:firmware-ma"
+    );
+
+    let mut conflict_a = ma;
+    let mut conflict_b = mb;
+    conflict_a["metadata"]["board"]["description"] = json!("A");
+    conflict_b["metadata"]["board"]["description"] = json!("B");
+    assert!(parse(ws(vec![conflict_a, conflict_b])).is_err());
+}
+
+#[test]
+fn rejects_duplicate_defaults_aliases_packages_and_targets() {
+    let da1 = pkg(
+        "w/da",
+        "firmware-da",
+        json!({"name": "dupd", "default": "bin:firmware-da"}),
+        vec![exe("firmware-da", "bin")],
+    );
+    let da2 = pkg(
+        "w/db",
+        "firmware-db",
+        json!({"name": "dupd", "default": "bin:firmware-db"}),
+        vec![exe("firmware-db", "bin")],
+    );
+    let mut daf = pkg(
+        "w/df",
+        "firmware-df",
+        json!({"name": "dupd"}),
+        vec![exe("firmware-df", "bin")],
+    );
+    daf["default_run"] = json!("firmware-df");
+    assert!(parse(ws(vec![da1.clone(), da2])).is_err());
+    assert!(parse(ws(vec![da1, daf])).is_err());
+
+    let aa = pkg(
+        "w/aa",
+        "firmware-aa",
+        json!({"name": "dupa", "aliases": {"probe": "example:aa"}}),
+        vec![exe("aa", "example")],
+    );
+    let ab = pkg(
+        "w/ab",
+        "firmware-ab",
+        json!({"name": "dupa", "aliases": {"probe": "example:ab"}}),
+        vec![exe("ab", "example")],
+    );
+    assert!(parse(ws(vec![aa.clone(), ab])).is_err());
+    for reserved in ["firmware", "bin:x"] {
+        let mut aliases = aa["metadata"]["board"]["aliases"].clone();
+        aliases[reserved] = json!("example:aa");
+        let mut bad = aa.clone();
+        bad["metadata"]["board"]["aliases"] = aliases;
+        assert!(parse(ws(vec![bad])).is_err());
+    }
+    let mut reserved_valid = aa.clone();
+    reserved_valid["metadata"]["board"]["aliases"] = json!({"firmware": "example:aa"});
+    assert!(parse(ws(vec![reserved_valid])).is_err());
+
+    let rep = pkg(
+        "w/rep",
+        "firmware-rep",
+        json!([{"name": "rep"}, {"name": "rep"}]),
+        vec![exe("firmware-rep", "bin")],
+    );
+    assert!(parse(ws(vec![rep])).is_err());
+
+    let ca = pkg(
+        "w/ca",
+        "firmware-ca",
+        json!({"name": "ca"}),
+        vec![exe("firmware-ca", "bin"), exe("clash", "example")],
+    );
+    let cb = pkg(
+        "w/cb",
+        "firmware-cb",
+        json!({"name": "cb"}),
+        vec![exe("firmware-cb", "bin"), exe("clash", "example")],
+    );
+    assert!(parse(ws(vec![ca, cb])).is_err());
+}
+
+#[test]
+fn accepts_real_cargo_metadata_null_and_lists_boards() {
+    let mut one = one();
+    one["manifest_path"] = json!("/tmp/Cargo.toml");
+    one["targets"][0]["src_path"] = json!("/tmp/src/main.rs");
+    one["targets"][0]["doc"] = json!(true);
+    let mut null_metadata = two();
+    null_metadata["metadata"] = Value::Null;
+    let mut missing_metadata = two();
+    missing_metadata.as_object_mut().unwrap().remove("metadata");
+    let mut null_board = two();
+    null_board["metadata"]["board"] = Value::Null;
+    let mut ignored_target = pkg(
+        "w/tool",
+        "tool",
+        json!({"name": "tool"}),
+        vec![json!({
+            "name": "build-script-build",
+            "kind": ["custom-build"],
+            "crate_types": ["bin"],
+        })],
+    );
+    ignored_target["metadata"] = Value::Null;
+    let catalog = parse(ws(vec![
+        one,
+        null_metadata,
+        missing_metadata,
+        null_board,
+        ignored_target,
+    ]))
+    .unwrap();
+    assert_eq!(names(&catalog), ["one"]);
+    assert_eq!(catalog.root, PathBuf::from("/tmp/espp4-workspace"));
+    let text = catalog.list();
+    for expected in [
+        "one",
+        "firmware-one",
+        "bin:firmware-one",
+        "example:one-probe",
+        "wifi=example:one-probe",
+        "default: bin:firmware-one",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+
+    assert!(Catalog::parse(b"not json").is_err());
+    assert!(parse(ws(vec![])).is_ok());
+    let empty = pkg(
+        "w/empty",
+        "firmware-empty",
+        json!([]),
+        vec![exe("firmware-empty", "bin")],
+    );
+    assert!(parse(ws(vec![empty])).is_err());
+    let invalid = pkg(
+        "w/invalid",
+        "firmware-invalid",
+        json!({"name": "bad name"}),
+        vec![exe("firmware-invalid", "bin")],
+    );
+    assert!(parse(ws(vec![invalid])).is_err());
+}

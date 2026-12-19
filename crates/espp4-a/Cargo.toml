@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+espp4-board.workspace = true
 wireless.workspace = true
 esp-hal = { workspace = true, features = ["unstable"] }
 esp-log = { version = "0.1", default-features = false, features = ["defmt"] }

@@ -2,10 +2,7 @@
 target = "riscv32imafc-unknown-none-elf"
 
 [target.riscv32imafc-unknown-none-elf]
-runner = ["cargo", "p4flash", "flash"]
-
-[alias]
-p4flash = ["run", "--release", "--locked", "-p", "p4flash", "--target", "host-tuple", "--"]
+runner = ["just", "check", "--elf"]
 
 [env]
 DEFMT_LOG = "info"

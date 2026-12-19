@@ -1,0 +1,51 @@
+[package]
+name = "firmware-espp4-a"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+default-run = "firmware-espp4-a"
+
+[package.metadata.board]
+name = "espp4-a"
+description = "SmartArduino ESPP4-A DevKit v1.1"
+
+[package.metadata.board.aliases]
+async = "example:espp4-a-async_probe"
+sdio = "example:espp4-a-sdio_probe"
+aic = "example:espp4-a-aic8800_probe"
+wifi = "example:espp4-a-aic8800_boot"
+
+[[bin]]
+name = "firmware-espp4-a"
+test = false
+bench = false
+
+[[example]]
+name = "espp4-a-async_probe"
+path = "examples/async_probe.rs"
+
+[[example]]
+name = "espp4-a-sdio_probe"
+path = "examples/sdio_probe.rs"
+
+[[example]]
+name = "espp4-a-aic8800_probe"
+path = "examples/aic8800_probe.rs"
+
+[[example]]
+name = "espp4-a-aic8800_boot"
+path = "examples/aic8800_boot.rs"
+
+[dependencies]
+esp-hal = { workspace = true, features = ["defmt"] }
+espp4-a.workspace = true
+espp4-board.workspace = true
+firmware-common.workspace = true
+
+[dev-dependencies]
+defmt.workspace = true
+embassy-executor.workspace = true
+network.workspace = true
+static_cell = "2"
+wireless.workspace = true
+zeroize = { version = "1.8", default-features = false }

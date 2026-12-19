@@ -9,7 +9,7 @@ mod port;
 mod runner;
 
 pub use client::{IoError, Network, TcpListener, TcpStream, UdpSocket};
-pub use runner::{Counters, Device, Exit, Progress, run, run_with};
+pub use runner::{Counters, Device, Exit, Progress, Session, run, run_with};
 
 use core::net::Ipv4Addr;
 use port::{Output, Port};

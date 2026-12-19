@@ -1,4 +1,5 @@
 /.direnv/
 /target/
+/.p4flash/
 
 /result

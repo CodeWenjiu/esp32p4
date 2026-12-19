@@ -20,6 +20,7 @@
         targets = [ "riscv32imafc-unknown-none-elf" ];
         extensions = [ "rustfmt" "clippy" "rust-analyzer" ];
       };
+
       # Only fetch the D80N U02C set, not the entire linux-firmware tree.
       aicFirmware = let
         rev = "9aaaf33adb15bf379f002eaf748fefc5cb67ef61";
@@ -38,7 +39,7 @@
     in {
       packages.${system}.aic8800-firmware = aicFirmware;
       devShells.${system}.default = pkgs.mkShell {
-        packages = [ rust pkgs.just pkgs.nushell ];
+        packages = [ rust pkgs.just ];
         AIC8800_FIRMWARE_DIR = aicFirmware;
       };
     };

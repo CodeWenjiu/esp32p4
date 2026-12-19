@@ -1962,3 +1962,33 @@ fn wpa2_group_rekey_install_failure_closes_session_without_g2() {
     );
     assert_eq!(state.borrow().data_frames.len(), 2);
 }
+
+#[test]
+fn disconnect_after_skips_bus_for_lost_or_failed_links() {
+    let cases: [(Option<Error<()>>, usize); 8] = [
+        (None, 1),
+        (Some(Error::Frame(FrameError::InvalidLength(64))), 1),
+        (Some(Error::Timeout(0x1800)), 1),
+        (Some(Error::Rejected(0x1803, 1)), 1),
+        (Some(Error::InvalidReply(0x1800, 0)), 1),
+        (Some(Error::Disconnected(8)), 0),
+        (Some(Error::ConnectionLost(VIF)), 0),
+        (Some(Error::Transport(())), 0),
+    ];
+
+    for (cause, expected) in cases {
+        let state = open_state();
+        let mut radio = boot_radio(&state);
+        let assoc = connect_open(&mut radio);
+        let before = state.borrow().requests.len();
+
+        assert_eq!(
+            ready_now(assoc.disconnect_after(cause.as_ref())),
+            Ok(()),
+            "cause={cause:?}"
+        );
+        let state = state.borrow();
+        assert_eq!(state.requests.len() - before, expected, "cause={cause:?}");
+        assert_eq!(state.disconnects, expected, "cause={cause:?}");
+    }
+}

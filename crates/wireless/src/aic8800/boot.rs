@@ -23,7 +23,7 @@ pub enum ImageError {
 }
 
 /// Embed and verify the pinned U02C release. Expansion at the call site keeps
-/// the firmware directory optional for other users of `wireless` (e.g. p4flash).
+/// the firmware directory optional for other users of `wireless` (e.g. `p4`).
 /// The single-component form returns unverified bytes for transport tests.
 #[macro_export]
 macro_rules! include_u02c {

@@ -2,83 +2,142 @@
 #![no_std]
 
 mod console;
+pub mod onboard;
 pub mod sdio;
 
 use esp_hal::{
-    gpio::{Input, InputConfig, Pull},
-    peripherals::{
-        ADC1, FROM_CPU_INTR2, GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO35, GPIO54,
-        Peripherals, RNG, SDHOST, TIMG0,
-    },
+    gpio::{AnyPin, Input, InputConfig, Level, Pull},
+    peripherals::{GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO54, Peripherals, SDHOST},
 };
+use espp4_board::{
+    Header, Parts,
+    p4::{DebugRx, Entropy, GpioLed, RuntimeParts},
+};
+use onboard::{Audio, Camera, Display, Onboard, SdCardPins, Touch};
 
-pub struct Board {
-    pub boot: BootButton,
-    pub debug_rx: esp_hal::uart::UartRx<'static, esp_hal::Blocking>,
-    pub timg0: TIMG0<'static>,
-    pub from_cpu_intr2: FROM_CPU_INTR2<'static>,
-    pub wireless: WirelessPins,
-    pub rng: RNG<'static>,
-    pub adc1: ADC1<'static>,
-    pub sdhost: SDHOST<'static>,
+pub use espp4_board::p4::GpioButton as BootButton;
+
+pub struct Board(Parts<Self>);
+
+impl espp4_board::Board for Board {
+    type Button = BootButton;
+    type Indicator = GpioLed;
+    type Console = DebugRx;
+    type Io = Header<AnyPin<'static>, 12>;
+    type Network = WirelessParts;
+    type Onboard = Onboard;
+    type Runtime = RuntimeParts;
+    type Entropy = Entropy;
+
+    fn into_parts(self) -> Parts<Self> {
+        self.0
+    }
 }
 
 impl Board {
-    /// Installs the UART-DEBUG console and configures BOOT, leaving SDHOST idle.
+    /// Only UART-DEBUG and BOOT are configured here. All other tokens stay idle.
     pub fn new(p: Peripherals) -> Self {
         let debug_rx = console::init(p.UART0, p.GPIO37, p.GPIO38);
-
-        Self {
-            boot: BootButton::new(p.GPIO35),
+        let boot = Input::new(p.GPIO35, InputConfig::default().with_pull(Pull::Up));
+        Self(Parts {
+            boot: BootButton::new(boot, Level::Low),
+            // LED1 is wired to the 3.3 V rail.
+            led: None,
             debug_rx,
-            timg0: p.TIMG0,
-            from_cpu_intr2: p.FROM_CPU_INTR2,
-            sdhost: p.SDHOST,
-            rng: p.RNG,
-            adc1: p.ADC1,
-            wireless: WirelessPins {
-                clk: p.GPIO18,
-                cmd: p.GPIO19,
-                d0: p.GPIO14,
-                d1: p.GPIO15,
-                d2: p.GPIO16,
-                d3: p.GPIO17,
-                reset: p.GPIO54,
+            runtime: RuntimeParts {
+                from_cpu_intr2: p.FROM_CPU_INTR2,
+                timg0: p.TIMG0,
             },
-        }
+            entropy: Entropy::new(p.RNG, p.ADC1),
+            // Logical order is part of the BSP API. See docs/board.md for JP2 positions.
+            io: Header::new([
+                p.GPIO0.into(),
+                p.GPIO1.into(),
+                p.GPIO6.into(),
+                p.GPIO7.into(),
+                p.GPIO8.into(),
+                p.GPIO12.into(),
+                p.GPIO13.into(),
+                p.GPIO20.into(),
+                p.GPIO22.into(),
+                p.GPIO23.into(),
+                p.GPIO51.into(),
+                p.GPIO52.into(),
+            ]),
+            network: WirelessParts {
+                host: p.SDHOST,
+                pins: WirelessPins {
+                    clk: p.GPIO18,
+                    cmd: p.GPIO19,
+                    d0: p.GPIO14,
+                    d1: p.GPIO15,
+                    d2: p.GPIO16,
+                    d3: p.GPIO17,
+                    _reset: p.GPIO54,
+                },
+            },
+            onboard: Onboard {
+                display: Display {
+                    dsi: p.MIPI_DSI,
+                    vdma: p.VDMA_CH0,
+                    reset: p.GPIO46,
+                    backlight: p.GPIO24,
+                },
+                touch: Touch {
+                    i2c: p.I2C1,
+                    sda: p.GPIO49,
+                    scl: p.GPIO48,
+                    reset: p.GPIO47,
+                    interrupt: p.GPIO50,
+                },
+                camera: Camera {
+                    i2c: p.LP_I2C0,
+                    sda: p.GPIO9,
+                    scl: p.GPIO10,
+                    reset: p.GPIO11,
+                    mclk: p.GPIO21,
+                },
+                audio: Audio {
+                    i2c: p.I2C0,
+                    sda: p.GPIO28,
+                    scl: p.GPIO25,
+                    i2s: p.I2S0,
+                    dma: p.DMA_CH0,
+                    mclk: p.GPIO26,
+                    bclk: p.GPIO27,
+                    lrck: p.GPIO30,
+                    dout: p.GPIO31,
+                    din: p.GPIO29,
+                },
+                sd_card: SdCardPins {
+                    power: p.GPIO4,
+                    clk: p.GPIO43,
+                    cmd: p.GPIO44,
+                    d0: p.GPIO39,
+                    d1: p.GPIO40,
+                    d2: p.GPIO41,
+                    d3: p.GPIO42,
+                    detect: p.GPIO45,
+                },
+                usb_hs: p.USB_HS,
+            },
+        })
     }
 }
 
-pub struct BootButton(Input<'static>);
-
-impl BootButton {
-    fn new(pin: GPIO35<'static>) -> Self {
-        Self(Input::new(pin, InputConfig::default().with_pull(Pull::Up)))
-    }
-
-    pub fn is_pressed(&self) -> bool {
-        self.0.is_low()
-    }
-
-    /// Waits for the raw pressed level, without debouncing.
-    pub async fn wait_for_press(&mut self) {
-        self.0.wait_for_low().await;
-    }
-
-    /// Waits for the raw released level, without debouncing.
-    pub async fn wait_for_release(&mut self) {
-        self.0.wait_for_high().await;
-    }
+/// Slot 1 and the only controller shared with the TF card on Slot 0.
+pub struct WirelessParts {
+    host: SDHOST<'static>,
+    pins: WirelessPins,
 }
 
-/// SDMMC slot 1 is wired inside the module. Keep reset and SDIO untouched
-/// until a driver takes ownership; the removable card uses slot 0.
-pub struct WirelessPins {
-    pub clk: GPIO18<'static>,
-    pub cmd: GPIO19<'static>,
-    pub d0: GPIO14<'static>,
-    pub d1: GPIO15<'static>,
-    pub d2: GPIO16<'static>,
-    pub d3: GPIO17<'static>,
-    pub reset: GPIO54<'static>,
+struct WirelessPins {
+    clk: GPIO18<'static>,
+    cmd: GPIO19<'static>,
+    d0: GPIO14<'static>,
+    d1: GPIO15<'static>,
+    d2: GPIO16<'static>,
+    d3: GPIO17<'static>,
+    // The polarity and timing have not been confirmed. Never drive this pin.
+    _reset: GPIO54<'static>,
 }

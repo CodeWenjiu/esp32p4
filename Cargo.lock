@@ -1683,10 +1683,18 @@ dependencies = [
  "embedded-io 0.7.1",
  "esp-hal",
  "esp-log",
+ "espp4-board",
  "sdio",
  "static_cell",
  "wireless",
  "zeroize",
+]
+
+[[package]]
+name = "espp4-board"
+version = "0.1.0"
+dependencies = [
+ "esp-hal",
 ]
 
 [[package]]
@@ -1708,16 +1716,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
-name = "firmware"
+name = "firmware-common"
+version = "0.1.0"
+dependencies = [
+ "defmt 1.2.0",
+ "esp-bootloader-esp-idf",
+ "esp-hal",
+ "espp4-board",
+ "network",
+ "p4-runtime",
+]
+
+[[package]]
+name = "firmware-espp4-a"
 version = "0.1.0"
 dependencies = [
  "defmt 1.2.0",
  "embassy-executor",
- "esp-bootloader-esp-idf",
  "esp-hal",
  "espp4-a",
+ "espp4-board",
+ "firmware-common",
  "network",
- "p4-runtime",
  "static_cell",
  "wireless",
  "zeroize",
@@ -2574,16 +2594,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87951d615e539b79093477ecd12fd25e8870d41a7f842dfb76bbda747f971117"
 
 [[package]]
-name = "p4-runtime"
-version = "0.1.0"
-dependencies = [
- "embassy-executor",
- "esp-hal",
- "static_cell",
-]
-
-[[package]]
-name = "p4flash"
+name = "p4"
 version = "0.1.0"
 dependencies = [
  "clap",
@@ -2592,10 +2603,23 @@ dependencies = [
  "md-5 0.11.0",
  "miette",
  "pbkdf2",
+ "serde",
+ "serde_json",
  "serialport",
  "sha1",
+ "toml",
  "wireless",
  "zeroize",
+]
+
+[[package]]
+name = "p4-runtime"
+version = "0.1.0"
+dependencies = [
+ "embassy-executor",
+ "esp-hal",
+ "espp4-board",
+ "static_cell",
 ]
 
 [[package]]

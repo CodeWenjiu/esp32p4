@@ -19,6 +19,27 @@ pub trait Device {
     fn wait_ms(&mut self, ms: u32) -> impl Future<Output = ()>;
 }
 
+/// An owned link with an asynchronous shutdown policy. Discard it on cancellation.
+pub trait Session: Device + Sized {
+    /// Only the adapter knows whether a link error still permits device I/O.
+    fn close(self, cause: Option<&Self::Error>) -> impl Future<Output = Result<(), Self::Error>>;
+
+    /// Preserve the runner's result unless shutdown itself failed.
+    fn finish<R>(
+        self,
+        result: Result<R, Exit<Self::Error>>,
+    ) -> impl Future<Output = Result<R, Exit<Self::Error>>> {
+        async move {
+            let cause = match &result {
+                Err(Exit::Link(error)) => Some(error),
+                _ => None,
+            };
+            self.close(cause).await.map_err(Exit::Link)?;
+            result
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Exit<E> {
     Link(E),

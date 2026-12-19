@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["firmware", "crates/*", "tools/*"]
-default-members = ["firmware"]
+members = ["firmware/*", "crates/*", "tools/*"]
+default-members = ["firmware/*"]
 
 [workspace.package]
 edition = "2024"
@@ -13,19 +13,22 @@ defmt = "1"
 embassy-executor = "0.10"
 esp-hal = { version = "1.3", features = ["esp32p4"] }
 espp4-a = { path = "crates/espp4-a" }
+espp4-board = { path = "crates/board" }
+firmware-common = { path = "crates/firmware-common" }
+network = { path = "crates/network" }
 wireless = { path = "crates/wireless" }
 
 [profile.dev]
 opt-level = 2
 
-[profile.dev.package.p4flash]
+[profile.dev.package.p4]
 opt-level = 0
 debug = 0
 
 [profile.release]
 debug = 1
 
-[profile.release.package.p4flash]
+[profile.release.package.p4]
 debug = 0
 strip = true
 opt-level = "s"
