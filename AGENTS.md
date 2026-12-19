@@ -3,9 +3,12 @@
 ## 工程边界
 
 - 固件使用 stable Rust、官方预编译目标 `riscv32imafc-unknown-none-elf` 和 `#![no_std]`，不依赖堆、ESP-IDF SDK 或 FreeRTOS。`esp-bootloader-esp-idf` 仅提供应用描述符。
-- 全仓库统一使用根 Cargo 工作区，共享 `Cargo.lock` 和 `target/`。成员为 `firmware`（默认）、`crates/*`（库）和 `tools/*`（主机工具）。除非有明确的独立发布或版本管理需求，不创建嵌套工作区。
+- 全仓库统一使用根 Cargo 工作区，共享 `Cargo.lock` 和 `target/`。成员为 `firmware/*`、`crates/*`（库）和 `tools/*`（主机工具）。除非有明确的独立发布或版本管理需求，不创建嵌套工作区。
+- 板型由工作区成员包的 `package.metadata.board` 声明，不从目录名或 `default-members` 推断。单板兼容 `[package.metadata.board]`，多板用 `[[package.metadata.board]]`；一个板型可跨多个包，一个包也可声明多个板型，同一包不能重复声明同一板型。
 - 各包显式声明依赖，不让固件依赖主机工具。不为尚未实现的功能建立空 crate、占位驱动或引入执行器。
-- `firmware/` 负责启动和应用策略。单项硬件验证写在 `firmware/examples/`，不要用 Cargo feature 切换应用行为。`esp-hal/unstable` 用于访问 SDMMC API，不要求 nightly。
+- `firmware/*` 负责启动和应用策略，通过 `package.metadata.board` 声明板型、`targets` 可见子集、`aliases` 和可选 `default`。单项硬件验证写在该包的 `examples/`，跨板逻辑放在 `crates/firmware-common/`，不要用 Cargo feature 切换板卡或应用行为。`esp-hal/unstable` 用于访问 SDMMC API，不要求 nightly。
+- 目标选择器为 `bin:<目标名>` 或 `example:<目标名>`；`targets` 缺省暴露包内全部可执行目标，显式给出时须为非空子集。`default` 缺省回落包的 `default-run`（`bin:<名称>`），否则无默认；整板最多一个默认，别名键不得重复、含 `:` 或使用保留名 `firmware`，默认和别名都必须指向对应贡献的可见目标，非空 `description` 不得冲突。
+- 解析出的目标所属包决定 cargo `-p`，多包板型无需额外选包。不同包不得贡献同名可执行目标；同包跨板复用同一 ELF 仅在接线、BSP 假设和运行行为确实兼容时才安全。元数据格式与占位 TOML 示例见 `docs/board.md`。
 - `async_probe` 在单核上验证独立 Embassy 执行器。任务调度放在 `firmware`，BSP 和协议库不依赖执行器。不要在协作式任务里直接调用阻塞式 SDIO 探测。
 - `crates/espp4-a/` 是板级支持包（BSP），负责引脚映射、外设所有权和硬件适配。`crates/wireless/` 等协议库应独立于 HAL 和具体引脚，可在主机测试。优先复用现有依赖。
 
@@ -21,11 +24,11 @@
 
 ## 硬件与安全
 
-- [SmartArduino ESPP4-A](https://github.com/SmartArduino/ESPP4-A)：16 MB Flash，BOOT 为 GPIO35，低电平有效。`UART-DEBUG` 通过 CH340X 连接 UART0（GPIO37/38，115200），用 `p4flash` 和匹配的 ELF 解码 `defmt`，不用 probe-rs。独立的 `espflash` CLI 按需通过 `nix shell nixpkgs#espflash` 获取。
+- [SmartArduino ESPP4-A](https://github.com/SmartArduino/ESPP4-A)：16 MB Flash，BOOT 为 GPIO35，低电平有效。`UART-DEBUG` 通过 CH340X 连接 UART0（GPIO37/38，115200），用 `just monitor` 和匹配的 ELF 解码 `defmt`，不用 probe-rs。独立的 `espflash` CLI 按需通过 `nix shell nixpkgs#espflash` 获取。
 - 无线芯片使用 SDMMC Slot 1（D0–D3：GPIO14–17，CLK：GPIO18，CMD：GPIO19），与 TF 卡 Slot 0 共享 SDHOST。不要让两个驱动同时独占控制器。GPIO54 的复位极性和时序未确认，不要主动驱动。
 - SDIO 枚举不等于 Wi-Fi 连接。未确认芯片和协议前，不猜测私有寄存器，不修改厂商二进制或绕过授权。禁止写入 eFuse `BLOCK_KEY5`。
-- `cargo run`（含示例）默认通过 `cargo p4flash flash` **烧录设备**，未经用户明确许可不要执行。烧录前用 `nix shell nixpkgs#espflash -c espflash board-info` 确认芯片 revision ≥ v3.0（不是板卡丝印版本），提醒备份原固件和数据。`p4flash` 只更新已部署兼容引导程序和默认分区表的板卡，不负责首次部署；默认分区布局可能与厂商不同。
-- `cargo p4flash check` 只检查本地 ELF；`probe` 会复位设备，`flash` 会更新应用，后两者均须用户明确许可。
+- `cargo run`（含示例）默认通过 `just run --elf` **烧录设备**，未经用户明确许可不要执行。烧录前用 `nix shell nixpkgs#espflash -c espflash board-info` 确认芯片 revision ≥ v3.0（不是板卡丝印版本），提醒备份原固件和数据。`p4` 只更新已部署兼容引导程序和默认分区表的板卡，不负责首次部署；默认分区布局可能与厂商不同。
+- `tools/p4` 是内部主机工具，统一通过 `just` 调用。`just check` 做全工程本地验证，`just check <板型> [应用]` 检查本地镜像；`just devices` 默认只枚举。`just probe`、`just wifi`、`just net`、`just sdio`、`just devices --identify` 会复位设备，`just flash` 和 `just run` 会更新应用，均须用户明确许可。
 
 ## 代理协作
 
@@ -39,13 +42,13 @@
 
 ```sh
 cargo fmt --all -- --check
-cargo build --workspace --exclude p4flash --locked
+cargo build --workspace --exclude p4 --locked
 cargo build --examples --locked
-cargo build --release --locked --bin firmware --examples
-cargo clippy --workspace --exclude p4flash --bins --lib --examples --locked -- -D warnings
-cargo build --release --locked -p p4flash --target host-tuple
-cargo test --locked -p wireless -p p4flash --target host-tuple
-cargo clippy --locked -p p4flash --target host-tuple --all-targets -- -D warnings
+cargo build --release --locked --bins --examples
+cargo clippy --workspace --exclude p4 --bins --lib --examples --locked -- -D warnings
+cargo build --release --locked -p p4 --target host-tuple
+cargo test --locked -p espp4-board -p network -p wireless -p p4 --target host-tuple
+cargo clippy --locked -p p4 --target host-tuple --all-targets -- -D warnings
 ```
 
 涉及其他示例或协议库时，替换相应名称。区分编译、主机测试和实板验证，不把前两者当作硬件已验证。

@@ -4,125 +4,141 @@ SmartArduino ESPP4-A DevKit v1.1，ESP32-P4，16 MB Flash。使用 stable Rust �
 
 ## 快速路径
 
-在 x86_64 Linux 上启用 Nix flakes，进入项目根目录后 `nix develop` 或 `direnv allow`。开发环境提供 Rust、`just`、Nushell 和[无线固件](docs/wireless.md#固件来源与获取)。日常入口是根目录的 [`justfile`](justfile)：
+在 x86_64 Linux 上启用 Nix flakes，进入项目根目录后 `nix develop` 或 `direnv allow`。开发环境提供 Rust、`just` 和[无线固件](docs/wireless.md#固件来源与获取)。主机工具 crate `p4` 由 `just` 直接调用；`cargo run` 的裸机 runner 使用 `just check --elf`，只检查镜像且不烧录；工程不再使用 Nu 脚本或 Nushell。
 
 ```sh
-just                   # 列出命令，不操作设备
-just build             # 编译默认固件
-just build wifi        # 只编译无线示例
-just check             # 完整本地验证
+just boards               # 列出可用板型，不操作设备
+just build espp4-a        # 编译默认固件
+just build espp4-a wifi   # 只编译无线示例
+just check espp4-a        # 构建并检查本地 ELF，不打开串口
+just check                # 完整本地验证
 ```
 
-应用选择器可以用 `firmware`、`async`、`sdio`、`aic`、`wifi`，也可写成明确的 `example:示例名` 或 `bin:二进制名`。默认使用 debug，发布版在命令前加 `profile=release`，如 `just profile=release build wifi`。应用不是一个个 recipe：`just app run example:my_probe ...`、`just target_app=example:my_probe build` 和 `just wireless_app=example:aic8800_boot net <SSID>` 都复用同一套入口。
+启用 `just` 的 shell 补全后，可用 `just <Tab>` 选择 `boards`、`devices`、`unbind`、`run`、`flash`、`probe`、`monitor`、`wifi`、`net`、`sdio`，例如 `just boards`、`just net --help`。**`just build` 和 `just check` 不带参数时面向整个工程**；带板名参数时只构建或检查所选板型/应用，如 `just build espp4-a`、`just check espp4-a wifi`。`just check --elf PATH` 可直接检查本地镜像。
 
-**`just run` 和 `just flash` 都会烧录设备**（底层为 `cargo run`，使用 `p4flash` runner）。`just run` 继续监视串口，`just flash` 复位后退出。操作设备前先完成下节检查。
+板型由工作区成员的 `package.metadata.board` 声明，和 Cargo 默认构建成员无关；[一个板型可用多个包，一个包也能为多块板提供目标](docs/board.md#板型与应用声明)。默认构建该板的主程序（`firmware`），可用[板卡清单](firmware/espp4-a/Cargo.toml)中的 `async`、`sdio`、`aic`、`wifi` 别名，或直接指定 `bin:目标名`、`example:目标名`。`example:async_probe` 与 `example:espp4-a-async_probe` 等价；默认 debug，发布版加 `--release`。
+
+**`just run` 和 `just flash` 都会烧录设备**（`just run` 烧录后继续监视，`just flash` 不监视；`just probe` 复位但不烧录）。操作设备前先完成下节检查。
 
 ## 安全前置：确认版本、备份和分区兼容
 
 **先确认芯片修订版。** [esp-hal 的 P4 支持](https://github.com/esp-rs/esp-hal/blob/esp-hal-v1.3.0/esp-metadata/devices/esp32p4/soc.toml)要求芯片 revision ≥ v3.0，开发板丝印 v1.1 不是芯片版本。数据线接 `UART-DEBUG`（CH340X），运行以下命令（会复位设备）：
 
 ```sh
-just board-info  # 按需下载并运行独立 espflash CLI
+nix shell nixpkgs#espflash -c espflash board-info
 ```
 
-芯片版本低于 v3.0 时不要强制烧录。烧录前先**备份需要保留的固件和数据**。默认流程使用 `p4flash`，仅更新已初始化开发板 `0x10000` 处的 factory 应用，不安装引导程序、不写分区表；它比对现有分区表，但不验证已有引导程序，不支持安全启动、安全下载或 Flash 加密。请确认板子使用兼容引导程序和 16 MiB 的 espflash 默认分区布局。
+芯片版本低于 v3.0 时不要强制烧录。所选板型 `espp4-a` 只是软件目标，**不等于已匹配实际物理板卡**；烧录前请自行核对板卡、芯片 revision 和串口。烧录前先**备份需要保留的固件和数据**。主机工具仅更新已初始化开发板 `0x10000` 处的 factory 应用，不安装引导程序、不写分区表；它比对现有分区表，但不验证已有引导程序，不支持安全启动、安全下载或 Flash 加密。请确认板子使用兼容引导程序和 16 MiB 的 espflash 默认分区布局。
 
-确认上述条件后，`just run` 会构建主机工具和默认固件，通过串口更新应用（默认 921600），再复位并以 115200 监视 UART0、解码 `defmt`。按下、松开 BOOT 应看到 `BOOT: pressed`、`BOOT: released`。
+确认上述条件后，`just run espp4-a` 会通过串口更新默认固件（默认 921600），再复位并以 115200 监视 UART0、解码 `defmt`。按下、松开 BOOT 应看到 `BOOT: pressed`、`BOOT: released`。传输不稳时用 `--baud 460800`（或 `ESPFLASH_BAUD=460800`）降速，编译期日志级别用 `DEFMT_LOG=debug` 调整。
 
-只有一个 USB 串口且 VID:PID 为 `1a86:7523`（CH340X）时可自动选端口；否则用 `--port` 或 `ESPFLASH_PORT=/dev/ttyUSB0` 指定。传输不稳时用 `ESPFLASH_BAUD=460800` 降速，编译期日志级别用 `DEFMT_LOG=debug` 调整。
-
-首次部署或引导程序、分区表不兼容时，需单独使用带 stub 的原版 espflash。**这可能重写引导程序和分区表**，请先确认版本并备份。以已构建的 `async_probe` 为例：
+首次部署或引导程序、分区表不兼容时，需单独使用带 stub 的原版 espflash。**这可能重写引导程序和分区表**，请先确认版本并备份。以已构建的 `async_probe` 示例（Cargo target/ELF `espp4-a-async_probe`）为例：
 
 ```sh
-nix shell nixpkgs#espflash -c espflash flash --chip esp32p4 --min-chip-rev 3.0 --flash-size 16mb --monitor --log-format defmt target/riscv32imafc-unknown-none-elf/release/examples/async_probe
+nix shell nixpkgs#espflash -c espflash flash --chip esp32p4 --min-chip-rev 3.0 --flash-size 16mb --monitor --log-format defmt target/riscv32imafc-unknown-none-elf/release/examples/espp4-a-async_probe
 ```
 
-## 应用更新工具 `p4flash`
+`board-info` 与上述独立 `espflash` 命令均不读取本机绑定；`board-info` 不属于 `just` 子命令。
 
-`just` 只负责把 recipe 名称和位置参数交给 [`scripts/project.nu`](scripts/project.nu)；Nu 脚本统一解析应用选择器、ELF 路径、默认参数和 Cargo target，不需要为每个固件应用新增 recipe。`p4flash` 先比对应用 MD5，相同则跳过写入。以下为独立操作，**不是顺序执行的脚本**：
+## 物理设备与本机绑定
+
+`just devices` 默认只列出当前 USB 串口和本机绑定，**不打开串口、不复位**，不把 USB 转串口芯片当作 P4。多块板同时接入时，先核对线缆或对比插拔前后的列表；不要让工具盲探未知串口。另有 `--port <端口>` 配合 `--identify`（复位该串口并从 ROM 查询芯片，不上传 stub）或 `--listen-ms N`（只监听启动横幅，不复位）；两者都拒绝自动扫描串口。串口可用 `--port` 或 `ESPFLASH_PORT` 指定，波特率用 `--baud`，传输方式用 `--flash-mode auto|rom|stub`。
+
+- 直接运行 `just run espp4-a`、`just flash espp4-a wifi`、`just probe espp4-a`、`just wifi espp4-a` 或 `just net espp4-a` 等设备命令即可。工具在同一次连接中检查芯片、MAC（已绑定时）、分区表以及需要时的配网镜像，通过后首次自动记录在工作区根目录下的 `.p4flash/<板型>.toml`（目录名沿用历史名称），从子目录启动也复用同一份绑定，后续通过检查时刷新其中的 USB 定位信息；仅更新定位，绑定 MAC 不会自动替换。
+- 未绑定时仅在唯一 USB 串口为 CH340X（`1a86:7523`）时自动选择；已绑定时按 USB 序列号或 USB 拓扑唯一匹配（无序列号时使用 Linux `/dev/serial/by-path`）。USB 信息只用于定位，芯片出厂 MAC 决定身份，仅 tty 编号变化无需干预。
+- 无法自动选择时，有终端则提示选择序号（无默认），无终端时须用 `--port`/`ESPFLASH_PORT` 指定，不会盲探未知串口。换插孔或转接器后无需解绑；无法唯一匹配或需覆盖时显式指定端口，检查通过后自动刷新 USB 定位信息并保留原 MAC。
+- 检查发生在复位后、同一次连接中，失配时不写 Flash、不发配网数据，显式指定端口也不跳过 MAC；大镜像可能已加载 RAM stub。`monitor` 只按端口线索监听，不验证芯片、不写绑定。独立 `espflash` 不使用此绑定。
+- 更换真正的芯片前须确认目标设备，再运行 `just unbind espp4-a` 删除本机绑定；解绑不操作设备，并保留 `.p4flash/` 目录。
+
+## 主机工具 `tools/p4`
+
+主机工具源码在 [`tools/p4/`](tools/p4/src/main.rs)，crate 名为 `p4`，不是固件依赖；`just` 直接调用该工具，也可用 `cargo build --release --locked -p p4 --target host-tuple` 单独构建。新增固件包或 bin/example 只需按[板型与应用声明](docs/board.md#板型与应用声明)填写元数据，不需要修改 `justfile` 或脚本。
+
+通用命令：
 
 ```sh
-just elf async         # 编译并核验本地镜像，不访问设备
-just run async         # 烧录并监视，Ctrl+C 退出
-just monitor async     # 仅读取串口 15 秒，不主动复位
-just flash wifi        # 烧录 aic8800_boot，不启动监视器
-just app probe example:aic8800_boot --capture-ms=5000  # 通用原始入口
-just target_app=example:my_probe build                # 构建任意 example
-just sdio-timing       # 复位，四线 40 MHz 被动扫描；相位 1、模块分频 4，无需配网
-just wifi '网络名称'   # 复位并配网，终端隐藏输入密码
-just net '网络名称'    # 复位、配网并做板端自检
-just net '网络名称' '密码'  # 直接提供密码，跳过提示
-just lan '网络名称' '' 5  # 隐藏输入密码，Linux 主机做 5 轮局域网检查
-just bench '网络名称' '' 10  # 隐藏输入密码，Linux 主机做 10 轮局域网吞吐基准
-just stress '网络名称' '' 3  # 隐藏输入密码，板端连跑 3 轮自检
-just download '网络名称'  # 板端 HTTP GET 测速；默认 20 MHz
-just sdio=40 download '网络名称'  # 同目标 40 MHz 档，固定分频 4、相位 1，四线
-just download '网络名称' '' 'http://192.168.1.10/file.bin'  # 可选局域网明文 URL
-just sdio=40 stress '网络名称'  # 显式测试四线 40 MHz；net 也支持，默认仍为 20 MHz
+just build <板型> [应用] [--release]      # 仅构建，不访问设备
+just check <板型> [应用] [--release]      # 构建并检查本地 ELF，不打开串口
+just run <板型> [应用] [--release]        # 烧录、复位并监视；可限时采集
+just flash <板型> [应用] [--release]      # 烧录、复位，不启动监视器
+just probe <板型> [应用] [--release]      # 复位并校验芯片/分区，不烧录
+just monitor <板型> [应用] [--release]    # 仅监听串口，不主动复位
+just devices [--port <端口> --identify | --listen-ms N]
+just unbind <板型>                        # 删除本机绑定，不访问设备
 ```
 
-`monitor`、`probe`、`wifi`、`net`、`lan`、`bench`、`stress`、`download`、`reset-sdio`、`sdio-timing` 不重新构建固件，须使用与板上应用匹配的 ELF 和构建配置。可选设置 `WIFI_SSID` 后直接用 `just wifi`、`just net`、`just lan`、`just bench`、`just stress` 或 `just download`。无线场景默认选择 `wifi`，如果同一场景要运行在另一个应用上，在 recipe 前覆盖全局变量，例如 `just wireless_app=example:aic8800_boot net 341`；构建和普通设备操作对应使用 `target_app=`。这些命令的第二个位置参数均为密码（底层 `p4flash probe --wifi-ssid=… --wifi-password=…`）。明文参数可能留在命令历史和进程列表中；省略密码或用 `''` 占位时仍在终端隐藏输入。不要将密码写入配置。
+`just` 的 `build/check/run/flash/monitor/probe` 子命令统一通过 `cargo build --message-format=json-render-diagnostics` 解析并定位 ELF，多包板型由元数据决定 `cargo -p`；`just build`/`just check` 不带参数时面向整个工程。`just build` 只构建；其余命令可用 `--elf PATH` 替代应用选择器并省略板型，此时不重新构建，**建议仍保留板型**，以便连接类命令按本机绑定校验 MAC（`monitor` 仅监听，不校验身份或写绑定）。`just check` 只检查本地 ELF，不接受采集选项（`just check --elf PATH` 可直接检查指定镜像）。`just monitor` 默认采集 15000 ms；`just run`、`just probe`、`just monitor` 支持 `--capture-ms N` 和 `--expect TEXT`，指定子串后命中即成功退出，超时未命中则非零退出。普通采集未指定子串时，固件报错不会自动判失败；无线诊断有额外完成标记，见[无线模块参考](docs/wireless.md)。
 
-- `check`：只检查本地 ELF，不打开串口，也不接受采集选项。
-- `probe`：连接并校验芯片、Flash 与分区表，不写 Flash，但会复位设备；默认复位后退出。
-- `flash`：写入并校验应用，随后复位；默认交互监视 UART0，`--no-monitor` 仅烧录和复位。
-- `just run`、`just probe`、`just monitor` 在应用名后接受采集时长（毫秒）和可选日志子串，例如 `just monitor async 5000 'ASYNC: heartbeat'`。也可以用 `just app <action> <selector> <p4flash参数...>` 直接传递原始参数，例如 `just app probe example:my_probe --capture-ms=5000`；这适合新应用，不需要修改 `justfile`。指定子串后命中即成功退出，超时未命中则非零退出。普通采集未指定子串时，固件报错不会自动判失败。日志写 stdout，进度写 stderr。
-- `just net <SSID> [password] [http=example.com] [ntp=time.cloudflare.com] [ms=90000]` 做板端自检，底层为 `probe --wifi-ssid … --self-check --http-host … --ntp-host … --capture-ms …`。板端经 DHCP 取得配置后检查网关解析、ICMP、两次 DNS A、HTTP HEAD（TCP 80，2xx/3xx）和 NTP（UDP 123）；主机只使用串口，收到 `SELF: PASS` 才成功。自检和下载只主动访问指定目标，不开放 42424；普通 `just wifi` 不变。见[板端自检](docs/wireless.md#板端自检实验性)。
-- `just sdio=40 net <SSID>` / `just sdio=40 stress <SSID>` 用分频 4、相位 1；板端必须达到四线 40 MHz 并报告 `SELF: PASS SDIO40`。`SELF: SDIO` 统计从关联后开始，`max_blocks` 是最大完整聚合，不保证达到 52 块。出现 CRC 后可能需要断电恢复。
-- `just stress <SSID> [password] [rounds=3] [http=example.com] [ntp=time.cloudflare.com] [ms]` 在同一关联和租约下重复自检 2–30 轮，成功轮间等待 16 秒，全部通过才输出 `SELF: PASS`。主机默认等待 `60000 × (轮数 + 1)` 毫秒，超时不取消板端任务。见[板端自检](docs/wireless.md#板端自检实验性)。
-- `just download <SSID> [password] [url=http://speed.cloudflare.com/__down?bytes=5242880] [ms=180000]` 做板端 HTTP GET 测速，底层为 `probe --wifi-ssid … --capture-ms … --download=<url>`；第三位置可替换为局域网明文 `http://` URL。`just sdio=40 download <SSID>` 追加 `--sdio-high-speed`。两档均固定四线、模块分频 4，20 MHz 档相位 0、40 MHz 档相位 1，`aic8800_boot` 示例静态预留 128 KiB TCP 接收窗口，库默认值不变。仅接受明文 HTTP GET 的状态 200、单个 `Content-Length` 且正文 1 字节至 16 MiB；不跟随重定向，不支持分块或压缩，不自动重试。板端 DNS、连接和下载共享 90 秒总时限；速率以从开始连接到正文收完（不含 DNS）的毫秒数换算为十进制 kbit/s，不是纯总线速率。见[板端 HTTP 下载](docs/wireless.md#板端-http-下载实验性)。
-- Linux 上的 `--net-check 1..30` 仍保留，由 `just lan <SSID> [password] [rounds=5] [ms=45000]` 封装调用：底层为 `probe --wifi-ssid … --capture-ms … --net-check=<rounds>`，依赖主机 `ip`/`ping`，仅局域网检查或基准模式短时开放板端 UDP/TCP 42424，仅限可信局域网。见[局域网检查](docs/wireless.md#局域网检查实验性)。
-- `just bench <SSID> [password] [rounds=10] [ms=45000]` 做局域网吞吐基准，底层为 `probe --wifi-ssid … --capture-ms … --bench=<rounds>`（1–30 轮）。板端通过 `P4B` v1 诊断配置仅在可信局域网短时开启 UDP/TCP 42424（DHCP 后最长 60 秒）；主机要求直连私有路由并核对板卡邻居 MAC，每轮收发 1024 字节 UDP/TCP 往返，TCP 跨轮复用同一连接。报告的是往返有效载荷速率（2 × 1024 字节每 RTT），不是单向吞吐或链路峰值。见[局域网吞吐基准](docs/wireless.md#局域网吞吐基准实验性)。
-- `monitor <ELF>` 必须指定 `--capture-ms`，仅在 115200 监听，不主动复位或写入；打开串口可能引起控制线跳变。
+烧录传输方式按 **factory 应用镜像大小**自动选择，不计 ELF 调试符号：小于 128 KiB 走 ROM（1 KiB 块），其余使用 espflash 的 RAM stub（16 KiB 块，压缩后更小时采用压缩）。stub 每次连接都要先上传到 RAM，并不写入 Flash；128 KiB 是经验阈值，不是实测的最优分界。`just check` 可离线预览所选传输方式；需要对比或回退时用 `--flash-mode auto|rom|stub`（或 `P4FLASH_MODE`）覆盖。`just probe` 始终走 ROM，`just monitor` 不启动下载器。
 
-`flash` 默认按 **factory 应用镜像大小** 自动选择传输方式，不计 ELF 调试符号。`just` 的应用选择和构建/烧录分发集中在 [`scripts/project.nu`](scripts/project.nu)，新增 bin 或 example 只需使用 `bin:`/`example:` 选择器，不需要增加 recipe。小于 128 KiB 走 ROM（1 KiB 块），其余使用 espflash 的 RAM stub（16 KiB 块，压缩后更小时采用压缩）。stub 每次连接都要先上传到 RAM，并不写入 Flash；128 KiB 是经验阈值，不是实测的最优分界。`just elf wifi` 可离线预览；需要对比或回退时，用 `P4FLASH_MODE=rom` 或 `P4FLASH_MODE=stub`，也可直接给 `p4flash` 传 `--flash-mode auto|rom|stub`。`probe` 始终走 ROM，`monitor` 不启动下载器。
+主机工具先比对应用 MD5，相同则跳过写入并显示 `application unchanged`。各阶段输出从工具启动起算的毫秒累计耗时，不含 Cargo 构建时间；实际写入时终端进度条显示已写块数、总块数和校验状态，重定向 stderr 时只输出分行日志。两条路径都保留分区检查、未变化跳过、写后 MD5 校验和硬件复位。stub 写入完成后发送不重启的 `FLASH_DEFL_END`；ROM 路径不发 `FLASH_END`，避免这块 P4 上 `espflash` 4.7.0 校验通过后报 `FlashEnd` 的问题（[上游修复](https://github.com/esp-rs/espflash/pull/1119)）。ROM 路径已在 ESP32-P4 v3.2 上烧录迁移前版本的 `async_probe` 和 `sdio_probe` 验证。单独 `espflash` 不读取 Cargo `[env]`；`espflash --skip-update-check list-ports` 可只检查串口枚举。
 
-各阶段输出毫秒累计耗时，从工具启动起算，不含 Cargo 构建时间。实际写入时终端进度条显示已写块数、总块数和校验状态；重定向 stderr 时只输出分行日志。镜像相同则显示 `application unchanged`，不启动进度条。两条路径都保留分区检查、未变化跳过、写后 MD5 校验和硬件复位。stub 写入完成后发送不重启的 `FLASH_DEFL_END`；ROM 路径不发 `FLASH_END`，避免这块 P4 上 `espflash` 4.7.0 校验通过后报 `FlashEnd` 的问题（[上游修复](https://github.com/esp-rs/espflash/pull/1119)）。ROM 路径已在 ESP32-P4 v3.2 上烧录 `async_probe` 和 `sdio_probe` 验证。单独 `espflash` 不读取 Cargo `[env]`；`espflash --skip-update-check list-ports` 可只检查串口枚举。
+无线操作：
+
+```sh
+just wifi espp4-a ['网络名称'] ['密码']     # 复位、配网；隐藏输入密码或使用 WIFI_SSID
+just net espp4-a ['网络名称'] ['密码']      # 复位、配网并做板端自检；也承载各诊断模式
+just net espp4-a '网络名称' --lan            # Linux 主机局域网检查，默认 5 轮
+just net espp4-a '网络名称' --bench          # Linux 主机局域网吞吐基准，默认 10 轮
+just net espp4-a '网络名称' --download [URL] # 板端 HTTP GET 测速，默认从 Cloudflare 下载 5 MiB
+just sdio espp4-a reset                      # 复位 P4 并重启 SDIO F1，会中断连接
+just sdio espp4-a timing [--mhz 40 --phase 1 --divider 4]
+```
+
+- `just wifi` 和 `just net` 的诊断模式默认使用 `wifi` 应用（`example:espp4-a-aic8800_boot`），可用 `--app 应用选择器` 或 `--elf PATH` 替换；支持 `--release` 和 `--capture-ms N`。省略 SSID 时读取 `WIFI_SSID`；省略密码时在终端隐藏输入，后续选项可直接传入。直接传入密码会留在 shell 历史和进程列表中，**不要把密码写入配置或固件**。
+- `just net` 替代旧的 `net`、`stress`、`lan`、`bench`、`download`。`--rounds N` 取 1–30，默认 1；`--http-host HOST`、`--ntp-host HOST` 控制板端自检目标（默认 `example.com`、`time.cloudflare.com`）。`--download [URL]` 省略 URL 时使用 `http://speed.cloudflare.com/__down?bytes=5242880`，也可传局域网明文 `http://` URL。`--lan`（默认 5 轮）与 `--bench`（默认 10 轮）互斥，两者都可用 `--rounds` 覆盖轮数。`--sdio 20|40`（默认 20）仅用于自检和下载，40 固定四线、模块分频 4、采样相位 1。各模式互斥；`--lan`/`--bench` 依赖 Linux 的 `ip` 和 `ping`。
+- `just sdio` 的 `reset` 和 `timing` 同样支持 `--app`、`--elf`、`--release`、`--capture-ms`。`timing` 默认 40 MHz、相位 1、分频 4，只做被动扫描，不配网；大块读取失败后可能需要整板断电，不要自动循环测试。
+- 密码、配网、计时和协议边界详见 [无线模块参考](docs/wireless.md)。串口默认自动选择；无法自动选择时用 `--port` 或 `ESPFLASH_PORT` 指定。已绑定时仍按[本机绑定](#物理设备与本机绑定)定位并校验 MAC，不能仅凭板型推断实际接线。
 
 ## 工作区与工程边界
 
-所有包共享根工作区 `Cargo.lock` 和 `target/`；`crates/*`、`tools/*` 自动收录，各包显式声明依赖。
+根工作区自动收录 `firmware/*`（默认成员）、`crates/*` 和 `tools/*`。所有包共享 `Cargo.lock` 和 `target/`，各包显式声明依赖。
 
-- `firmware/`：裸机入口、panic 处理和按键事件。`esp-bootloader-esp-idf` 仅生成兼容标准启动镜像的应用描述符，不构建或链接 ESP-IDF SDK。
-- `crates/espp4-a/`：BSP，负责引脚、外设所有权和硬件适配；`BootButton` 封装 GPIO35 低电平有效，`console` 将 GPIO37/38 的 UART0 接到 `esp-log`，无堆分配。
+- `firmware/espp4-a/`：ESPP4-A 的裸机入口（`src/main.rs`）与同名示例源码。包和主 bin 名为 `firmware-espp4-a`；示例源码保留原名，Cargo target 和 ELF 统一为 `espp4-a-<原名>`。`esp-bootloader-esp-idf` 仅生成兼容标准启动镜像的应用描述符，不构建或链接 ESP-IDF SDK。
+- [`crates/firmware-common/`](crates/firmware-common/src/lib.rs)：共享的 `firmware_common::monitor_boot`、`firmware_common::runtime`（重导出 `p4-runtime`）和 [`firmware_common::wifi::Wifi`](crates/firmware-common/src/wifi.rs)，提供 panic 处理与应用描述符，不选择具体板级 BSP。
+- [`crates/board/`](crates/board/src/lib.rs) 定义 `Board`、`Parts`、按钮、可选状态灯、调试输入与逻辑 IO。P4 实现还提供运行时资源和硬件熵源。换板步骤与 JP2 引脚表见[板级资源](docs/board.md)。
+- `crates/espp4-a/`：SmartArduino ESPP4-A 的具体 BSP，负责引脚和外设所有权；`BootButton` 封装 GPIO35 低电平有效，`console` 将 GPIO37/38 的 UART0 接到 `esp-log`，AIC8800 的 SDHOST/GPIO 通过不透明 `WirelessParts` 交给驱动。
 - `crates/wireless/`：SDIO 探测、AIC8800 固件校验与加载、Wi-Fi 关联、WPA2 和配网协议。向上提供以太网帧，不管理 IP 地址，不依赖 HAL 或执行器。
-- `crates/network/`：基于 `smoltcp` 的无堆 IPv4 协议栈，负责 DHCP、ARP、ICMP、DNS、UDP 和 TCP，提供会话级异步客户端与按需的 `Resources<TCP, UDP>` 缓冲池，不依赖具体网卡。
-- `crates/p4-runtime/`：单核 Embassy 后端，管理 SWI2、WFI 和 `TIMG0`。`firmware` 决定启动哪些任务，BSP 和协议库不依赖执行器。
-- `tools/p4flash/`：主机端更新工具，不是固件依赖；可用 `cargo build --release --locked -p p4flash --target host-tuple` 单独构建。
+- `crates/network/`：基于 `smoltcp` 的无堆 IPv4 协议栈，负责 DHCP、ARP、ICMP、DNS、UDP 和 TCP；`Device`/`Session` 是网络芯片到 IP 栈的统一边界，提供按需的 `Resources<TCP, UDP>` 缓冲池，不依赖具体网卡。
+- `crates/p4-runtime/`：单核 Embassy 后端，管理 SWI2、WFI 和 `TIMG0`。`firmware_common::runtime` 重导出它；固件入口决定启动哪些任务，BSP 和协议库不依赖执行器。
+- [`tools/p4/`](tools/p4/src/main.rs)：主机端构建、设备更新与无线诊断工具，crate 名为 `p4`，由 `just` 直接调用，不是固件依赖。
 
-**谁调用谁？** `aic8800_boot` 先用 `wireless` 建立关联，再交给 [`firmware::wifi::Wifi`](firmware/src/wifi.rs)。`Wifi::run` 通过 `network::run_with` 同时驱动设备和[异步应用](docs/wireless.md#使用-wifirun)，收发时通过 `Device` 回到 `wireless::aic8800::sta::Association`。两个协议库的生产代码互不依赖，只有 `wireless` 的集成测试依赖 `network`。
+`aic8800_boot` 用 `wireless` 建立关联，由 [`SessionAdapter`](firmware/espp4-a/examples/aic8800_boot/adapter.rs) 将其适配为 `network::Session`，再交给 [`Wifi<S>`](crates/firmware-common/src/wifi.rs)。`Wifi::run` 通过 `network::run_with` 同时驱动设备和[异步应用](docs/wireless.md#使用-wifirun)。提供以太网帧的其他网络芯片可以复用这一层。两个协议库的生产代码互不依赖。
 
-入口初始化芯片并把外设交给 BSP；`Board::new` 安装串口日志、配置 BOOT，保留共享的 `board.sdhost` 和 `board.wireless` 引脚，不初始化 SDMMC 或驱动无线复位脚：
+`firmware/espp4-a/` 的入口和 `async_probe` 直接构造 `espp4_a::Board`，入口只初始化一次芯片；BSP 安装日志、配置 BOOT，其他资源按需使用。
 
 ```rust
-use espp4_a::Board;
+use espp4_board::Board as _;
 
 let peripherals = esp_hal::init(Default::default());
-let board = Board::new(peripherals);
+let parts = espp4_a::Board::new(peripherals).into_parts();
+firmware_common::monitor_boot(parts.boot)
 ```
+
+`sdio_probe`、`aic8800_probe` 和 `aic8800_boot` 专用于 ESPP4-A，使用原板接线；其他板需提供自己的 `Board` 实现和入口，不能直接复用这些示例。
 
 ## 示例用途
 
-运行示例会**烧录设备**，须先确认芯片版本并备份。无线操作细节、限制和排查见 [无线模块参考](docs/wireless.md)。
+运行示例会**烧录设备**，须先确认芯片版本并备份。无线操作细节、限制和排查见 [无线模块参考](docs/wireless.md)。示例源码位于 `firmware/espp4-a/examples/`，文件名保留原名；Cargo target 与 ELF 统一加前缀 `espp4-a-`。短别名 `async`、`sdio`、`aic`、`wifi` 分别指向以下示例，也可写 `example:<原名>` 或 `example:<真实名>`。
 
-| 示例 | 用途与状态 |
-| --- | --- |
-| `async_probe` | 用每秒心跳和 BOOT 按键验证定时器与 GPIO 中断唤醒。原实现已在 P4 v3.2 实测，抽取运行时后待复测。 |
-| `sdio_probe` | 只读 SDIO 枚举（Slot 1、1 位 400 kHz，CMD0/5/3/7 + CMD52 F0），不切高速/四位、不加载固件、不驱动 GPIO54。独占共享 SDHOST，不可与 TF 卡驱动同时初始化。 |
-| `aic8800_probe` | 自动校验 SDIO 链路并读取 F1 状态。看到提示后按 BOOT，才配置易失传输模式并通过 FIFO 查询 ROM 标识。全程不加载无线固件。 |
-| `aic8800_boot` | 原样加载 linux-firmware U02C/D80N 四段固件，支持被动扫描、开放 AP 测试和实验性 WPA2-PSK/CCMP 配网/DHCPv4；普通应用和板端自检使用 `Wifi::run`，局域网响应器使用 `Wifi::run_raw`；不配置蓝牙、GPIO54 或 eFuse。 |
+| 示例（源码原名） | Cargo target / ELF | 用途与状态 |
+| --- | --- | --- |
+| `async_probe` | `espp4-a-async_probe` | 用每秒心跳和 BOOT 按键验证定时器与 GPIO 中断唤醒。原实现已在 P4 v3.2 实测，抽取运行时后待复测。 |
+| `sdio_probe` | `espp4-a-sdio_probe` | 只读 SDIO 枚举（Slot 1、1 位 400 kHz，CMD0/5/3/7 + CMD52 F0），不切高速/四位、不加载固件、不驱动 GPIO54。独占共享 SDHOST，不可与 TF 卡驱动同时初始化。 |
+| `aic8800_probe` | `espp4-a-aic8800_probe` | 自动校验 SDIO 链路并读取 F1 状态。看到提示后按 BOOT，才配置易失传输模式并通过 FIFO 查询 ROM 标识。全程不加载无线固件。 |
+| `aic8800_boot` | `espp4-a-aic8800_boot` | 原样加载 linux-firmware U02C/D80N 四段固件，支持被动扫描、开放 AP 测试和实验性 WPA2-PSK/CCMP 配网/DHCPv4；普通应用和板端自检使用 `Wifi::run`，局域网响应器使用 `Wifi::run_raw`；不配置蓝牙、GPIO54 或 eFuse。 |
 
-`just run` 默认运行 `firmware/src/main.rs`，选示例用 `just run <名称>`，无需切换 feature。`esp-hal/unstable` 用于访问 SDMMC 和软件中断等 API，不要求 nightly。
+`just run espp4-a` 默认运行 `firmware/espp4-a/src/main.rs`（主 bin `firmware-espp4-a`），选示例用 `just run espp4-a <选择器>`（如 `just run espp4-a async`），无需切换 feature。`cargo run` 的裸机 runner 为 `just check --elf`，只复用镜像检查，**不会烧录**。烧录仍须显式运行 `just run <板型> [应用]` 或 `just flash <板型> [应用]`。多设备场景优先使用这些带板名的命令，以校验本机绑定 MAC。`esp-hal/unstable` 用于访问 SDMMC 和软件中断等 API，不要求 nightly。
 
 ### 启动异步任务与验证唤醒
 
-`async_probe`、`aic8800_probe` 和 `aic8800_boot` 共用 [`p4-runtime`](crates/p4-runtime/src/lib.rs)。默认固件和 `sdio_probe` 仍同步运行。以 [`aic8800_probe`](firmware/examples/aic8800_probe.rs) 为例，先完成阻塞式硬件初始化，再把 SWI2 和 `TIMG0` 的所有权交给运行时：
+`async_probe`、`aic8800_probe` 和 `aic8800_boot` 共用 [`p4-runtime`](crates/p4-runtime/src/lib.rs)（由 `firmware_common::runtime` 重导出）。默认固件和 `sdio_probe` 仍同步运行。以 [`aic8800_probe`](firmware/espp4-a/examples/aic8800_probe.rs) 为例，先完成阻塞式硬件初始化，再把 SWI2 和 `TIMG0` 的所有权交给运行时：
 
 ```rust
-use firmware::runtime;
+use firmware_common::runtime;
 
-runtime::run(board.from_cpu_intr2, board.timg0, |spawner, timers| {
-    spawner.spawn(probe(host, timers, board.boot).expect("probe already spawned"));
+runtime::run(parts.runtime, |spawner, timers| {
+    spawner.spawn(probe(host, timers, parts.boot).expect("probe already spawned"));
 })
 ```
 
@@ -130,21 +146,22 @@ runtime::run(board.from_cpu_intr2, board.timg0, |spawner, timers| {
 
 [执行器](crates/p4-runtime/src/executor.rs)用低优先级 SWI2 调度就绪任务：中断处理先清请求再 `poll()`，主循环在临界区外执行 `WFI`。这样即使唤醒发生在休眠前，任务也不依赖主循环再次检查队列。任务在中断上下文运行，勿直接执行阻塞式 SDIO 探测或长计算。
 
-运行 `async_probe` 时，每秒应收到一次 `ASYNC: heartbeat`。`idle_returns` 统计两次心跳之间等待指令返回的次数，首条可能为 0，空闲时应维持较小的值，不代表功耗。长按 BOOT 不应中断心跳；按下、松开各应报告一次，GPIO 中断后用定时器等待 30 ms 再复核电平。
+运行 `async_probe`（target/ELF `espp4-a-async_probe`）时，每秒应收到一次 `ASYNC: heartbeat`。`idle_returns` 统计两次心跳之间等待指令返回的次数，首条可能为 0，空闲时应维持较小的值，不代表功耗。长按 BOOT 不应中断心跳；按下、松开各应报告一次，GPIO 中断后用定时器等待 30 ms 再复核电平。
 
 ## 本地验证
 
-`just check` 一次执行格式检查、裸机工作区及示例构建、发布构建、主机测试和两端 Clippy。也可以单独执行：
+`just check` 不带参数时一次执行格式检查、裸机构建、发布构建、主机测试和两端 Clippy；带板名参数时只检查所选板型/应用，`just check --elf PATH` 检查指定本地镜像。工程级命令如下：
 
 ```sh
-just fmt             # 格式化源码和 justfile，会修改文件
-just examples        # 构建全部示例
-just release         # 发布版固件、示例和 p4flash
-just test            # 全部主机测试
-just test wireless   # 只测指定包
-just lint            # 裸机和主机 Clippy
+just build                # 构建裸机工作区、固件及示例；单板应用用 just build espp4-a [应用]
+just release              # 发布版固件、示例和主机工具
+just fmt                  # 格式化源码，会修改文件
+just lint                 # 裸机和主机 Clippy
+just check                # 完整本地验证
+just test [过滤器...]      # 主机测试，支持 cargo test 过滤器
+cargo test --locked -p p4 --target host-tuple   # 单包主机测试示例
 ```
 
 以上只验证编译、主机测试和静态检查，不能替代实板验证；需要烧录或访问串口的步骤见上文及无线参考。下载命令的说明仅描述用法与行为，不代表性能或实板验证结论。
 
-ESP32-P4 v3.2 上已通过 `just net` 和 3 轮 `just stress`。一次 30 轮实测连续通过前 21 轮，第 22 轮 HTTP 未取得状态码；尚未验证完整 30 轮。详见[验证状态汇总](docs/wireless.md#验证状态汇总)。
+以下为旧版记录（迁移前的命令未含板名 `espp4-a`，示例 ELF 也未使用 `espp4-a-` 前缀，后续才迁移至 `p4` 命令）：ESP32-P4 v3.2 上已通过旧版 `net` 和 3 轮 `stress`。一次 30 轮实测连续通过前 21 轮，第 22 轮 HTTP 未取得状态码；尚未验证完整 30 轮。详见[无线模块参考的验证状态汇总](docs/wireless.md#验证状态汇总)。

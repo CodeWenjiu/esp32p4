@@ -1,16 +1,17 @@
 # 无线模块参考
 
-本文补充 [README](../README.md)。所有会烧录或复位设备的命令都须先确认芯片 revision ≥ v3.0、备份原固件和数据，并使用可信的 `UART-DEBUG` 串口。
+本文补充 [README](../README.md)。所有会烧录或复位设备的 `just` 命令都须先确认芯片 revision ≥ v3.0、备份原固件和数据，并使用可信的 `UART-DEBUG` 串口；见[安全前置](../README.md#安全前置确认版本备份和分区兼容)。板名只选择软件目标，不等于已匹配物理设备。
+
+通用约定：`just` 的 `build/check/run/flash/monitor/probe` 子命令通过 Cargo JSON 输出定位 ELF；默认 debug，`--release` 选发布版。`just build` 和 `just check` 不带参数时面向整个工程，带板名参数时只处理所选板型/应用。除 `build` 外的子命令可用 `--elf PATH` 替代应用选择器并省略板型（`just check --elf PATH` 同样可用），此时不重新构建；建议保留板型以便连接时校验本机绑定 MAC（`monitor` 只监听，不校验）。`just monitor` 默认采集 15000 ms；`run`、`probe`、`monitor` 支持 `--capture-ms N` 和 `--expect TEXT`，普通监视未指定 `--expect` 时固件报错不会自动判失败。`just wifi`/`just net`/`just sdio` 的 `--app`、`--elf`、`--release`、`--capture-ms` 以及串口参数 `--port`/`ESPFLASH_PORT`、`--baud`、`--flash-mode auto|rom|stub` 见下文各节。
 
 ## 硬件事实与来源
 
-- BSP 的 `WirelessPins` 保留 SDMMC Slot 1：D0–D3（GPIO14–17）、CLK（GPIO18）、CMD（GPIO19）和复位（GPIO54）；TF 卡使用 Slot 0，两者共享 SDHOST，不可同时独占。默认固件不操作无线芯片。
+- `espp4-a` BSP 将 SDMMC Slot 1 的资源封装在不透明 `WirelessParts` 中：D0–D3（GPIO14–17）、CLK（GPIO18）、CMD（GPIO19）和复位（GPIO54）；TF 卡使用 Slot 0，两者共享 SDHOST，不可同时独占。应用不直接接触这些引脚，默认固件也不操作无线芯片。
 - GPIO54 的复位极性和保持时间未确认，**不要主动驱动**。参考 [D40N 平台复位](https://github.com/OpenSiFli/SiFli-SDK/blob/538c8074d9b43bbb7e823709251beab28a7e9145/customer/peripherals/wifi/aic8800d40-n/platform/hal/plat_port.c#L316-L343)通过电源脚复位整芯片；[板商资料](https://github.com/SmartArduino/ESPP4-A/blob/1513a0f4daa1107b44c1489dde1b1c387af8c7ad/components/p4_wireless/README.md#L206-L214)未给出 GPIO54 的极性和时序。
 - [Doiting ESPP4-A 手册](https://github.com/doit-open-org/chip_specification_sheet/blob/74e7c0e8f8259ad9976b33c9b138ec8cd23f01af/ESP32_P4/ESPP4-A_User_Manual.pdf)第 9 页将引脚 70（GPIO54）标为 AIC `PWR_EN`，69（GPIO53）标为唤醒，71 是模组 `EN`。第 20 页的低有效、至少 1 ms 只针对 `EN`。该手册列的是 D40LS-N，不能代替本板 D40LN 的电气资料。[DevKit v1.1 原理图](https://github.com/SmartArduino/ESPP4-A/blob/1513a0f4daa1107b44c1489dde1b1c387af8c7ad/hardware/ESP32-P4_DevKit_v1.1.pdf)只将 IO54 引到 JP2 第 6 脚，未展示模组内电路。需板商确认本版有效电平、电压域、最短关断时间、上电到 CMD5 的延时及 SDIO 引脚在断电期间的要求。不能把 P4 复位、F1 重启或 FullMAC 管理复位当成 AIC 电源循环。
 - 不写 eFuse。无线 MAC 全零时，BSP 只读 P4 出厂 MAC 并设置本地管理位，在 `MM_ADD_IF` 时传给模组。禁止写入 `BLOCK_KEY5`。
 - [厂商无线组件](https://github.com/SmartArduino/ESPP4-A/tree/main/components/p4_wireless)依赖 ESP-IDF、FreeRTOS 和 lwIP；本项目独立实现部分 D80N 协议，不链接厂商预编译库，不从厂商主机库提取固件，也不提供 BLE。板级引脚和原理图见 [SmartArduino/ESPP4-A](https://github.com/SmartArduino/ESPP4-A)。
 - 参考 OpenSiFli 的 [`sdio_port.c`](https://github.com/OpenSiFli/SiFli-SDK/blob/HEAD/customer/peripherals/wifi/aic8800d40-n/platform/hal/sdio_port.c)、[`sdio_def.h`](https://github.com/OpenSiFli/SiFli-SDK/blob/HEAD/customer/peripherals/wifi/aic8800d40-n/lib/include/drv_api/inc/sdio_def.h)、[D80N 配置](https://github.com/OpenSiFli/SiFli-SDK/blob/d9438560da6ddd3d750e907bf7a6a7cd19cbff2f/customer/peripherals/wifi/aic8800d40-n/platform/fmac/aic_chip_desc_port.c#L108-L122)和[数据流控逻辑](https://github.com/radxa-pkg/aic8800/blob/d0b8883ce132d1d80b81ba1677a62ddf1f1d2cd9/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_sdio.c#L355-L381)：D40LN 使用 D80N 的 SDIO 初始化路径。
-
 
 ## 固件来源与获取
 
@@ -22,7 +23,7 @@ Copyright (C) 2020 AIC semiconductor. [许可](https://gitlab.com/kernel-firmwar
 
 ### Nix 与离线使用
 
-[`flake.nix`](../flake.nix) 固定上游版本和每个文件的 SHA-256。首次进入 `nix develop` 需联网获取四段固件与许可，缓存仍在时可用 `nix develop --offline`。重新进入已有开发环境以加载 `AIC8800_FIRMWARE_DIR`。单独获取资源可运行 `nix build .#aic8800-firmware`，`result` 指向 Nix store，发布时用 `cp -L result/LICENSE.aic <发布目录>/` 复制许可。
+[`flake.nix`](../flake.nix) 固定上游版本和每个文件的 SHA-256，并向开发环境提供 Rust 和 `just`；工程不再依赖 Nu 脚本或 Nushell。首次进入 `nix develop` 需联网获取四段固件与许可，缓存仍在时可用 `nix develop --offline`。重新进入已有开发环境以加载 `AIC8800_FIRMWARE_DIR`。单独获取资源可运行 `nix build .#aic8800-firmware`，`result` 指向 Nix store，发布时用 `cp -L result/LICENSE.aic <发布目录>/` 复制许可。
 
 ### 非 Nix 构建
 
@@ -30,14 +31,14 @@ Copyright (C) 2020 AIC semiconductor. [许可](https://gitlab.com/kernel-firmwar
 
 ## 枚举与身份确认
 
-在确认版本和备份后运行（均会构建、烧录并监视，可选毫秒数和期望串；只编译用 `just build sdio` 或 `just build aic`）：
+下面的 `just run` 命令会构建、烧录并监视，可追加 `--capture-ms`、`--expect` 和 `--release`。只编译用 `just build espp4-a sdio` 或 `just build espp4-a aic`；仅监听用 `just monitor espp4-a sdio`（默认 15000 ms）。示例源码保留原名，Cargo target 和 ELF 统一加 `espp4-a-` 前缀（如 `espp4-a-sdio_probe`）。
 
 ```sh
-just run sdio
-just run aic
+just run espp4-a sdio
+just run espp4-a aic
 ```
 
-单独监视时运行 `just monitor sdio` 或 `just monitor aic`，默认 15000 ms；`monitor`、`wifi`、`net`、`lan`、`bench`、`stress`、`reset-sdio` 和 `sdio-timing` 都使用已有匹配 ELF，不构建固件。串口自动选择，必要时设置 `ESPFLASH_PORT=/dev/ttyUSB0`；`just profile=release ...` 选择 release 构建。示例调用 `espp4_a::sdio::blocking_probe` 或驱动时才初始化 SDMMC，`esp-hal/unstable` 仅提供 SDMMC API。
+`just monitor`、`just wifi`、`just net` 和 `just sdio` 的 `reset`/`timing` 都使用与板上应用匹配的 ELF；默认仍会通过 `cargo build --message-format=json-render-diagnostics` 准备该 ELF，已有匹配镜像时可用 `--elf PATH` 跳过构建并省去应用选择器（建议保留板型校验 MAC）。串口自动选择，必要时用 `--port /dev/ttyUSB0` 或设置 `ESPFLASH_PORT=/dev/ttyUSB0`；`--release` 选择发布构建。示例将 `parts.network` 移交给 `espp4_a::sdio::blocking_probe` 或 `WirelessHost::new` 时才初始化 SDMMC。`esp-hal/unstable` 用于访问 SDMMC 等外设接口。
 
 ### `sdio_probe`：只读枚举
 
@@ -49,7 +50,7 @@ just run aic
 
 ### `aic8800_probe`：异步配置 Function 1、状态采样与身份查询
 
-`aic8800_probe` 和 `aic8800_boot` 通过 [`firmware::runtime::run`](../crates/p4-runtime/src/lib.rs) 启动任务，并用 `TIMG0` 的两个通道做延时和总线超时控制。先读标准 CCCR 和公共 CIS FUNCE，以 1 位 400 kHz 开始，再按卡能力尝试 4 位 400 kHz 及 10/20 MHz。`aic8800_probe`、`just sdio-timing 40` 和显式 `sdio=40` 板端自检继续测试 40 MHz；`aic8800_boot` 正常启动上限为 20 MHz，显式 F1 恢复固定 1 位 400 kHz。后两者在热启动时若卡保留了高速选择，先清除并回读确认。每档做 3 轮只读校验：F0 CMD53 字节模式按 `max_block` 分段读取 FUNCE 前 4 个数据字节，与 CMD52 结果逐字节比对。元组缺失、过短、子类型错误或 `max_block=0` 时停止；低速卡或无效速率不提频；40 MHz 需支持高速且 EHS 回读成功，首次失败即停止。保留 `F1 ready, block_size=512` 日志。
+`aic8800_probe` 和 `aic8800_boot` 通过 [`firmware_common::runtime::run`](../crates/firmware-common/src/lib.rs)（重导出 `p4-runtime`）启动任务，并用 `TIMG0` 的两个通道做延时和总线超时控制。先读标准 CCCR 和公共 CIS FUNCE，以 1 位 400 kHz 开始，再按卡能力尝试 4 位 400 kHz 及 10/20 MHz。`aic8800_probe`、`just sdio espp4-a timing --mhz 40` 和 `just net ... --sdio 40` 自检继续测试 40 MHz；`aic8800_boot` 正常启动上限为 20 MHz，显式 F1 恢复固定 1 位 400 kHz。后两者在热启动时若卡保留了高速选择，先清除并回读确认。每档做 3 轮只读校验：F0 CMD53 字节模式按 `max_block` 分段读取 FUNCE 前 4 个数据字节，与 CMD52 结果逐字节比对。元组缺失、过短、子类型错误或 `max_block=0` 时停止；低速卡或无效速率不提频；40 MHz 需支持高速且 EHS 回读成功，首次失败即停止。保留 `F1 ready, block_size=512` 日志。
 
 P4 复位不保证无线芯片复位。仅在首次 `CMD5(0)` 超时时，驱动用 CMD52 只读核对 D40LN 身份、F1 使能及就绪位和 512 字节块长，全部匹配才恢复已有会话，不假定 OCR 或 RCA。`resumed D40LN via CMD52` 表示成功。`sdio_probe` 流程不变。
 
@@ -58,13 +59,13 @@ F0 FUNCE 的 `max_block` 和速率由 F0 CIS 定义，与 F1 的 512 字节块�
 链路后 `Aic8800::read_status()` 用 3 次 CMD52 只读采样 F1 V3 寄存器：中断挂起 `0x01`、Q1 流控 `0x03`、综合中断状态 `0x04`。`data_credits` 用完整 Q1 计数扣除 2 个保留缓冲区（最低 0），不是 SDIO 块数，也不适用于控制消息；按 D80N 配置和数据流控逻辑得出。读数不代表无线固件已启动。状态采样阶段不写私有寄存器、不清中断、不访问 FIFO、不加载固件、不联网。`--expect 'AIC: V3 status'` 仍在状态行自动成功退出，不会触发后续身份查询：
 
 ```sh
-just run aic 3000 'AIC: V3 status'
+just run espp4-a aic --capture-ms 3000 --expect 'AIC: V3 status'
 ```
 
 **可选 ROM 查询**：仅当链路支持多块传输且 F1 空闲（`Q1=0`、`misc=0`、`pending & 0x11 == 0x10`）时，示例才提示按 BOOT。若已按住，先松开再按一次。`Aic8800::identify()` 重新检查状态后配置易失的 V3 传输模式，通过 FIFO 查询两个标识字。该调用消耗当前会话，不加载固件。选择固件须核对两个标识字，不能只看 CIS。为按键留出时间：
 
 ```sh
-just run aic 15000 'AIC: identity chip_word='
+just run espp4-a aic --capture-ms 15000 --expect 'AIC: identity chip_word='
 ```
 
 ## 加载固件、扫描与联网
@@ -72,9 +73,9 @@ just run aic 15000 'AIC: identity chip_word='
 ### 启动示例
 
 ```sh
-just build wifi
+just build espp4-a wifi
 # 下条命令会烧录应用；确认芯片版本、完成备份后再执行
-just run wifi 16000
+just run espp4-a wifi --capture-ms 16000
 ```
 
 冷启动时，驱动通过 CMD53 按 CINIT → PATCH → PATCH_TBL → CALIB → START 顺序将固件加载到无线芯片易失存储。每次请求都等待确认，超时即停止。
@@ -86,10 +87,12 @@ P4 复位不等于模组掉电。热恢复确认 D40LN 身份和 F1 就绪后，
 `boot=None` 表示复用运行中的 FullMAC，不表示保留原 Wi-Fi 连接；`VersionTimeout` 表示 FullMAC 未确认版本查询，异常处理见[排查速查](#排查速查)。冷启动错过日志时用匹配 ELF 仅监视并短按 BOOT 重报结果：
 
 ```sh
-just monitor wifi
+just monitor espp4-a wifi
+# 或不重新构建，直接使用匹配镜像
+just monitor espp4-a --elf target/riscv32imafc-unknown-none-elf/debug/examples/espp4-a-aic8800_boot
 ```
 
-默认 15000 ms，底层调用 `cargo p4flash monitor <匹配 ELF> --capture-ms=15000`，串口自动选择或通过 `ESPFLASH_PORT` 指定。
+`just monitor` 默认采集 15000 ms，也可用 `--capture-ms N` 调整；仅监听，不主动复位或写入，不验证芯片或写绑定，打开串口可能引起控制线跳变。选板型不等于匹配物理设备。
 
 ### 扫描与开放测试 AP
 
@@ -97,16 +100,17 @@ just monitor wifi
 
 ### WPA2-PSK/CCMP 配网（实验性）
 
-先用 `just flash wifi` 烧录 `aic8800_boot`，再运行 `just wifi '你的网络名称'`（默认 30000 ms；底层 `cargo p4flash probe <匹配 ELF> --wifi-ssid=… --capture-ms=30000` 会复位 P4、不写 Flash；默认在本机终端隐藏输入密码）：
+先用 `just flash espp4-a wifi` 烧录 `aic8800_boot`（target/ELF `espp4-a-aic8800_boot`），再运行 `just wifi espp4-a '你的网络名称'`（会复位 P4、不写 Flash；默认在本机终端隐藏输入密码）：
 
 ```sh
-just wifi '你的网络名称'
-just wifi '你的网络名称' '你的密码'
+just wifi espp4-a '你的网络名称'
+just wifi espp4-a '你的网络名称' '你的密码'
+WIFI_SSID='你的网络名称' just wifi espp4-a
 ```
 
-`just wifi`、`just net`、`just lan`、`just bench`、`just stress` 和 `just download` 均可在 SSID 后直接传入密码（底层 `--wifi-password=…`），无需交互式终端。**明文参数可能出现在 shell 历史和进程列表中**。省略密码则隐藏输入；若还需指定后续参数，用 `''` 占据密码位置。两种方式均不把密码编入固件。
+`just wifi` 与 `just net` 默认使用 `wifi` 应用（`example:espp4-a-aic8800_boot`），可用 `--app` 或 `--elf PATH` 换用其他承载应用，支持 `--release` 和 `--capture-ms N`。省略 SSID 时读取 `WIFI_SSID` 并提示隐藏输入密码。要在命令行传密码，须在板名后依次提供 SSID 和密码；省略密码后可直接传选项。**明文参数可能出现在 shell 历史和进程列表中。** 两种方式均不把密码或 PMK 编入固件。
 
-主机按 SSID（1–32 字节）和口令（8–63 字节）用 PBKDF2-HMAC-SHA1 派生 PMK。核对芯片、分区表、应用 MD5 并收到固件的配网就绪 `defmt` 帧后，才把 SSID 和 PMK 发到 UART0。**PMK 与密码同样敏感，串口没有加密，仅用于可信主机、板卡、引导程序和物理连线。** MD5 只检查镜像一致性，不能认证设备；凭据不写入 Flash，复位后需重新配网。普通 `monitor` 只读。
+主机按 SSID（1–32 字节）和口令（8–63 字节）用 PBKDF2-HMAC-SHA1 派生 PMK。核对芯片、分区表、应用 MD5 并收到固件的配网就绪 `defmt` 帧后，才把 SSID 和 PMK 发到 UART0。**PMK 与密码同样敏感，串口没有加密，仅用于可信主机、板卡、引导程序和物理连线。** MD5 只检查镜像一致性，不能认证设备；凭据不写入 Flash，复位后需重新配网。普通 `just monitor` 只读。
 
 启动时约有 2 秒配网窗口。收到有效配置后只选同名且支持 WPA2-PSK/CCMP 的最强 AP，使用硬件随机 SNonce，不降级到开放网络。支持初始四次握手和组密钥（GTK）更新：更新需通过带匹配 KCK/MIC 的组密钥握手，重放计数不得回退，新 GTK 安装成功后才回复 G2，只更新组密钥和组重放计数而保留成对密钥的 PN。不支持原地 PTK 重新协商，也不支持 WPA3、强制 PMF 或 TKIP；收到其他受保护的重新协商请求、校验/安装失败或 G2 发送失败都会结束当前会话，不能复用旧密钥。GTK 更新目前只有主机模拟测试，尚未实板验证。
 
@@ -114,47 +118,47 @@ just wifi '你的网络名称' '你的密码'
 
 U02C 的 `MM_KEY_ADD_CFM`（`0x0025`）参数为 2 字节（状态、硬件密钥索引），不含 C 结构末尾填充。
 
-开放 AP 关联成功，或 WPA2 完成握手、安装 TK/GTK 且控制端口打开后才启动 DHCPv4。`network::State::Online` 仅表示已有 IPv4 地址，不代表可访问外网；普通配网不主动访问公网或开启应用服务。只有显式 `--net-check` 或 `--bench` 才启用下述短时 42424 端口；只有显式 `--self-check` 或 `--download` 才主动访问命令行指定的目标，且不开放 42424。同一时间仅支持一个 STA 会话、20 MHz 非 HT、单个未分片 MSDU，不支持 A-MSDU 或漫游。
+开放 AP 关联成功，或 WPA2 完成握手、安装 TK/GTK 且控制端口打开后才启动 DHCPv4。`network::State::Online` 仅表示已有 IPv4 地址，不代表可访问外网；普通配网不主动访问公网或开启应用服务。只有显式 `just net` 自检或下载才主动访问命令行指定的目标，且不开放 42424；只有显式 `--lan` 或 `--bench` 才启用下述短时 42424 端口。同一时间仅支持一个 STA 会话、20 MHz 非 HT、单个未分片 MSDU，不支持 A-MSDU 或漫游。
 
-诊断模式（`net`、`stress`、`lan`、`bench`、`download`）在关联前最多被动扫描 3 次。首次没有匹配项时，分别等待 250、500 ms 后在同一 VIF 重扫，不重启无线芯片。`ssid_seen` 表示本次解析出的结果中是否存在同名 AP；为真但未选中时应检查 WPA2-PSK/CCMP 兼容性。扫描命令出错直接停止，不重试认证，也不在诊断中途重连。普通 `wifi` 仍按下述重连策略处理。
+诊断模式（`just net` 的自检、`--download`、`--lan`、`--bench`）在关联前最多被动扫描 3 次。首次没有匹配项时，分别等待 250、500 ms 后在同一 VIF 重扫，不重启无线芯片。`ssid_seen` 表示本次解析出的结果中是否存在同名 AP；为真但未选中时应检查 WPA2-PSK/CCMP 兼容性。扫描命令出错直接停止，不重试认证，也不在诊断中途重连。普通 `just wifi` 仍按下述重连策略处理。
 
 ### 板端自检（实验性）
 
-先烧录本版 `aic8800_boot`，再用同一 ELF 运行（`just net` 默认 HTTP 目标 `example.com`、NTP 目标 `time.cloudflare.com`、90000 ms；底层为 `cargo p4flash probe <匹配 ELF> --wifi-ssid=… --capture-ms=… --self-check --http-host=… --ntp-host=…`）。`probe` 会复位板卡，密码输入方式同普通配网。
+先烧录本版 `aic8800_boot`，再用同一 ELF 运行 `just net`。默认自检使用 `example.com`、`time.cloudflare.com`，可选 `--http-host`、`--ntp-host` 替换目标，`--capture-ms` 调整主机等待时间；`just net` 会复位板卡（不写 Flash），密码输入方式同普通配网。
 
 ```sh
-just net '你的网络名称'
-just net '你的网络名称' '你的密码'
-just net '你的网络名称' '' example.org time.cloudflare.com 120000
-just stress '你的网络名称' '' 3 example.org time.cloudflare.com 240000
-just sdio=40 net '你的网络名称'
-just sdio=40 stress '你的网络名称' '' 3
+just net espp4-a '你的网络名称'
+just net espp4-a '你的网络名称' '你的密码'
+just net espp4-a '你的网络名称' --http-host example.org --ntp-host time.cloudflare.com --capture-ms 120000
+just net espp4-a '你的网络名称' --rounds 3 --http-host example.org --ntp-host time.cloudflare.com --capture-ms 240000
+just net espp4-a '你的网络名称' --sdio 40
+just net espp4-a '你的网络名称' --sdio 40 --rounds 3
 ```
 
-- 主机先发 73 字节 `P4S` v1 配网帧（由普通 WPA2 配网帧派生，含 SSID/PMK，信任边界同配网 UART）。板端发出 `SELF: targets ready v1` 后，主机再经同一可信串口发 73 字节 `P4T` v1 帧，只携带两个 DNS 域名（不含凭据）；多轮压力自检改用独立标签的 `P4T` v2 计划帧，并携带 2–30 的轮数。域名须为含点的 ASCII 名称、各自 1–32 字节，不带协议、路径、端口或 IP 字面量；`--http-host`、`--ntp-host` 只能与 `--self-check` 同用。
-- `just stress <SSID> [password] [rounds=3] [http=example.com] [ntp=time.cloudflare.com] [ms]` 在 `--self-check` 上加 `--stress=<rounds>`（2–30 轮）：板端在同一关联、同一租约内逐轮执行相同自检，成功轮之间等待 16 秒；失败阶段不跳过本轮其余独立检查，但失败轮结束后不再启动下一轮，每轮开始报 `SELF: round n/N`，只有最后一轮全部通过才输出一次 `SELF: PASS`。租约变化立即结束。`ms` 是主机串口总等待时间，不指定时按 `60000 × (轮数 + 1)` 毫秒计算（默认 3 轮为 240000 ms）；主机超时或退出不会取消或复位板端，板端仍会继续剩余轮次。
+- 主机先发 73 字节 `P4S` v1 配网帧（由普通 WPA2 配网帧派生，含 SSID/PMK，信任边界同配网 UART）。板端发出 `SELF: targets ready v1` 后，主机再经同一可信串口发 73 字节 `P4T` v1 帧，只携带两个 DNS 域名（不含凭据）；多轮压力自检改用独立标签的 `P4T` v2 计划帧，并携带 2–30 的轮数。域名须为含点的 ASCII 名称、各自 1–32 字节，不带协议、路径、端口或 IP 字面量；`--http-host`、`--ntp-host` 只能与自检同用。
+- `--rounds N` 取 1–30，默认 1；大于 1 时在同一关联、同一租约内逐轮执行相同自检（失败轮结束后不再启动下一轮），成功轮之间等待 16 秒；失败阶段不跳过本轮其余独立检查，每轮开始报 `SELF: round n/N`，只有最后一轮全部通过才输出一次 `SELF: PASS`。租约变化立即结束。`--capture-ms` 是主机串口总等待时间；主机超时或退出不会取消或复位板端，板端仍会继续剩余轮次。
 - 板端通过 DHCP 取得配置后检查网关解析、ICMP、两次 DNS A（HTTP 与 NTP 目标）、HTTP HEAD（TCP 80，接受 2xx/3xx）和 NTP（UDP 123）。网关不回答 ICMP 时仍继续后续检查，但整次自检最终失败。
 - 每次 HTTP HEAD 记录 `Http { ip, result }`。`Ok(code)` 表示取得状态码，只有 200–399 通过。单次尝试共用 7 秒，包括 TCP 建连 `Connect`、写入并等待 TCP 确认 `Send`、读取状态行 `Receive`。超时、连接关闭或状态行结束前遇到 EOF 时，新建 TCP 连接再试一次，优先使用同次 DNS 查询的另一个地址。状态行格式错误、超过 128 字节或已收到 HTTP 错误码时不重试；不会重放应用的 TCP 请求。
 - 每次 NTP 尝试单独记录 `Ntp { ip, result }`。`Send(Timeout)` 表示 2 秒内未确认驱动接受请求；`NoReply` 表示驱动已接受，但随后 5 秒内该 UDP socket 未收到数据报，不足以定位丢包点。无回复、只有其他来源或请求标识不匹配时，换本地端口和 nonce 再试一次，优先用同次 DNS 查询的另一个 IPv4 地址。收到匹配请求的服务器拒绝（`KissOfDeath`）、未同步或无效时间戳时不重试。自检不校时。
-- `net` 和 `stress` 默认上限 20 MHz。`just sdio=40` 为它们追加 `--sdio-high-speed`，使用 `P4T` v3（1–30 轮）。板端使用与被动测试相同的 PLL160M ÷ 4、采样相位 1，未协商到四线 40 MHz 即停止，不降级为普通自检。该选项不调整 Wi-Fi 信道带宽，不影响 `wifi`、`lan`、`bench`。若遇到 `DataCrc` 后 FullMAC 无响应，可能需整板断电。
+- 自检默认上限 20 MHz。`--sdio 40` 为其使用 `P4T` v3（1–30 轮），板端使用与被动测试相同的 PLL160M ÷ 4、采样相位 1，未协商到四线 40 MHz 即停止，不降级为普通自检。该选项不调整 Wi-Fi 信道带宽，不影响 `just wifi`、`--lan`、`--bench`。若遇到 `DataCrc` 后 FullMAC 无响应，可能需整板断电。
 - `SELF: SDIO` 在自检给出结果前打印从关联成功起（含 DHCP、不含扫描和握手）的 F1 完整接收量：`rx_blocks` 为 512 字节块总数，`split_rx` 为跨 CMD53 聚合次数，`max_blocks` 为最大单次聚合块数。`max_blocks < 52` 时本轮未覆盖历史 52 块场景；通过连通性测试不代表达到此覆盖量。
-- 普通自检必须收到 `SELF: PASS`，40 MHz 自检必须收到独立的 `SELF: PASS SDIO40`；超时、固件报错或未收到该行均非零退出。`--self-check` 仅可与 `probe` 的 `--wifi-ssid`、`--capture-ms` 同用，并与 `--expect`、`--net-check`、`--bench`、`--reset-sdio` 互斥；`--stress` 只能与 `--self-check` 同用。
+- 普通自检必须收到 `SELF: PASS`，40 MHz 自检必须收到独立的 `SELF: PASS SDIO40`；超时、固件报错或未收到该行均非零退出。`just net` 的 `--http-host`/`--ntp-host` 仅用于自检，`--sdio 20|40` 仅用于自检或下载；自检、`--download`、`--lan`、`--bench` 互斥，且无线诊断不接受 `--expect`。
 - 自检会按指定目标发起 DNS、明文 HTTP HEAD 和 NTP 请求，并向 DHCP 网关发起 ICMP；主机只使用串口，不调用 `ip`/`ping`。仅在确需验证外网连通性时显式启用，普通 `just wifi` 不访问这些目标。
 
 ### 板端 HTTP 下载（实验性）
 
-先烧录本版 `aic8800_boot`，再用同一 ELF 运行。`just download` 默认 20 MHz，`just sdio=40 download` 使用 40 MHz；主机默认采集 180000 ms，密码输入方式同普通配网。URL 在第三个位置参数（密码之后，省略密码时用 `''` 占位），默认从 Cloudflare 测速端点 `http://speed.cloudflare.com/__down?bytes=5242880` 请求 5 MiB。URL 通过串口下发，切换目标无需重新烧录。也可指向局域网内的明文 URL，格式为 `http://host[:port]/path` 且最长 64 字节。
+先烧录本版 `aic8800_boot`，再用同一 ELF 运行 `just net ... --download [URL]`。默认 20 MHz，`--sdio 40` 使用 40 MHz；主机可用 `--capture-ms` 调整采集时间，密码输入方式同普通配网。省略 URL 时默认从 Cloudflare 测速端点 `http://speed.cloudflare.com/__down?bytes=5242880` 请求 5 MiB；URL 由主机通过串口下发，切换目标无需重新烧录。也可指向局域网内的明文 URL，格式为 `http://host[:port]/path` 且最长 64 字节。
 
 ```sh
-just download '网络名称'
-just sdio=40 download '网络名称'
-just sdio=40 download '网络名称' '' 'http://speed.cloudflare.com/__down?bytes=10000000'
-just download '网络名称' '' 'http://192.168.1.10:8080/file.bin'
-just sdio=40 download '网络名称' '' 'http://192.168.1.10:8080/file.bin' 180000
+just net espp4-a '网络名称' --download
+just net espp4-a '网络名称' --download --sdio 40
+just net espp4-a '网络名称' --download 'http://speed.cloudflare.com/__down?bytes=10000000' --sdio 40
+just net espp4-a '网络名称' --download 'http://192.168.1.10:8080/file.bin'
+just net espp4-a '网络名称' --download 'http://192.168.1.10:8080/file.bin' --capture-ms 180000
 ```
 
-- 两档均固定四线（4-bit）、模块分频 4；20 MHz 档采样相位 0，40 MHz 档采样相位 1，`aic8800_boot` 各模式共享一个 128 KiB 静态 TCP 接收窗口（比原示例多占 96 KiB RAM，`network::Buffers` 仍为 2920 字节 TCP RX）。`just sdio=40 download` 通过 `--sdio-high-speed` 选择 40 MHz 档，不提供任意相位或分频参数。
-- 底层为 `cargo p4flash probe <匹配 ELF> --wifi-ssid=… --capture-ms=… --download=<url>`，40 MHz 档另加 `--sdio-high-speed`。板端只发起明文 HTTP GET，仅接受状态码 200、单个 `Content-Length` 且正文长度为 1 字节至 16 MiB 的响应；不跟随重定向，不支持分块传输或压缩响应，也不自动重试。
+- 两档均固定四线（4-bit）、模块分频 4；20 MHz 档采样相位 0，40 MHz 档采样相位 1，`aic8800_boot` 各模式共享一个 128 KiB 静态 TCP 接收窗口（比原示例多占 96 KiB RAM，`network::Buffers` 仍为 2920 字节 TCP RX）。`--sdio 40` 选择 40 MHz 档，不提供任意相位或分频参数。
+- 板端只发起明文 HTTP GET，仅接受状态码 200、单个 `Content-Length` 且正文长度为 1 字节至 16 MiB 的响应；不跟随重定向，不支持分块传输或压缩响应，也不自动重试。
 - 板端 DNS、TCP 连接和下载共享 90 秒总时限。速率以从开始 TCP 连接到正文收完的毫秒数（不含 DNS）换算为十进制 kbit/s，不是纯总线速率。主机收到匹配的 `DOWNLOAD: PASS SDIO20` 或 `DOWNLOAD: PASS SDIO40` 行才成功。
 - `P4S` 后发送 `P4U` v1 目标帧，包含速率选择和 URL。支持最长 32 字节的域名或 IPv4 地址（跳过 DNS）；URL 不要包含凭据。响应头上限 4096 字节，复用此缓冲区接收正文，只计字节，不保存或验证文件内容。公网链路和服务器也会限制速率，优先用同一局域网文件对照。
 - `connect_ms` 从发起 TCP 连接计到建连成功，可能包含 ARP、调度和重传，不能等同于持续 RTT。`total_ms` 还包含 DNS；计时从 DHCP 完成后开始，到下载操作返回为止，不含断开连接。`polls`/`empty` 是 RX 轮询次数/无数据块次数。`status_ms` 包含状态、软中断确认及 TX 额度查询，`read_ms`/`write_ms` 是 FIFO 读写，`wait_ms` 是 Transport 显式等待（可能与网络在途时间重合）。这些是异步调用的累计墙钟时间，不是 CPU 用时或纯总线占用率；传输中断时可能没有分项计时。
@@ -162,35 +166,35 @@ just sdio=40 download '网络名称' '' 'http://192.168.1.10:8080/file.bin' 1800
 
 ### 局域网检查（实验性）
 
-先烧录本版 `aic8800_boot`，再用同一 ELF 在 Linux 上运行（`just lan` 默认 5 轮、45000 ms，底层给 `probe` 传入 `--wifi-ssid`、`--capture-ms` 和 `--net-check`）。`probe` 会复位板卡，密码输入方式同普通配网；主机仅在串口发送含 SSID/PMK 的 `P4N` 配网帧，局域网探测走主机网络接口。
+先烧录本版 `aic8800_boot`，再用同一 ELF 在 Linux 上运行 `just net ... --lan`（默认 5 轮，可用 `--rounds 1..30` 覆盖，`--capture-ms` 调整主机等待；`--lan` 与 `--bench` 互斥）。`just net` 会复位板卡且不写 Flash，密码输入方式同普通配网；主机仅在串口发送含 SSID/PMK 的 `P4N` 配网帧，局域网探测走主机网络接口。
 
 ```sh
-just lan '你的网络名称' '你的密码' 5
-just lan '你的网络名称' '' 5 45000
+just net espp4-a '你的网络名称' '你的密码' --lan
+just net espp4-a '你的网络名称' --lan --rounds 5 --capture-ms 45000
 ```
 
-- `--net-check` 保持原用法，取值 1–30 轮，仅运行一个会话，不自动重连；只能与 `probe` 的 `--wifi-ssid`、`--capture-ms` 同用，并与 `--expect`、`--self-check`、`--bench` 互斥。主机依赖系统的 `ip`（iproute2）和 `ping`（iputils）。
+- `--lan` 取值 1–30 轮（未给 `--rounds` 时默认 5），仅运行一个会话，不自动重连；只能与 `just net` 的配网参数和 `--capture-ms` 同用，与自检、`--download`、`--bench` 互斥。主机依赖系统的 `ip`（iproute2）和 `ping`（iputils）。
 - 只有显式传入此模式（`P4N` v1 配网标签）时，固件才启用短时 UDP/TCP 42424 端口，DHCP 后最长 60 秒；地址变化或断线即停止，主机提前退出不保证端口立即关闭。**仅用于受信测试网络。**
 - 主机从解码的 `NET: ready` 行取得板卡 IP/MAC，只对直连的 RFC1918 地址操作：`ping` 触发邻居解析后核对 Linux 邻居表的 MAC（可能命中缓存，不证明每轮发生新 ARP），并验证带公开随机标记与轮号的定长 UDP/TCP 响应（标记仅用于排除无关回声服务，不认证来源）。邻居不匹配时跳过该轮 UDP/TCP。串口每秒报告 `NET: stats rx=… tx=… arp_rx=… arp_tx=… udp=… tcp=…`，后两项为板端累计排入发送队列的应答数。仅当主机每轮均通过且板端计数达到轮数时输出 `[net] PASS`；超时、固件报错或任一轮失败均非零退出。
 
 ### 局域网吞吐基准（实验性）
 
-先烧录本版 `aic8800_boot`，再用同一 ELF 在 Linux 上运行（`just bench` 默认 10 轮、45000 ms；底层给 `probe` 传入 `--wifi-ssid`、`--capture-ms` 和 `--bench=<rounds>`）。`probe` 会复位板卡，密码输入方式同普通配网。
+先烧录本版 `aic8800_boot`，再用同一 ELF 在 Linux 上运行 `just net ... --bench`（默认 10 轮，可用 `--rounds 1..30` 覆盖，`--capture-ms` 调整主机等待；`--bench` 与 `--lan` 互斥）。`just net` 会复位板卡且不写 Flash，密码输入方式同普通配网。
 
 ```sh
-just bench '你的网络名称' '你的密码' 10
-just bench '你的网络名称' '' 10 45000
+just net espp4-a '你的网络名称' '你的密码' --bench
+just net espp4-a '你的网络名称' --bench --rounds 10 --capture-ms 45000
 ```
 
-- `--bench` 取值 1–30 轮，仅可与 `probe` 的 `--wifi-ssid`、`--capture-ms` 同用，并与 `--expect`、`--net-check`、`--self-check`、`--reset-sdio` 互斥。主机依赖 `ip`（iproute2）和 `ping`（iputils）。
-- 主机串口发送 `P4B` v1 诊断配置；与 `--net-check` 一样，仅在可信局域网短时启用板端 UDP/TCP 42424 端口，DHCP 后最长 60 秒，地址变化、租约变化或超时即停止，主机提前退出不保证端口立即关闭。**仅用于受信局域网。** 请求需在板端 60 秒窗口内完成，默认 45000 ms 小于该窗口。
+- `--bench` 取值 1–30 轮（未给 `--rounds` 时默认 10），仅可与 `just net` 的配网参数和 `--capture-ms` 同用，并与自检、`--download`、`--lan` 互斥。主机依赖 `ip`（iproute2）和 `ping`（iputils）。
+- 主机串口发送 `P4B` v1 诊断配置；与 `--lan` 一样，仅在可信局域网短时启用板端 UDP/TCP 42424 端口，DHCP 后最长 60 秒，地址变化、租约变化或超时即停止，主机提前退出不保证端口立即关闭。**仅用于受信局域网。** 请求需在板端 60 秒窗口内完成，默认 45000 ms 小于该窗口。
 - 主机仅对直连的私有 IPv4 路由操作：先尝试 `ping` 触发邻居解析（失败只告警），随后必须核对 Linux 邻居表中唯一、状态可用且 MAC 等于 `NET: ready` 的板卡条目；非直连或邻居 MAC 不符即失败，不发送基准流量。
 - 每轮用带 cookie、轮号和方向位的 1024 字节 UDP/TCP 帧往返，其余载荷为 `0x5a`，并核对完整长度与内容；任一轮丢包、超时或内容不符即失败。TCP 在成功轮次间复用同一连接，出错后下一轮重连。
 - 结束时分别输出 UDP/TCP 成功数、平均/最大 RTT 和 `MiB/s round-trip`。速率按每次成功往返 2 × 1024 字节有效载荷除以累计 RTT 计算，是往返有效载荷速率，不是单向吞吐或链路峰值。
 
 ### 断线恢复
 
-串口下发的 SSID 和 PMK 仅在 RAM 中保留到示例停止重试或复位。只有已配网的 WPA2 普通模式会自动重连：扫描未见匹配 AP、收到断线或 `ConnectionLost`、不支持的受保护换钥请求（如原地 PTK，`RekeyUnsupported`）、连续 60 秒无 DHCP 地址、发送额度阻塞超过 1 秒时，依次等待 1、2、4、8、16 秒。连续在线 60 秒后该次会话被标记为稳定，结束时调用 `Reconnect::mark_stable()` 重置次数；曾稳定的目标长期消失时，未见匹配 AP 的扫描只推进退避/重扫间隔，不消耗剩余关联尝试次数，超过退避表后按 `rescan_ms=60_000` 继续重扫；目标重现后的关联失败仍消耗有限预算，短暂出现不会重置或补回次数，`rescan_ms=0` 时缺 AP 扫描同样消耗同一有限预算。其他认证/协议错误、SDIO 传输错误、其他扫描错误或 `radio.restart()` 失败立即停止；扫描期间的 `Disconnected`/`ConnectionLost` 仍计入预算重试。开放测试 AP、`just net`、`just stress`、`just lan`、`just bench` 和 `just download` 单次关联，不自动重连。
+串口下发的 SSID 和 PMK 仅在 RAM 中保留到示例停止重试或复位。只有已配网的 WPA2 普通模式会自动重连：扫描未见匹配 AP、收到断线或 `ConnectionLost`、不支持的受保护换钥请求（如原地 PTK，`RekeyUnsupported`）、连续 60 秒无 DHCP 地址、发送额度阻塞超过 1 秒时，依次等待 1、2、4、8、16 秒。连续在线 60 秒后该次会话被标记为稳定，结束时调用 `Reconnect::mark_stable()` 重置次数；曾稳定的目标长期消失时，未见匹配 AP 的扫描只推进退避/重扫间隔，不消耗剩余关联尝试次数，超过退避表后按 `rescan_ms=60_000` 继续重扫；目标重现后的关联失败仍消耗有限预算，短暂出现不会重置或补回次数，`rescan_ms=0` 时缺 AP 扫描同样消耗同一有限预算。其他认证/协议错误、SDIO 传输错误、其他扫描错误或 `radio.restart()` 失败立即停止；扫描期间的 `Disconnected`/`ConnectionLost` 仍计入预算重试。开放测试 AP 以及 `just net` 的所有模式单次关联，不自动重连。
 
 每次重试等待后先 `radio.restart()`，再重新扫描并关联；每次关联重新生成 SNonce、IP `seed` 和诊断 cookie，重建 `Network`/`Stack`。旧租约、IP 状态、待发帧、流和查询全部丢弃，不跨会话重放。普通模式的示例在首次取得地址后，每 10 秒或租约变化时通过 `Network::progress()` 报告本次会话累计 `rx`、`tx`、`arp_rx`、`arp_tx`；`rx` 是通过链路层过滤的以太网帧，`tx` 是已提交给模组的帧，不代表对端收到。
 
@@ -204,13 +208,13 @@ FullMAC 收包轮询只采样一次 MISC；仅当整字节为零时直接判空�
 
 ### 不配网的 SDIO 时序对照
 
-先部署匹配的 `just flash wifi`。每次 `just sdio-timing [MHz] [相位] [模块分频] [超时毫秒]` 都复位 P4、中断现有连接，校验应用后发送独立 `P4D` v1 帧。只执行被动扫描，不发送凭据、不关联 AP。**大块读取失败后可能需要整板断电**，不要自动循环测试。
+先部署匹配的 `just flash espp4-a wifi`。每次 `just sdio espp4-a timing [--mhz 40 --phase 1 --divider 4] [--capture-ms N]` 都复位 P4、中断现有连接，校验应用后发送独立 `P4D` v1 帧。只执行被动扫描，不发送凭据、不关联 AP。**大块读取失败后可能需要整板断电**，不要自动循环测试。
 
 ```sh
-just sdio-timing 20        # 同样的扫描负载，20 MHz 对照
-just sdio-timing           # 默认 40 MHz，采样相位 1，模块分频 4，30000 ms
-just sdio-timing 40 0      # 只改采样相位，曾出现 DataCrc
-just sdio-timing 40 0 2    # 相位 0、分频 2，使用 esp-hal 默认时钟路径
+just sdio espp4-a timing --mhz 20        # 同样的扫描负载，20 MHz 对照
+just sdio espp4-a timing                 # 默认 40 MHz，采样相位 1，模块分频 4
+just sdio espp4-a timing --mhz 40 --phase 0      # 只改采样相位，曾出现 DataCrc
+just sdio espp4-a timing --mhz 40 --phase 0 --divider 2  # 相位 0、分频 2，使用 esp-hal 默认时钟路径
 ```
 
 [ESP-IDF 的 40 MHz 配置](https://github.com/espressif/esp-idf/blob/05292317af3423a7f2d678148793f2cca701fc45/components/esp_driver_sdmmc/src/sdmmc_host.c#L237-L277)使用 PLL160M ÷ 4，卡分频旁路；`esp-hal` 1.3.0 默认 PLL160M ÷ 2 再由卡时钟 ÷ 2。两者目标卡时钟相同，模块时钟不同。40 MHz 可选采样相位 0–3，20 MHz 下 HAL 不应用延迟，故只接受 0。板商[公开适配层](https://github.com/SmartArduino/ESPP4-A/blob/1513a0f4daa1107b44c1489dde1b1c387af8c7ad/components/p4_wireless/src/sdmmc_shim.c)接收相位参数，未给出实际选值。当前测试未显式初始化 PSRAM，不据此认定所有时钟配置均与 PSRAM 无关。
@@ -226,14 +230,14 @@ just sdio-timing 40 0 2    # 相位 0、分频 2，使用 esp-hal 默认时钟�
 已部署匹配版本 `aic8800_boot` 且 D40LN 仍被选中时，在可信 UART 上执行一次：
 
 ```sh
-just reset-sdio
+just sdio espp4-a reset
 ```
 
-默认 15000 ms，底层为 `cargo p4flash probe <匹配 ELF> --reset-sdio --capture-ms=15000`。该命令**会复位 P4 并中断当前连接**，不写 Flash、不需密码，不能与 `--wifi-ssid`（含依赖它的 `--net-check`、`--bench`、`--self-check`/`--stress`、`--download`）或 `--expect` 同用。核对应用 MD5 和配网就绪帧后单次发送独立复位指令；正常启动和自动重连不执行整卡 I/O 复位。成功后本次诊断结束，重新联网需另跑 `just wifi '你的网络名称'`。
+默认使用应用 `wifi`（`example:espp4-a-aic8800_boot`），支持 `--app`、`--elf PATH`、`--release` 和 `--capture-ms N`；已有匹配 ELF 时可用 `--elf` 跳过构建。该命令**会复位 P4 并中断当前连接**，不写 Flash、不需密码，不能与配网/自检/下载流程同时使用。核对应用 MD5 和配网就绪帧后单次发送独立复位指令；正常启动和自动重连不执行整卡 I/O 复位。成功后本次诊断结束，重新联网需另跑 `just wifi espp4-a '你的网络名称'`。
 
 - `Wi-Fi provisioning ready v1` 是串口握手就绪，不是已收到复位指令。固件在就绪前有限次排空残留输入并清除 UART 错误；就绪后若发生接收错误或只收到部分帧，报告错误和已接收字节数，不重发。只有 `AIC: explicit SDIO reset requested` 才表示已接受完整复位帧。
 - 400 kHz 单线模式用 CMD52 核对 CIS、F1 就绪和块长；有未完成传输先中止 F1，仍处 TRN 则停止。参照[厂商驱动的 F1 停用和启用](https://github.com/radxa-pkg/aic8800/blob/d0b8883ce132d1d80b81ba1677a62ddf1f1d2cd9/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_sdio.c#L3226-L3335)，只切换 CCCR `IO_ENABLE` 的 F1 位，回读确认停用，再启用、等待就绪、恢复块长并验证 CMD53。保留卡选中状态，不置整卡 `RES`，不重新枚举，不保证无线 CPU 重启。
-- `just reset-sdio` 不是整芯片复位。若只有热接管期间的旧数据帧插入，正常启动即可处理；若怀疑 F1 状态异常，可显式重启 F1。对持续不响应的无线 CPU，目前没有确认可用的板级复位时序，不能通过覆盖已有补丁或试探 GPIO54 代替断电。
+- `just sdio espp4-a reset` 不是整芯片复位。若只有热接管期间的旧数据帧插入，正常启动即可处理；若怀疑 F1 状态异常，可显式重启 F1。对持续不响应的无线 CPU，目前没有确认可用的板级复位时序，不能通过覆盖已有补丁或试探 GPIO54 代替断电。
 - `SDIO F1 re-enabled` 不代表无线固件正常。只有排空旧队列、验证 `MM_VERSION`、完成 FullMAC 管理复位并再次得到有效版本后才打印 `AIC: SDIO recovery verified`，工具才成功退出。`VersionTimeout` 中 `Attach` 表示首次查询超时，`AfterManagementReset` 表示管理复位后的查询超时。失败不强覆盖补丁。
 - P4 v3.2 实测：一次大块 RX 错误后，原整卡 `RES` 方案反复在 `CMD5(0)` 超时；独立 F1 停用/启用在 4 位 20 MHz 和 1 位 400 kHz 下均能恢复到链路校验通过，但 FullMAC 仍未回复版本。若 `Attach` 持续超时，需完全断电，不要循环重试。
 
@@ -245,20 +249,18 @@ just reset-sdio
 
 ### 使用 `Wifi::run`
 
-[`firmware::wifi::Wifi`](../firmware/src/wifi.rs) 接管已授权的 `Association`，默认用 DHCPv4 驱动一个 `Network` 应用，可用 `Wifi::with_config(config)` 改为 `Config::Static { … }` 等配置（同时作用于 `run` 和 `run_raw`）。调用方须为每个关联提供新的不可预测 `seed` 和可复用的 `Resources<TCP, UDP>` 存储；`Buffers` 是默认的 `Resources<1, 1>` 别名。`run` 消费 link，应用正常返回后断开（链路已断或传输不可用时除外）。假设已取得 `link`、`seed`、`storage`：
+[`firmware_common::wifi::Wifi`](../crates/firmware-common/src/wifi.rs) 接管一个已授权的 `network::Session`，默认用 DHCPv4 驱动一个 `Network` 应用，可用 `Wifi::with_config(config)` 改为 `Config::Static { … }` 等配置（同时作用于 `run` 和 `run_raw`）。调用方须为每个会话提供新的不可预测 `seed` 和可复用的 `Resources<TCP, UDP>` 存储，`Buffers` 是默认的 `Resources<1, 1>` 别名。`run` 消费 link，应用正常返回后清理会话。AIC8800 的 `S` 由 [`SessionAdapter`](../firmware/espp4-a/examples/aic8800_boot/adapter.rs) 的 `SessionAdapter::new(association)` 创建，示例中通过 `super::adapter::SessionAdapter` 使用。假设已取得 `link`、`seed`、`storage`。
 
 ```rust
-use espp4_a::sdio::Channel;
-use firmware::wifi::{Exit, Wifi};
-use network::{Buffers, IoError, Network};
-use wireless::aic8800::sta::Association;
+use firmware_common::wifi::Wifi;
+use network::{Buffers, Exit, IoError, Network, Session};
 
-async fn app(
-    link: Association<'_, Channel<'_>>,
+async fn app<S: Session>(
+    link: S,
     seed: u64,
     storage: &mut Buffers,
     response: &mut [u8],
-) -> Result<Result<usize, IoError>, Exit> {
+) -> Result<Result<usize, IoError>, Exit<S::Error>> {
     Wifi::new(link)
         .run(seed, storage, async |net: &Network<'_>| {
             net.wait_online().await;
@@ -273,11 +275,11 @@ async fn app(
 }
 ```
 
-`Result` 有两层：外层 `Result<R, Exit>` 是会话结果（`Exit::Link` 为链路或断开错误，`Exit::Stack` 为协议栈错误，`Exit::DhcpTimeout` 为 60 秒未取得地址，`Exit::TxBlocked` 为发送阻塞超过 1 秒）；内层 `Result<T, IoError>` 是单次操作结果（`Offline`、`LeaseChanged`、`Busy`、`NoDns`、`InvalidName`、`NoAnswer`、`InvalidEndpoint`、`Closed`、`Truncated`、`Timeout`）。`IoError` 由应用处理，不会自动结束会话；链路错误直接结束会话并丢弃应用 future。`Network` 提供 `wait_online`、`wait_for_update`、`state`、`config`、`progress`、`timeout`、`resolve`、`resolve_pair`、`tcp_connect`、`tcp_listen` 和 `udp_bind`。`resolve` 返回首个可用 IPv4 A 记录；`resolve_pair` 同时返回同一应答中可选的、不同的备用地址。TCP 池（`tcp_connect` 与 `tcp_listen` 共享）默认 1 个、最多 4 个，UDP 池默认 1 个、最多 2 个，槽位或端口冲突返回 `IoError::Busy`。`TcpListener::accept` 消耗监听器且每个监听器只接受一个连接，返回的 `TcpStream` 保留原槽位和端口；`timeout`/取消/drop 监听器会释放槽位与端口。`TcpStream::close` 刷新已排队数据并等待 FIN 交换完成（对端可能半开时用 `timeout` 限制），直接 drop 则中止连接并释放槽位；`UdpSocket` drop 关闭并释放。所有句柄生命周期不能超过 `Network`。运行器在每轮设备操作后轮询应用 future，应用勿阻塞，也不要自行调用 `Stack::poll` 或 `tx_done`。
+`Result` 有两层。外层 `Result<R, Exit<S::Error>>` 是会话结果，`Exit::Link` 为链路或清理错误，`Exit::Stack` 为协议栈错误，`Exit::DhcpTimeout` 为 60 秒未取得地址，`Exit::TxBlocked` 为发送阻塞超过 1 秒。内层 `Result<T, IoError>` 是单次操作结果，包括 `Offline`、`LeaseChanged`、`Busy`、`NoDns`、`InvalidName`、`NoAnswer`、`InvalidEndpoint`、`Closed`、`Truncated`、`Timeout`。`IoError` 由应用处理，不会自动结束会话；链路错误直接结束会话并丢弃应用 future。`Network` 提供 `wait_online`、`wait_for_update`、`state`、`config`、`progress`、`timeout`、`resolve`、`resolve_pair`、`tcp_connect`、`tcp_listen` 和 `udp_bind`。`resolve` 返回首个可用 IPv4 A 记录；`resolve_pair` 同时返回同一应答中可选的、不同的备用地址。TCP 池（`tcp_connect` 与 `tcp_listen` 共享）默认 1 个、最多 4 个，UDP 池默认 1 个、最多 2 个，槽位或端口冲突返回 `IoError::Busy`。`TcpListener::accept` 消耗监听器且每个监听器只接受一个连接，返回的 `TcpStream` 保留原槽位和端口；`timeout`/取消/drop 监听器会释放槽位与端口。`TcpStream::close` 刷新已排队数据并等待 FIN 交换完成（对端可能半开时用 `timeout` 限制），直接 drop 则中止连接并释放槽位；`UdpSocket` drop 关闭并释放。所有句柄生命周期不能超过 `Network`。运行器在每轮设备操作后轮询应用 future，应用勿阻塞，也不要自行调用 `Stack::poll` 或 `tx_done`。
 
-- **设备与生命周期**：`run_with` 在栈上创建 `Slots` 和 `Stack`，只借用调用方的 `Resources<TCP, UDP>`（`TCP` 1–4、`UDP` 1–2，构造时静态检查）；`Slots` 最多 9 个槽位（3 个基础位置加最多 4 TCP、2 UDP，DHCP 仅在 DHCP 模式占用）。`Wifi::run` 与 `network::run_with` 支持该泛型资源，`Wifi::run_raw`/`network::run` 保持 `Buffers`（1+1）。会话正常返回或出错时，栈、socket、流和查询一起销毁；`Resources` 可复用，但旧流、查询、租约和帧不得带入下一会话，每个新关联使用新 `seed`。`Wifi::run`/`run_raw` 结束时会尝试 `Association::disconnect()`（链路已报 `Disconnected`、`ConnectionLost` 或 `Transport` 时除外），断开失败转为 `Exit::Link`；外部取消不经过此路径。设备 `receive` 必须及时返回 `Ok(None)` 并让出执行权；`transmit` 返回 `Ok(false)` 时运行器保留同一帧并在 1 秒内重试，设备错误立即以 `Exit::Link` 结束。
+- **设备与生命周期**：`run_with` 在栈上创建 `Slots` 和 `Stack`，只借用调用方的 `Resources<TCP, UDP>`（`TCP` 1–4、`UDP` 1–2，构造时静态检查）；`Slots` 最多 9 个槽位（3 个基础位置加最多 4 TCP、2 UDP，DHCP 仅在 DHCP 模式占用）。`Wifi::run` 与 `network::run_with` 支持该泛型资源，`Wifi::run_raw`/`network::run` 保持 `Buffers`（1+1）。会话正常返回或出错时，栈、socket、流和查询一起销毁；`Resources` 可复用，但旧流、查询、租约和帧不得带入下一会话，每个新关联使用新 `seed`。`Wifi::run`/`run_raw` 结束时由 `Session::finish` 把可选的原始链路错误交给 `close`。`SessionAdapter` 仍只在 `Disconnected`、`ConnectionLost` 或 `Transport` 时跳过断开，清理失败返回 `Exit::Link`。外部取消不经过此路径。设备 `receive` 必须及时返回 `Ok(None)` 并让出执行权；`transmit` 返回 `Ok(false)` 时运行器保留同一帧并在 1 秒内重试，设备错误立即以 `Exit::Link` 结束。
 - **发送和重试**：`TcpStream::write_all` 等待全部数据入队，`flush` 等待 TCP 确认；需要优雅关闭时用 `TcpStream::close().await`（建议配合 `timeout`），丢弃流会中止连接。`udp_bind(0)` 选择临时端口，`UdpSocket::send_to` 等待驱动接收该帧，不保证对端收到。建议用 `timeout` 限制等待时间。超时不回滚已排队的数据，不要在同一流上盲目重发；重连后不自动重放请求。
-- **取消**：`Network::timeout` 在超时或租约变化时丢弃被包装的操作并返回 `IoError::Timeout` 或 `IoError::LeaseChanged`，不取消底层设备 I/O。丢弃查询、流、监听器或套接字会释放对应槽位；已接受的流保留其槽位和端口直到 drop。外部直接取消整个运行器则不会正常断开，在途设备操作可能未完成，必须丢弃该链路。
+- **取消**：`Network::timeout` 在超时或租约变化时丢弃被包装的操作并返回 `IoError::Timeout` 或 `IoError::LeaseChanged`，不取消底层设备 I/O。丢弃查询、流、监听器或套接字会释放对应槽位；已接受的流保留其槽位和端口直到 drop。外部直接取消整个运行器则不调用 `close`，在途设备操作可能未完成，仍须丢弃该链路。
 - **诊断接口**：`network::diagnostics::SelfCheck::new(http, ntp, nonce)` 复用同一 `Network` API；`run` 等待在线后检查网关 ARP/ICMP、两次 DNS A、HTTP HEAD 和 NTP，失败阶段不跳过后续独立检查，租约变化立即报告并结束检查。`run_rounds(net, rounds, report)` 在同一租约内连跑多轮，成功轮间等待 16 秒，遇到失败轮即停止，全部通过才报告 `Finished(true)`。它占用本次会话的 ICMP echo 槽位；`nonce` 应为独立于栈 `seed` 的公开随机值。诊断结束或取消时，只有 ICMP 发送队列已清空才归还槽位复用；若仍有未发出请求则移除该 ICMP socket，避免旧请求在取消或租约变化后继续发出，本次会话不再有 echo 槽位。CLI 行为见[板端自检](#板端自检实验性)。
 
 ### 手动低层接口
@@ -306,15 +308,18 @@ async fn app(
 
 - `wireless`：聚合分段 CRC、超时、I/O 失败和中途取消后禁止续读；错卡、复位与重枚举失败；固定测试向量下连续 32 次模拟断线、管理重启和重新关联；退避与长期缺失 AP 的重扫策略及缺 AP 不消耗关联预算；模拟 GTK 组密钥更新（重复安装、G2、校验拒绝与安装失败关闭会话）；配网帧、压力计划帧及目标域名校验。
 - `network`：两栈间 ARP、ICMP、DNS、TCP、UDP 和自检；丢弃 ICMP 应答后继续自检但最终失败；ICMP 槽位仅清空发送队列后复用、未发出时移除；多轮自检轮间 16 秒与不同 nonce；`Resources<TCP, UDP>` 池上限与槽位/端口释放；TCP 监听器 `accept`/超时/丢弃及跨栈收发；大于发送缓冲区的 TCP 写入、零长度 UDP 与发送背压、DHCP 超时和续租、租约变更、取消后复用槽位以及跨 32 位毫秒边界的计时。
-- `p4flash`：CLI 参数约束（含 `--bench`、`--stress`）、伪终端握手、拒绝未封装的成功标记、LAN 路由与邻居检查、UDP/TCP 响应及板端计数核对、1024 字节往返基准帧与 TCP 跨轮复用。
+- `p4`：CLI 参数约束、伪终端握手、拒绝未封装的成功标记、LAN 路由与邻居检查、UDP/TCP 响应及板端计数核对、1024 字节往返基准帧与 TCP 跨轮复用；设备与绑定逻辑。
 
 入口：
 
 ```sh
-just test wireless --test fifo --test aic8800 --test boot
-just test p4flash sdio_reset
+cargo test --locked -p wireless --target host-tuple --test fifo --test aic8800 --test boot
+cargo test --locked -p p4 --target host-tuple sdio_reset
+cargo test --locked -p network -p espp4-board --target host-tuple
 just test
 ```
+
+`just test` 可追加 `cargo test` 过滤器；单包测试须显式 `-p` 和 `--target host-tuple`，如 `cargo test --locked -p p4 --target host-tuple`。
 
 ## 排查速查
 
@@ -323,16 +328,18 @@ just test
 | `sdio_probe` 的 `Cmd5` 超时 | 彻底断电重试；超时不证明无芯片。 |
 | P4 复位后 `aic8800_probe` 首次 `CMD5(0)` 超时 | 驱动可能自动恢复旧会话；见 `resumed D40LN via CMD52`，失败则完全断电重试。 |
 | `aic8800_probe` 未查询身份 | 查看 `SMB` 和 F1 空闲条件；若只等 `AIC: V3 status`，监视器会在按键前退出。 |
-| `aic8800_boot` 报 `VersionTimeout` / 接收错误 | 先试显式 SDIO 恢复；不把 `pending=0x10` 或 Q1 非零当成固件正常。 |
+| `aic8800_boot` 报 `VersionTimeout` / 接收错误 | 先试显式 SDIO 恢复（`just sdio espp4-a reset`）；不把 `pending=0x10` 或 Q1 非零当成固件正常。 |
 | `PatchPresent` 或模块不响应 | 断开 USB 和外接电源等所有供电再接回，不能只按 RESET。 |
 | CALIB 轮询超时 | 早期实板曾超过最初 250 次轮询，之后收到迟到的 `START_APP_CFM` 和完成标志；当前最多轮询 6000 次。 |
 | 热接管残留 RX | 驱动唤醒芯片并排空旧队列；实板曾在 `pending=0x11, q1=80, misc=4` 时清理一次传输后正常扫描。 |
-| 冷启动后错过日志 | 用匹配 ELF 仅监视，再短按 BOOT 重报默认结果。 |
+| 冷启动后错过日志 | 用匹配 ELF 运行 `just monitor espp4-a wifi`（可加 `--elf`），再短按 BOOT 重报默认结果。 |
 | 启动时 `Instruction access fault` | 一次复位在二级引导入口后、应用加载前出现并自动重启，原因未确定。 |
-| 配网失败、认证失败或复位后掉线 | 凭据不落 Flash，重新运行 `just wifi '你的网络名称'`（底层 `probe --wifi-ssid`）；串口路径须可信，`just monitor` 只读。 |
-| `Online` 但 ping 不通或自检失败 | 确认 DHCP 网关和 DNS 配置；仅 `just lan`/`just bench` 要求主机和板卡在同一局域网，可对比请求前后的 `arp_rx`、`arp_tx` 和邻居表，排查 AP 客户端隔离或代理路由；`just net` 需确认目标域名可解析且 TCP 80/UDP 123 可达。 |
+| 配网失败、认证失败或复位后掉线 | 凭据不落 Flash，重新运行 `just wifi espp4-a '你的网络名称'`；串口路径须可信，`just monitor espp4-a` 只读。 |
+| `Online` 但 ping 不通或自检失败 | 确认 DHCP 网关和 DNS 配置；仅 `just net ... --lan`/`--bench` 要求主机和板卡在同一局域网，可对比请求前后的 `arp_rx`、`arp_tx` 和邻居表，排查 AP 客户端隔离或代理路由；`just net` 自检需确认目标域名可解析且 TCP 80/UDP 123 可达。 |
 
 ## 验证状态汇总
+
+**本节为历史实测摘要，保留迁移前的旧版命令原样**（当时 recipe 未要求板名 `espp4-a`，示例 target/ELF 也未加 `espp4-a-` 前缀；之后又迁移至 `p4` 工具）；仅用于记录历史结果，不代表当前命令格式或新版本验证结论。
 
 **实板联网基线（已提交版 `69f62f2`，P4 v3.2）**：`just net` 通过。日志显示 `resumed=true`、4 位 20 MHz、FullMAC `0x06090101`；扫描、WPA2-PSK/CCMP 配网和 DHCPv4 成功，网关 ARP/Ping 为 true，两次 DNS A 成功，`example.com` HTTP HEAD 返回 200，`time.cloudflare.com` NTP 为 true，最终 `SELF: PASS`。结果仅适用于该版本，未验证跨客户端 LAN、长稳、重连或整芯片复位。
 
@@ -384,6 +391,6 @@ just test
 
 以下“实板已验证”记录采集于抽取 `p4-runtime` 和合并 `aic8800_identity` 示例之前，不属于上述 `69f62f2` 基线。
 
-- **实板已验证**：P4 v3.2 上 `p4flash` 烧录 `async_probe`、`sdio_probe`；`sdio_probe` 只读枚举正常；`aic8800_probe` 的正常枚举与 P4 热恢复均通过 4 位 40 MHz 链路和 F1 状态读取，实测 `CCCR rev=3 caps=0x1f`、`speed=0x01/0x03`、F0 FUNCE `[0,1,0,90]`、`pending=0x10 Q1=0x00 misc=0x00`；独立身份查询两次读到 `chip_word=0x67038819 sub_word=0x88190002`；`aic8800_boot` 收到 CINIT、PATCH、54 条表项确认，热恢复 `LMAC=0x06090101`、`features=0x01e877d7`、32 个 STA、4 个 VIF，多次被动扫描返回 40–41 条。
+- **实板已验证**：P4 v3.2 上主机烧录工具曾以 `p4flash` 名称验证 `async_probe`、`sdio_probe`；当前统一由 `just flash` / `just run` 调用该工具。`sdio_probe` 只读枚举正常；`aic8800_probe` 的正常枚举与 P4 热恢复均通过 4 位 40 MHz 链路和 F1 状态读取，实测 `CCCR rev=3 caps=0x1f`、`speed=0x01/0x03`、F0 FUNCE `[0,1,0,90]`、`pending=0x10 Q1=0x00 misc=0x00`；独立身份查询两次读到 `chip_word=0x67038819 sub_word=0x88190002`；`aic8800_boot` 收到 CINIT、PATCH、54 条表项确认，热恢复 `LMAC=0x06090101`、`features=0x01e877d7`、32 个 STA、4 个 VIF，多次被动扫描返回 40–41 条。
 - **主机测试覆盖**：见[协议与主机测试](#协议与主机测试)，模拟设备和对端不能验证真实网络或硬件时序。
-- **仍需实板验证**：`aic8800_probe` 的按键查询和忙时跳过逻辑、完全断电到扫描的连续流程、持续 `VersionTimeout` 后的无断电恢复、取消及断开时的资源释放、自动重连与退避预算、`just lan`/`just bench` 跨客户端互通和短时 42424 端口、`just stress` 30 轮与主机超时后板端继续运行、真实 AP 的 GTK 更新、多 TCP/UDP 资源与监听器、长稳运行和整芯片复位。任何后续重构仍需实板复测。
+- **仍需实板验证**：`aic8800_probe` 的按键查询和忙时跳过逻辑、完全断电到扫描的连续流程、持续 `VersionTimeout` 后的无断电恢复、取消及断开时的资源释放、自动重连与退避预算、`just net ... --lan`/`--bench` 跨客户端互通和短时 42424 端口、`--rounds` 30 轮与主机超时后板端继续运行、真实 AP 的 GTK 更新、多 TCP/UDP 资源与监听器、长稳运行和整芯片复位。任何后续重构仍需实板复测。
