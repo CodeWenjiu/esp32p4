@@ -61,6 +61,12 @@ impl<D: Driver> PowerManager<D> {
         request
     }
 
+    /// Snapshot for synchronous work on the same executor. Not a reservation
+    /// across an await point.
+    pub fn is_bus_locked(&self) -> bool {
+        self.state.borrow().bus_locks != 0
+    }
+
     /// Freeze the current clock tree across a timing-sensitive transaction.
     /// Acquire before starting I/O and keep until the transfer has drained.
     pub fn lock_bus(&self) -> BusLock<'_, D> {

@@ -1,4 +1,4 @@
-//! Single-window Slint platform with a caller-supplied monotonic clock.
+//! One visible Slint window plus optional offscreen tiles, sharing a monotonic clock.
 use crate::{RenderCache, input::Pointer, surface::Surface};
 use alloc::{boxed::Box, rc::Rc};
 use core::{cell::Cell, time::Duration};
@@ -14,13 +14,15 @@ use slint::{
 };
 
 struct PlatformAdapter {
-    window: Rc<MinimalSoftwareWindow>,
+    created: Rc<Cell<Option<Rc<MinimalSoftwareWindow>>>>,
     now: fn() -> Duration,
 }
 
 impl Platform for PlatformAdapter {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        Ok(self.window.clone())
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        self.created.set(Some(window.clone()));
+        Ok(window)
     }
 
     fn duration_since_start(&self) -> Duration {
@@ -32,6 +34,8 @@ pub struct Ui<C> {
     pub component: C,
     pub(super) window: Rc<MinimalSoftwareWindow>,
     pub(super) pointer: Cell<Pointer>,
+    pub(super) sliding: Cell<bool>,
+    created: Rc<Cell<Option<Rc<MinimalSoftwareWindow>>>>,
 }
 
 impl<C: ComponentHandle> Ui<C> {
@@ -41,21 +45,47 @@ impl<C: ComponentHandle> Ui<C> {
         now: fn() -> Duration,
         create: fn() -> Result<C, slint::PlatformError>,
     ) -> Self {
-        let window = MinimalSoftwareWindow::new(RepaintBufferType::SwappedBuffers);
+        let created = Rc::default();
         platform::set_platform(Box::new(PlatformAdapter {
-            window: window.clone(),
+            created: Rc::clone(&created),
             now,
         }))
         .expect("install UI platform");
         let component = create().expect("create screen");
-        window.set_size(size);
+        component.window().set_size(size);
+        let window = created.take().expect("screen window");
         component.show().expect("show screen");
         window.request_redraw();
         Self {
             component,
             window,
             pointer: Cell::new(Pointer::Idle),
+            sliding: Cell::new(false),
+            created,
         }
+    }
+
+    /// Create a separate software window for rasterizing opaque, reusable tiles.
+    /// The factory must construct one new component, not reuse the main window.
+    pub fn offscreen<T: ComponentHandle>(
+        &self,
+        create: fn() -> Result<T, slint::PlatformError>,
+    ) -> Option<Offscreen<T>> {
+        self.created.take();
+        let component = create().ok()?;
+        let _ = component.window();
+        Some(Offscreen {
+            component,
+            window: self.created.take()?,
+        })
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.sliding.get() || self.window.has_active_animations()
+    }
+
+    pub fn is_sliding(&self) -> bool {
+        self.sliding.get()
     }
 
     /// Alternate buffers only after a successful draw. Slint includes the previous
@@ -121,5 +151,26 @@ impl<C: ComponentHandle> Ui<C> {
             wait = wait.min(delay.as_millis() as u64);
         }
         wait.clamp(1, 1000) as u32
+    }
+}
+
+pub struct Offscreen<T> {
+    pub component: T,
+    window: Rc<MinimalSoftwareWindow>,
+}
+
+impl<T> Offscreen<T> {
+    /// Each destination is independent, even when the component did not change.
+    /// Supply a non-empty rectangle of whole scanlines.
+    pub fn render(&self, pixels: &mut [u16], width: usize) {
+        assert!(width != 0 && !pixels.is_empty() && pixels.len().is_multiple_of(width));
+        let size = PhysicalSize::new(width as u32, (pixels.len() / width) as u32);
+        if self.window.size() != size {
+            self.window.set_size(size);
+        }
+        self.window.request_redraw();
+        self.window.draw_if_needed(|renderer| {
+            renderer.render(bytemuck::cast_slice_mut::<_, Rgb565Pixel>(pixels), width);
+        });
     }
 }

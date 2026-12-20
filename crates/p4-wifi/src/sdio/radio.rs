@@ -1,5 +1,6 @@
 use super::{Aic8800, EMPTY_BLOCK, IdentityError, TransferError};
 use core::cell::Cell;
+use embedded_hal_async::delay::DelayNs;
 use esp_hal::{Async, time::Instant, timer::OneShotTimer};
 use sdio::{BlockReadCommand, sdio::Cmd53BlockRead};
 use wireless::aic8800::{
@@ -120,19 +121,19 @@ pub struct RxStats {
     pub crc_errors: u32,
 }
 
-pub struct Channel<'a> {
-    device: Aic8800<'a>,
+pub struct Channel<'a, D = OneShotTimer<'static, Async>> {
+    device: Aic8800<'a, D>,
     meter: &'a RxMeter,
     rx: Cmd53BlockRead<'a, 512>,
-    delay: OneShotTimer<'static, Async>,
+    delay: D,
 }
 
-impl<'a> Aic8800<'a> {
+impl<'a, D: DelayNs> Aic8800<'a, D> {
     async fn open_channel(
         mut self,
-        delay: OneShotTimer<'static, Async>,
+        delay: D,
         rx: &'a mut RxBuffer,
-    ) -> Result<(Channel<'a>, Status), RadioError> {
+    ) -> Result<(Channel<'a, D>, Status), RadioError> {
         let status = self.read_status().await.map_err(RadioError::Transfer)?;
         rx.meter.reset();
         let channel = Channel {
@@ -148,9 +149,9 @@ impl<'a> Aic8800<'a> {
     /// FullMAC; Q1 alone does not authorize a ROM upload or prove liveness.
     pub async fn attach_after_reset(
         mut self,
-        delay: OneShotTimer<'static, Async>,
+        delay: D,
         rx: &'a mut RxBuffer,
-    ) -> Result<(Radio<Channel<'a>>, Info), RadioError> {
+    ) -> Result<(Radio<Channel<'a, D>>, Info), RadioError> {
         if !self.fifo.is_usable() {
             return Err(RadioError::Transfer(TransferError::LinkLost));
         }
@@ -167,11 +168,11 @@ impl<'a> Aic8800<'a> {
     /// Transfer ownership of both timers and the selected slot into the MAC session.
     pub async fn boot(
         self,
-        delay: OneShotTimer<'static, Async>,
+        delay: D,
         rx: &'a mut RxBuffer,
         images: U02c<'_>,
         report: impl FnMut(Stage),
-    ) -> Result<(Radio<Channel<'a>>, Info), RadioError> {
+    ) -> Result<(Radio<Channel<'a, D>>, Info), RadioError> {
         let (mut channel, status) = self.open_channel(delay, rx).await?;
         if status.q1 != 0 {
             return channel.attach(status).await;
@@ -188,7 +189,7 @@ impl<'a> Aic8800<'a> {
     }
 }
 
-impl<'a> Channel<'a> {
+impl<'a, D: DelayNs> Channel<'a, D> {
     pub fn rx_meter(&self) -> &'a RxMeter {
         self.meter
     }
@@ -199,7 +200,7 @@ impl<'a> Channel<'a> {
         control::wake(&mut self.device.bus)
             .await
             .map_err(|e| RadioError::Transfer(TransferError::Status(e)))?;
-        self.delay.delay_millis_async(5).await;
+        self.delay.delay_ms(5).await;
         let awake = self
             .device
             .read_status()
@@ -225,7 +226,7 @@ impl<'a> Channel<'a> {
     }
 }
 
-impl wireless::aic8800::sta::DataTransport for Channel<'_> {
+impl<D: DelayNs> wireless::aic8800::sta::DataTransport for Channel<'_, D> {
     async fn credits(&mut self) -> Result<u8, TransferError> {
         let start = self.meter.start();
         let credits = read_data_credits(self.device.status_bus()?).await;
@@ -247,7 +248,7 @@ impl Drop for TxBlocks {
     }
 }
 
-impl Transport for Channel<'_> {
+impl<D: DelayNs> Transport for Channel<'_, D> {
     type Error = TransferError;
     fn fallback_mac(&self) -> Option<[u8; 6]> {
         let mut mac: [u8; 6] = esp_hal::efuse::base_mac_address()
@@ -262,7 +263,7 @@ impl Transport for Channel<'_> {
     }
     async fn wait_ms(&mut self, ms: u32) {
         let start = self.meter.start();
-        self.delay.delay_millis_async(ms).await;
+        self.delay.delay_ms(ms).await;
         self.meter.elapsed(start, |t, us| t.wait_us += us);
     }
 

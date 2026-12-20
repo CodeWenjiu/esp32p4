@@ -1,17 +1,16 @@
 //! ESPP4-A startup, task ownership and memory policy.
+use crate::{persistence, wifi};
+use board::p4::DieTemperature;
 use board::{Board, Button, Display, Model, Touch, smartarduino::P4DevKit};
 use demo_ui::{App, Config, Contact, Event, Mailbox, Sample, SystemMemory, TaskLoad};
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex, signal::Signal};
 use embedded_alloc::LlffHeap;
-use esp_hal::tsens::TemperatureSensor;
-use firmware_common::{
-    psram::Psram,
-    runtime::{
-        self, TaskTime,
-        time::{Delay, Timer},
-    },
+use firmware_common::psram::Psram;
+use p4_runtime::{
+    self as runtime, TaskTime,
+    time::{Delay, Timer},
 };
 use power_management::{
     Activity, Speed,
@@ -24,7 +23,7 @@ const PLAYBACK_FLOOR: Speed = Speed::from_mhz(200).unwrap();
 const HEAP_BYTES: usize = 128 * 1024;
 #[global_allocator]
 static HEAP: LlffHeap = LlffHeap::empty();
-static EVENTS: Mailbox<CriticalSectionRawMutex> = Mailbox::new();
+pub(super) static EVENTS: Mailbox<CriticalSectionRawMutex> = Mailbox::new();
 static UI_TIME: TaskTime = TaskTime::new();
 static TOUCH_TIME: TaskTime = TaskTime::new();
 static BUTTON_TIME: TaskTime = TaskTime::new();
@@ -32,7 +31,7 @@ static MONITOR_TIME: TaskTime = TaskTime::new();
 
 // A synchronous Slint draw can exceed the 25 ms I2C deadline at low CPU
 // speeds. Let in-flight reads finish first; release before queueing events.
-static RASTER_OR_TOUCH: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
+pub(super) static RASTER_OR_TOUCH: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 static STOP_TOUCH: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 type TouchParts = <P4DevKit as Model>::Touch;
@@ -54,10 +53,14 @@ pub fn run() -> ! {
         }
     };
     let (width, height) = panel.size();
+    let canvas_bytes = RASTER_BYTES + width * height * 2;
     let workspace = psram
-        .reserve(RASTER_BYTES + width * height * 2)
+        .reserve(canvas_bytes + App::STRIP_BYTES)
+        .or_else(|| psram.reserve(canvas_bytes))
         .or_else(|| psram.reserve(RASTER_BYTES))
         .unwrap_or_default();
+    let wireless =
+        wifi::Resources::new(board.network, board.soc.entropy, board.soc.sha, &mut psram);
     unsafe extern "C" {
         static L2_RAM_START: u8;
         static _stack_start_cpu0: u8;
@@ -79,12 +82,18 @@ pub fn run() -> ! {
         memory.psram_reserved_bytes,
         memory.psram_capacity_bytes
     );
-    let sensor = TemperatureSensor::new(board.extras.tsens, Default::default()).ok();
+    let sensor = DieTemperature::new(board.soc.tsens).ok();
     board::p4::set_buffered_logging(true);
     let power = Power::take(runtime::idle_micros).expect("power manager already taken");
     runtime::run_with_hook(
-        board.runtime,
+        board.soc.runtime,
         |spawner, timers| {
+            let config = Config {
+                chip: "ESP32-P4",
+                core_id: 0,
+                brightness: persistence::init(board.soc.flash, spawner, power),
+                memory,
+            };
             let alarm_time = runtime::start_time(spawner, timers.timer0);
             let resources = Resources {
                 panel,
@@ -93,11 +102,12 @@ pub fn run() -> ! {
                 workspace,
             };
             spawner.spawn(button(board.boot).expect("BOOT task already spawned"));
+            spawner.spawn(wifi::task(wireless, power).expect("Wi-Fi task already spawned"));
             spawner.spawn(
                 ui(
                     spawner,
                     resources,
-                    memory,
+                    config,
                     power,
                     board.touch,
                     sensor,
@@ -114,29 +124,27 @@ pub fn run() -> ! {
 async fn ui(
     spawner: Spawner,
     resources: Resources<Delay>,
-    memory: SystemMemory,
+    config: Config,
     power: &'static Power,
     touch: TouchParts,
-    mut sensor: Option<TemperatureSensor<'static>>,
+    mut sensor: Option<DieTemperature>,
     alarm_time: &'static TaskTime,
 ) {
     let size = resources.panel.size();
-    let config = Config {
-        chip: "ESP32-P4",
-        core_id: 0,
-        memory,
-    };
+    let mut brightness = config.brightness;
     let initial = sample(&mut sensor, power.activity(), None);
     let mut app = App::new(config, initial);
+
     let mut demand = power.request_min_cpu(Speed::MIN);
 
     let result = UI_TIME
         .measure(p4::run(
             resources,
-            demo_ui::create,
+            || demo_ui::create().inspect(|ui| demo_ui::wifi::bind(ui, wifi::submit)),
             || {
                 // The TDDI reset is shared. Don't even construct the I2C controller
                 // until the first scanout has completed successfully.
+                wifi::ready();
                 spawner.spawn(touch_input(touch, size, power).expect("touch task already spawned"));
                 spawner.spawn(
                     monitor(sensor, alarm_time, power).expect("monitor task already spawned"),
@@ -145,15 +153,26 @@ async fn ui(
             || EVENTS.ready_to_receive(),
             || RASTER_OR_TOUCH.lock(),
             || power.lock_bus(),
-            |view, now_ms, _| {
+            |view, now_ms, _, strip| {
                 let update = app.tick(&EVENTS, view, now_ms);
-                demand.set_min(if view.is_touch_active() || app.is_drawing() {
-                    Speed::MAX
-                } else if update.delay_ms == 0 {
-                    PLAYBACK_FLOOR
-                } else {
-                    Speed::MIN
-                });
+                if brightness != update.brightness {
+                    brightness = update.brightness;
+                    persistence::changed(brightness);
+                }
+                demand.set_min(
+                    if update.slide.is_some()
+                        || view.is_touch_active()
+                        || view.is_animating()
+                        || app.is_drawing()
+                    {
+                        Speed::MAX
+                    } else if update.delay_ms == 0 {
+                        PLAYBACK_FLOOR
+                    } else {
+                        Speed::MIN
+                    },
+                );
+                app.paint_strip(view, strip);
                 update
             },
         ))
@@ -255,27 +274,19 @@ async fn button(mut boot: <P4DevKit as Model>::Button) {
         .await
 }
 
-fn sample(
-    sensor: &mut Option<TemperatureSensor<'_>>,
-    now: Activity,
-    cpu_percent: Option<u8>,
-) -> Sample {
+fn sample(sensor: &mut Option<DieTemperature>, now: Activity, cpu_percent: Option<u8>) -> Sample {
     Sample {
         at_ms: now.now_us / 1000,
         mhz: dfs::cpu_mhz(),
         cpu_percent,
         tasks: None,
-        celsius: sensor
-            .as_mut()
-            .and_then(|s| s.get_temperature().to_celsius())
-            // Valid range for the default P4 TSENS configuration.
-            .filter(|t| (-10.0..=80.0).contains(t)),
+        celsius: sensor.as_mut().and_then(DieTemperature::celsius),
     }
 }
 
 #[embassy_executor::task]
 async fn monitor(
-    mut sensor: Option<TemperatureSensor<'static>>,
+    mut sensor: Option<DieTemperature>,
     alarm_time: &'static TaskTime,
     power: &'static Power,
 ) {
@@ -288,6 +299,7 @@ async fn monitor(
                     alarm_time.micros(),
                     BUTTON_TIME.micros(),
                     MONITOR_TIME.micros(),
+                    wifi::TIME.micros(),
                 ]
             };
             let mut previous = counters();

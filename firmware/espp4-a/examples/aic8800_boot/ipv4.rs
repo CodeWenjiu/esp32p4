@@ -1,11 +1,14 @@
 //! Application policy for one authorized association. Only LAN needs raw sockets.
-use super::{adapter::SessionAdapter, check::Check};
+use super::check::Check;
 
-use board::smartarduino::sdio::{Channel, RxMeter, TransferError};
-use firmware_common::wifi::Wifi;
 use network::{
     Network, State,
     diagnostics::{Download, DownloadError, Event, SelfCheck, download},
+};
+use p4_wifi::{
+    Wifi,
+    aic8800::SessionAdapter,
+    sdio::{Channel, RxMeter, TransferError},
 };
 use wireless::{
     aic8800::{fullmac::Error, sta::Association},

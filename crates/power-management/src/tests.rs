@@ -279,6 +279,7 @@ fn same_level_guards_release_in_any_order() {
 fn nested_locks_defer_highest_min_and_service_lowers() {
     let fake = Fixture::new();
     let manager = PowerManager::new(&fake);
+    assert!(!manager.is_bus_locked());
     let outer = manager.lock_bus();
     let inner = manager.lock_bus();
     let low = manager.request_min_cpu(speed(250));
@@ -288,9 +289,11 @@ fn nested_locks_defer_highest_min_and_service_lowers() {
     assert!(!high.is_satisfied());
 
     drop(outer);
+    assert!(manager.is_bus_locked());
     assert_eq!(fake.applied.get(), Speed::BOOT);
     assert!(!high.is_satisfied());
     drop(inner);
+    assert!(!manager.is_bus_locked());
     assert_eq!(fake.applied.get(), speed(350));
     assert!(high.is_satisfied());
     assert!(low.is_satisfied());

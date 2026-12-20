@@ -1,0 +1,84 @@
+import { Night } from "theme.slint";
+import { Wifi, WifiAction, WifiIcon } from "wifi.slint";
+
+component AppRow inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <color> accent;
+    callback launch();
+    height: 110px; border-radius: 22px;
+    background: hit.pressed ? Night.control : Night.panel;
+    Rectangle {
+        x: 16px; y: 19px; width: 72px; height: 72px; border-radius: 18px;
+        background: root.accent;
+        @children
+    }
+    Text { x: 108px; y: 21px; text: root.title; font-size: 24px; color: Night.text; }
+    Text { x: 109px; y: 63px; width: 274px; overflow: elide;
+        text: root.subtitle; color: Night.secondary; }
+    Text { x: 391px; height: parent.height; vertical-alignment: center;
+        text: "→"; font-size: 26px; color: Night.secondary; }
+    hit := TouchArea { clicked => { root.launch(); } }
+}
+
+component AppList inherits Rectangle {
+    callback launch-pulse();
+    for i in 3 : Rectangle {
+        x: 20px; y: 25px + i * 12px; width: 7px; height: 7px;
+        border-radius: 3px; background: Night.lanes[i];
+        Rectangle { x: 13px; width: 22px; height: 7px; border-radius: 3px; background: Night.secondary; }
+    }
+    Text { x: 72px; y: 19px; text: "应用列表"; color: Night.text; font-size: 32px; }
+    Flickable {
+        x: 18px; y: 80px; width: parent.width - 36px; height: parent.height - 80px;
+        content-width: self.width; content-height: max(self.height, rows.preferred-height);
+        interactive: self.content-height > self.height;
+        mouse-drag-pan-enabled: true;
+        rows := VerticalLayout {
+            x: 0px; y: 0px; width: parent.width; height: self.preferred-height; spacing: 14px;
+            AppRow {
+                title: "Pulse / 08"; subtitle: "多点触控音序器"; accent: Night.violet-panel;
+                for i in 4 : Rectangle {
+                    x: 10px + i * 14px; y: 57px - self.height; width: 10px; height: 14px + i * 10px;
+                    background: Night.lanes[i]; border-radius: 5px;
+                }
+                launch => { root.launch-pulse(); }
+            }
+            if Wifi.enabled : AppRow {
+                title: "Wi-Fi"; subtitle: Wifi.address != "" ? Wifi.network : Wifi.status;
+                accent: Wifi.address != "" ? Night.mint-panel : Night.blue-panel;
+                WifiIcon { x: 16px; y: 16px; width: 40px; height: 40px; }
+                launch => { Wifi.action(WifiAction.open, 0, ""); }
+            }
+        }
+    }
+}
+
+// Only the handle follows a drag; keep both full screens out of the hot path.
+export component Navigation inherits SwipeGestureHandler {
+    in-out property <bool> apps-open;
+    callback launch-pulse();
+    handle-swipe-left: true;
+    handle-swipe-right: true;
+    private property <length> dx: self.current-position.x - self.pressed-position.x;
+    private property <length> dy: self.current-position.y - self.pressed-position.y;
+    swiped => {
+        if (abs(dx) >= 64px && abs(dx) > abs(dy)) {
+            root.apps-open = dx > 0px;
+        }
+    }
+    if root.apps-open : AppList {
+        x: 0px; y: 0px; width: parent.width; height: footer.y;
+        launch-pulse => { root.launch-pulse(); }
+    }
+    footer := TouchArea {
+        width: 176px; height: 40px;
+        x: (parent.width - self.width) / 2; y: parent.height - self.height;
+        clicked => { root.apps-open = !root.apps-open; }
+        Rectangle {
+            width: 128px; height: 6px; border-radius: 3px;
+            x: (parent.width - self.width) / 2 + (root.swiping ? clamp(root.dx / 4, -24px, 24px) : 0px);
+            y: 18px; background: footer.pressed || root.swiping ? Night.text : Night.secondary;
+        }
+    }
+}

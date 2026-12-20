@@ -1,10 +1,8 @@
 #![no_std]
 #![no_main]
 
-use board::{
-    Board,
-    smartarduino::{P4DevKit, sdio},
-};
+use board::{Board, smartarduino::P4DevKit};
+use p4_wifi::sdio;
 
 #[esp_hal::main]
 fn main() -> ! {

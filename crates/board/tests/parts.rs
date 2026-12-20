@@ -106,6 +106,11 @@ impl Touch for TouchB<'_> {
     }
 }
 
+struct TestSoc {
+    timer: Cell<u32>,
+    temperature: Cell<i16>,
+}
+
 struct TestModel<P, const N: usize, Net, D, T> {
     led: Option<TestLed>,
     pins: [P; N],
@@ -124,8 +129,7 @@ impl<P, const N: usize, Net, D, T> Model for TestModel<P, N, Net, D, T> {
     type Touch = T;
     type Graphics = ();
     type Extras = ();
-    type Runtime = ();
-    type Entropy = ();
+    type Soc = TestSoc;
     type Psram = ();
     fn map(peripherals: Self) -> Board<Self> {
         Board {
@@ -138,8 +142,10 @@ impl<P, const N: usize, Net, D, T> Model for TestModel<P, N, Net, D, T> {
             touch: peripherals.touch,
             graphics: (),
             extras: (),
-            runtime: (),
-            entropy: (),
+            soc: TestSoc {
+                timer: Cell::new(0),
+                temperature: Cell::new(24),
+            },
             psram: (),
         }
     }
@@ -200,6 +206,26 @@ where
     let report = ready(touch.read()).expect("report");
     assert_eq!(report, expected_report);
     (board.network, board.io)
+}
+
+#[test]
+fn chip_resources_need_no_network_or_screen() {
+    fn take_soc<M: Model<Soc = TestSoc>>(board: Board<M>) -> (TestSoc, M::Io) {
+        (board.soc, board.io)
+    }
+
+    let (soc, mut io) = take_soc(Board::<TestModel<PinA, 1, (), (), ()>>::new(TestModel {
+        led: None,
+        pins: [PinA(3)],
+        network: (),
+        display: (),
+        touch: (),
+    }));
+    let timer = soc.timer;
+    timer.set(1);
+    assert_eq!(soc.temperature.get(), 24);
+    assert_eq!(io.take(0), Some(PinA(3)));
+    assert_eq!(timer.get(), 1);
 }
 
 #[test]

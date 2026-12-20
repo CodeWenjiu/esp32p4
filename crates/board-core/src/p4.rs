@@ -3,9 +3,10 @@ use crate::{Button, Console, Led};
 use core::sync::atomic::{AtomicBool, Ordering};
 use esp_hal::{
     Blocking,
-    gpio::{Input, Level, Output, OutputPin},
-    peripherals::{ADC1, RNG, TIMG0, TIMG1},
+    gpio::{AnyPin, Input, Level, Output, OutputPin},
+    peripherals::{ADC1, FLASH, RNG, SDHOST, SHA, TIMG0, TIMG1, TSENS},
     rng::{Trng, TrngError, TrngSource},
+    tsens::{self, TemperatureSensor},
     uart::{RxError, UartRx},
 };
 
@@ -19,6 +20,48 @@ pub fn set_buffered_logging(enabled: bool) {
 
 pub fn is_buffered_logging() -> bool {
     BUFFER_LOGS.load(Ordering::Relaxed)
+}
+
+/// Pin-independent P4 resources. Moving a token out does not start the
+/// executor, initialize the sensor or claim any external memory layout.
+pub struct Soc {
+    pub runtime: RuntimeParts,
+    pub entropy: Entropy,
+    pub tsens: TSENS<'static>,
+    pub flash: FLASH<'static>,
+    pub sha: SHA<'static>,
+}
+
+pub struct DieTemperature(TemperatureSensor<'static>);
+
+impl DieTemperature {
+    pub fn new(tsens: TSENS<'static>) -> Result<Self, tsens::ConfigError> {
+        TemperatureSensor::new(tsens, Default::default()).map(Self)
+    }
+
+    pub fn celsius(&mut self) -> Option<f32> {
+        // Only the default TSENS measurement range is calibrated here.
+        self.0
+            .get_temperature()
+            .to_celsius()
+            .filter(|t| (-10.0..=80.0).contains(t))
+    }
+}
+
+/// The board must hand out the controller exactly once, to Slot 0 or Slot 1.
+pub struct SdioSlot1 {
+    pub host: SDHOST<'static>,
+    pub pins: SdioPins,
+}
+
+/// Slot 1 uses the P4 GPIO matrix, unlike the fixed IO_MUX on Slot 0.
+pub struct SdioPins {
+    pub clk: AnyPin<'static>,
+    pub cmd: AnyPin<'static>,
+    pub d0: AnyPin<'static>,
+    pub d1: AnyPin<'static>,
+    pub d2: AnyPin<'static>,
+    pub d3: AnyPin<'static>,
 }
 
 pub struct RuntimeParts {

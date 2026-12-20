@@ -3,7 +3,7 @@ use crate::{App, Clock, Config, Contact, Demo, Event, Mailbox, Sample, SystemMem
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
-use slint::Model;
+use slint::{ComponentHandle, Model};
 use slint_backend::Ui;
 use touch::Report;
 
@@ -34,6 +34,7 @@ pub(crate) fn launch(view: &Ui<Demo>) {
     let config = Config {
         chip: CHIP,
         core_id: CORE_ID,
+        brightness: 47,
         memory: SystemMemory {
             sram_capacity_bytes: 440 * 1024,
             stack_usage: || (3073, 112 * 1024),
@@ -55,7 +56,8 @@ pub(crate) fn launch(view: &Ui<Demo>) {
 
     let update = app.tick(&mailbox, view, 0);
     assert_eq!(update.delay_ms, 1000);
-    assert_eq!(update.brightness, 60);
+    assert_eq!(update.brightness, 47);
+    assert_eq!(ui.get_brightness(), 47);
     assert_eq!(ui.get_chip().as_str(), CHIP);
     assert_eq!(ui.get_core_id(), i32::from(CORE_ID));
     assert_eq!(ui.get_mhz(), 200);
@@ -84,7 +86,7 @@ pub(crate) fn launch(view: &Ui<Demo>) {
     mailbox.try_send(Event::Sample(duplicate)).unwrap();
     let update = app.tick(&mailbox, view, 500);
     assert_eq!(update.delay_ms, 1000);
-    assert_eq!(update.brightness, 60);
+    assert_eq!(update.brightness, 47);
     assert_eq!(ui.get_load(), 8);
     assert_eq!(ui.get_mhz(), 200);
     assert_eq!(ui.get_temperature().as_str(), "46.2");
@@ -96,13 +98,13 @@ pub(crate) fn launch(view: &Ui<Demo>) {
         at_ms: 1_000,
         mhz: 100,
         cpu_percent: Some(96),
-        tasks: crate::TaskLoad::between([0; 5], [850_400, 45_600, 1_000, 10, 999], 1_000_000),
+        tasks: crate::TaskLoad::between([0; 6], [850_400, 45_600, 1_000, 10, 999, 2580], 1_000_000),
         celsius: Some(52.5),
     };
     mailbox.try_send(Event::Sample(next)).unwrap();
     let update = app.tick(&mailbox, view, 1_000);
     assert_eq!(update.delay_ms, 1000);
-    assert_eq!(update.brightness, 60);
+    assert_eq!(update.brightness, 47);
     assert_eq!(ui.get_load(), 96);
     assert_eq!(ui.get_task_load().row_data(0), Some(850));
     assert_eq!(ui.get_task_load().row_data(1), Some(46));
@@ -136,12 +138,68 @@ pub(crate) fn launch(view: &Ui<Demo>) {
         assert!(!glyphs[..i].contains(glyph), "missing Han glyph in title");
     }
     assert!(!view.draw(&mut frame));
+    wifi_flow(view);
+    assert!(ui.get_overview());
+    swipe(view, &[(64, 380), (190, 390), (362, 392)]);
+    assert!(ui.get_apps_open());
+    mailbox.try_send(Event::Button).unwrap();
+    app.tick(&mailbox, view, 1_000);
+    assert!(ui.get_overview());
+
+    // Page transitions surface their direction through App::tick, driven by
+    // real Contact reports through the ordered mailbox.
+    let mut nav = Contact::new((480, 854));
+    let drag = |app: &mut App, nav: &mut Contact, points: &[(u16, u16)]| {
+        for &(x, y) in points {
+            if let Some(event) = nav.update(Report::Single { id: 0, x, y }) {
+                mailbox.try_send(event).unwrap();
+            }
+        }
+        if let Some(event) = nav.update(Report::Released) {
+            mailbox.try_send(event).unwrap();
+        }
+        app.tick(&mailbox, view, 1_000).slide
+    };
+    assert_eq!(drag(&mut app, &mut nav, &[(100, 300), (140, 300)]), None);
+    assert!(ui.get_overview());
+    assert_eq!(
+        drag(&mut app, &mut nav, &[(80, 300), (150, 300), (290, 305)]),
+        Some(slint_backend::Slide::Right)
+    );
+    assert!(ui.get_apps_open() && !ui.get_overview());
+    assert_eq!(
+        drag(&mut app, &mut nav, &[(350, 250), (270, 250), (115, 250)]),
+        Some(slint_backend::Slide::Left)
+    );
+    assert!(ui.get_overview() && !ui.get_apps_open());
+    assert_eq!(
+        drag(&mut app, &mut nav, &[(80, 300), (150, 300), (290, 305)]),
+        Some(slint_backend::Slide::Right)
+    );
+    assert_eq!(
+        drag(&mut app, &mut nav, &[(230, 135)]),
+        Some(slint_backend::Slide::Left)
+    );
+    assert!(ui.get_pulse_open());
+    assert_eq!(
+        drag(&mut app, &mut nav, &[(396, 40)]),
+        Some(slint_backend::Slide::Right)
+    );
+    assert!(!ui.get_pulse_open() && ui.get_apps_open());
+    assert_eq!(
+        drag(&mut app, &mut nav, &[(350, 250), (270, 250), (115, 250)]),
+        Some(slint_backend::Slide::Left)
+    );
+    assert!(ui.get_overview());
 
     // The brightness track spans x=168..378 for 5..100; drags past either end clamp.
+    swipe(view, &[(168, 776), (274, 776), (378, 776)]);
+    assert!(ui.get_overview());
+    assert_eq!(ui.get_brightness(), 100);
     view.handle_touch(Report::Single {
         id: 0,
         x: 273,
-        y: 672,
+        y: 776,
     });
     assert_eq!(ui.get_brightness(), 53);
     for (x, expected) in [
@@ -151,12 +209,13 @@ pub(crate) fn launch(view: &Ui<Demo>) {
         (120, 5),
         (294, BRIGHTNESS),
     ] {
-        view.handle_touch(Report::Single { id: 0, x, y: 672 });
+        view.handle_touch(Report::Single { id: 0, x, y: 776 });
         assert_eq!(ui.get_brightness(), expected, "brightness at x={x}");
     }
     view.handle_touch(Report::Released);
     assert!(!view.is_touch_active());
     assert_eq!(ui.get_brightness(), BRIGHTNESS);
+    assert!(ui.get_overview());
     let update = app.tick(&mailbox, view, 1_000);
     assert_eq!(update.delay_ms, 1000);
     assert_eq!(update.brightness, BRIGHTNESS as u8);
@@ -165,7 +224,7 @@ pub(crate) fn launch(view: &Ui<Demo>) {
     // not turn its trailing release into a click on the newly visible page.
     let mut contact = Contact::new((480, 854));
     for x in [168, 378, 294] {
-        let event = contact.update(Report::Single { id: 0, x, y: 672 }).unwrap();
+        let event = contact.update(Report::Single { id: 0, x, y: 776 }).unwrap();
         mailbox.try_send(event).unwrap();
     }
     mailbox.try_send(Event::Button).unwrap();
@@ -195,12 +254,340 @@ pub(crate) fn launch(view: &Ui<Demo>) {
     assert_eq!(update.delay_ms, 1000);
     assert_eq!(update.brightness, BRIGHTNESS as u8);
     assert_eq!(ui.get_heap_used_kib(), 121);
-    tap(view, 230, 752);
+    tap(view, 230, 835);
+    assert!(ui.get_apps_open());
+    tap(view, 230, 135);
     assert!(!view.is_touch_active());
     assert!(ui.get_pulse_open());
     assert_eq!(ui.get_brightness(), BRIGHTNESS);
     assert!(ui.get_playing());
     assert_eq!(ui.get_bpm(), 120);
+}
+
+fn swipe(view: &Ui<Demo>, points: &[(u16, u16)]) {
+    let mut input = crate::input::Input::default();
+    for &(x, y) in points {
+        input.handle(view, Report::Single { id: 0, x, y });
+    }
+    input.handle(view, Report::Released);
+}
+
+fn wifi_flow(view: &Ui<Demo>) {
+    use crate::WifiPhase;
+    use crate::wifi::{self, Network, Notice, Request, Security};
+    use std::{cell::RefCell, net::Ipv4Addr, rc::Rc};
+    let ui = &view.component;
+    let sent = Rc::new(RefCell::new(Vec::<String>::new()));
+    let log = sent.clone();
+    wifi::bind(ui, move |r| {
+        log.borrow_mut().push(match r {
+            Request::Scan => "scan".to_owned(),
+            Request::Join { index, password } => {
+                format!("join({index},{:?})", String::from_utf8_lossy(password))
+            }
+            Request::Disconnect => "disconnect".to_owned(),
+            Request::Reconnect { index } => format!("reconnect({index})"),
+            Request::Forget => "forget".to_owned(),
+        });
+    });
+    let wifi = ui.global::<crate::Wifi>();
+    let mut frame = vec![0u16; 480 * 854];
+    let mut draw = || view.draw(&mut frame);
+    let net = |name: &str, security: Security| Network {
+        ssid: core::array::from_fn(|i| name.as_bytes().get(i).copied().unwrap_or(0)),
+        len: name.len() as u8,
+        bssid: [0; 6],
+        rssi: -55,
+        security,
+    };
+    draw();
+    swipe(view, &[(350, 250), (300, 250), (235, 250)]);
+    swipe(view, &[(50, 250), (85, 250)]);
+    swipe(view, &[(50, 250), (125, 450)]);
+    assert!(ui.get_overview());
+    swipe(view, &[(80, 300), (150, 300), (290, 305)]);
+    draw();
+    assert!(ui.get_apps_open() && !ui.get_overview());
+    assert!(!wifi.get_opened() && !ui.get_pulse_open() && sent.borrow().is_empty());
+    // Start on Wi-Fi: horizontal navigation must not launch or scan.
+    swipe(view, &[(350, 253), (270, 253), (115, 250)]);
+    draw();
+    assert!(ui.get_overview() && sent.borrow().is_empty());
+    swipe(view, &[(100, 835), (210, 835), (335, 835)]);
+    draw();
+    assert!(ui.get_apps_open());
+    tap(view, 350, 255);
+    assert_eq!((wifi.get_opened(), wifi.get_busy()), (true, true));
+    assert_eq!(*sent.borrow(), vec!["scan".to_owned()]);
+    wifi::update(ui, Notice::Found(net("Lab", Security::Wpa2)));
+    wifi::update(ui, Notice::Found(net("Guest", Security::Open)));
+    wifi::update(ui, Notice::Found(net("Legacy", Security::Unsupported)));
+    wifi::update(ui, Notice::Complete);
+    assert_eq!((wifi.get_busy(), wifi.get_rows().row_count()), (false, 3));
+    draw();
+    tap(view, 120, 429);
+    assert_eq!(wifi.get_selected(), -1);
+    tap(view, 120, 251);
+    assert_eq!(wifi.get_selected(), 0);
+    draw();
+    tap(view, 33, 514);
+    tap(view, 217, 579);
+    assert_eq!((wifi.get_length(), wifi.get_mask().as_str()), (2, "●●"));
+    tap(view, 417, 644);
+    tap(view, 417, 644);
+    assert_eq!((wifi.get_length(), wifi.get_mask().as_str()), (0, ""));
+    for _ in 0..65 {
+        tap(view, 33, 449);
+    }
+    assert_eq!(wifi.get_length(), 63);
+    assert_eq!(wifi.get_mask().as_str().chars().count(), 22);
+    tap(view, 400, 39);
+    assert_eq!((wifi.get_selected(), wifi.get_length()), (-1, 0));
+    assert_eq!((wifi.get_mask().as_str(), sent.borrow().len()), ("", 1));
+    draw();
+    tap(view, 120, 251);
+    draw();
+    tap(view, 33, 384);
+    tap(view, 240, 780);
+    assert_eq!(sent.borrow().len(), 1);
+    for col in 1..8 {
+        tap(view, 33 + 46 * col, 384);
+    }
+    draw();
+    tap(view, 240, 780);
+    assert_eq!(wifi.get_network().as_str(), "Lab");
+    assert_eq!(wifi.get_selected(), -1);
+    assert_eq!(sent.borrow().last().unwrap(), "join(0,\"12345678\")");
+    wifi::update(ui, Notice::Dhcp);
+    assert!(wifi.get_linked() && !wifi.get_busy() && wifi.get_address().is_empty());
+    wifi::update(ui, Notice::Online(Ipv4Addr::new(192, 168, 4, 20)));
+    assert_eq!(wifi.get_address().as_str(), "192.168.4.20");
+    assert_eq!(wifi.get_status().as_str(), "已连接");
+    draw();
+    tap(view, 400, 39);
+    assert!(!wifi.get_opened() && wifi.get_linked());
+    assert_eq!(sent.borrow().len(), 2);
+    draw();
+    assert!(ui.get_apps_open());
+    tap(view, 350, 255);
+    assert!(wifi.get_opened() && wifi.get_linked());
+    assert_eq!(sent.borrow().len(), 2);
+    draw();
+    tap(view, 381, 141);
+    assert!(wifi.get_busy());
+    assert_eq!(sent.borrow().last().unwrap(), "disconnect");
+    wifi::update(ui, Notice::Disconnected);
+    assert!(!wifi.get_linked() && !wifi.get_busy() && wifi.get_address().is_empty());
+    assert_eq!(wifi.get_status().as_str(), "已断开");
+    draw();
+    tap(view, 381, 141);
+    assert!(wifi.get_busy());
+    for i in 0..wifi::MAX_NETWORKS - 1 {
+        let mut ap = net(&format!("Lab {i}"), Security::Wpa2);
+        ap.rssi = -55 - i as i8;
+        wifi::update(ui, Notice::Found(ap));
+    }
+    wifi::update(ui, Notice::Found(net("Guest", Security::Open)));
+    wifi::update(ui, Notice::Complete);
+    draw();
+    let mut cache = wifi::ListCache::default();
+    let mut strip = slint_backend::Strip::new(vec![0; wifi::STRIP_BYTES].leak(), (480, 854));
+    let mut reference = vec![0u16; 480 * 854];
+    for offset in [0, 13, 89, 354, 1501, 0] {
+        wifi.set_scroll_y(-(offset as f32));
+        wifi.set_cached(false);
+        ui.window().request_redraw();
+        view.draw(&mut reference);
+        cache.update(view, &mut strip);
+        assert!(wifi.get_cached());
+        let mut actual = vec![0u16; 480 * 854];
+        strip.copy_cpu(&mut actual);
+        for y in 211..838 {
+            let row = y * 480 + 18..y * 480 + 462;
+            if let Some(x) = actual[row.clone()]
+                .iter()
+                .zip(&reference[row])
+                .position(|(a, b)| a != b)
+            {
+                panic!(
+                    "cached Wi-Fi mismatch at offset {offset}, x={}, y={y}: {} vs {}",
+                    x + 18,
+                    actual[y * 480 + 18 + x],
+                    reference[y * 480 + 18 + x]
+                );
+            }
+        }
+        draw();
+    }
+    let mut actual = vec![0u16; 480 * 854];
+    strip.take_changed();
+    cache.update(view, &mut strip);
+    assert!(!strip.take_changed());
+    wifi.set_pressed(1);
+    cache.update(view, &mut strip);
+    assert!(strip.take_changed());
+    strip.copy_cpu(&mut actual);
+    assert_ne!(actual[305 * 480 + 90], reference[305 * 480 + 90]);
+    assert_eq!(actual[216 * 480 + 90], reference[216 * 480 + 90]);
+    wifi.set_pressed(-1);
+    cache.update(view, &mut strip);
+    strip.copy_cpu(&mut actual);
+    assert_eq!(actual[305 * 480 + 90], reference[305 * 480 + 90]);
+    for _ in 0..4 {
+        swipe(view, &[(120, 790), (120, 720), (120, 260)]);
+        cache.update(view, &mut strip);
+        draw();
+        assert_eq!(wifi.get_selected(), -1);
+    }
+    let bottom = wifi.get_scroll_y();
+    assert!(bottom < -1400.0, "did not reach last network: {bottom}");
+    tap(view, 120, 795);
+    let last = wifi::MAX_NETWORKS - 1;
+    assert_eq!((wifi.get_selected(), sent.borrow().len()), (last as i32, 4));
+    cache.update(view, &mut strip);
+    assert!(!wifi.get_cached());
+    draw();
+    tap(view, 400, 39);
+    cache.update(view, &mut strip);
+    assert!(wifi.get_cached());
+    draw();
+    assert_eq!(wifi.get_scroll_y(), bottom);
+    tap(view, 120, 795);
+    cache.update(view, &mut strip);
+    draw();
+    tap(view, 240, 780);
+    assert_eq!(wifi.get_network().as_str(), "Guest");
+    assert_eq!(sent.borrow().len(), 5);
+    assert_eq!(sent.borrow().last().unwrap(), &format!("join({last},\"\")"));
+    wifi::update(ui, Notice::Disconnected);
+    tap(view, 381, 141);
+    cache.update(view, &mut strip);
+    for i in 0..8 {
+        wifi::update(
+            ui,
+            Notice::Found(net(&format!("Other {i}"), Security::Open)),
+        );
+    }
+    wifi::update(ui, Notice::Complete);
+    cache.update(view, &mut strip);
+    assert!(wifi.get_cached());
+    assert_eq!(wifi.get_scroll_y(), 0.0);
+    strip.copy_cpu(&mut actual);
+    assert_ne!(
+        &actual[221 * 480..251 * 480],
+        &reference[221 * 480..251 * 480]
+    );
+    cache.update(view, &mut slint_backend::Strip::new(&mut [], (480, 854)));
+    assert!(!wifi.get_cached());
+    tap(view, 400, 39);
+    assert!(!wifi.get_opened() && !wifi.get_linked());
+    assert!(ui.get_apps_open());
+    draw();
+    tap(view, 235, 835);
+    assert!(ui.get_overview());
+    draw();
+
+    // Remembered WPA2 interactions and background scan notifications.
+    let count = sent.borrow().len();
+    wifi::update(ui, Notice::AutoScanning);
+    assert!(!wifi.get_opened());
+    assert_eq!(
+        (wifi.get_phase(), wifi.get_rows().row_count()),
+        (WifiPhase::Scanning, 0)
+    );
+    assert_eq!(wifi.get_saved_index(), -1);
+    // Opening during a background scan shows it without submitting another scan.
+    swipe(view, &[(80, 300), (150, 300), (290, 305)]);
+    draw();
+    assert!(ui.get_apps_open());
+    tap(view, 350, 255);
+    assert!(wifi.get_opened());
+    assert_eq!(wifi.get_phase(), WifiPhase::Scanning);
+    assert_eq!(sent.borrow().len(), count);
+    // Close; an empty background result may be rescanned when reopened.
+    tap(view, 400, 39);
+    assert!(!wifi.get_opened());
+    wifi::update(ui, Notice::Complete);
+    assert_eq!(wifi.get_phase(), WifiPhase::Empty);
+    tap(view, 350, 255);
+    assert!(wifi.get_opened());
+    assert_eq!(wifi.get_phase(), WifiPhase::Scanning);
+    assert_eq!(sent.borrow().len(), count + 1);
+    assert_eq!(sent.borrow().last().unwrap(), "scan");
+    // Remembered and SavedIndex arrive before Complete without changing phase.
+    wifi::update(ui, Notice::Found(net("Lab", Security::Wpa2)));
+    wifi::update(ui, Notice::Found(net("Guest", Security::Open)));
+    wifi::update(ui, Notice::Remembered(true));
+    wifi::update(ui, Notice::SavedIndex(0));
+    assert_eq!(wifi.get_phase(), WifiPhase::Scanning);
+    assert_eq!((wifi.get_remembered(), wifi.get_saved_index()), (true, 0));
+    wifi::update(ui, Notice::Complete);
+    assert_eq!(wifi.get_phase(), WifiPhase::Ready);
+    draw();
+    // Select the saved WPA2 entry and connect without typing a password.
+    tap(view, 120, 251);
+    assert_eq!(wifi.get_selected(), 0);
+    assert_eq!(wifi.get_length(), 0);
+    tap(view, 240, 780);
+    assert_eq!(wifi.get_selected(), -1);
+    assert_eq!(wifi.get_phase(), WifiPhase::Joining);
+    assert_eq!(wifi.get_network().as_str(), "Lab");
+    assert_eq!(wifi.get_rows().row_count(), 0);
+    assert_eq!(sent.borrow().len(), count + 2);
+    assert_eq!(sent.borrow().last().unwrap(), "reconnect(0)");
+    // Reconnecting notice mirrors the joining state.
+    wifi::update(ui, Notice::Reconnecting(net("Lab", Security::Wpa2)));
+    assert_eq!(wifi.get_phase(), WifiPhase::Joining);
+    assert_eq!(wifi.get_network().as_str(), "Lab");
+    assert_eq!(wifi.get_rows().row_count(), 0);
+    // Forget remains available while online and never disconnects.
+    wifi::update(ui, Notice::Dhcp);
+    wifi::update(ui, Notice::Online(Ipv4Addr::new(192, 168, 4, 21)));
+    assert!(wifi.get_linked());
+    draw();
+    tap(view, 250, 39);
+    assert_eq!((wifi.get_remembered(), wifi.get_saved_index()), (false, -1));
+    assert_eq!(wifi.get_phase(), WifiPhase::Online);
+    assert!(wifi.get_linked());
+    assert_eq!(sent.borrow().len(), count + 3);
+    assert_eq!(sent.borrow().last().unwrap(), "forget");
+    draw();
+    // Disconnect, then rescan and override the saved credential with input.
+    tap(view, 381, 141);
+    assert_eq!(wifi.get_phase(), WifiPhase::Leaving);
+    assert_eq!(sent.borrow().last().unwrap(), "disconnect");
+    wifi::update(ui, Notice::Disconnected);
+    draw();
+    tap(view, 381, 141);
+    assert_eq!(wifi.get_phase(), WifiPhase::Scanning);
+    wifi::update(ui, Notice::Found(net("Lab", Security::Wpa2)));
+    wifi::update(ui, Notice::Remembered(true));
+    wifi::update(ui, Notice::SavedIndex(0));
+    wifi::update(ui, Notice::Complete);
+    draw();
+    tap(view, 120, 251);
+    tap(view, 33, 384);
+    let before = sent.borrow().len();
+    tap(view, 240, 780);
+    assert_eq!(sent.borrow().len(), before);
+    assert_eq!(wifi.get_selected(), 0);
+    for col in 1..8 {
+        tap(view, 33 + 46 * col, 384);
+    }
+    draw();
+    tap(view, 240, 780);
+    assert_eq!(wifi.get_phase(), WifiPhase::Joining);
+    assert_eq!(sent.borrow().last().unwrap(), "join(0,\"12345678\")");
+    assert_eq!(sent.borrow().len(), before + 1);
+    // Restore the closed overview state expected by the remaining tests.
+    wifi::update(ui, Notice::JoinFailed);
+    draw();
+    tap(view, 400, 39);
+    assert!(!wifi.get_opened());
+    draw();
+    tap(view, 235, 835);
+    assert!(ui.get_overview());
+    draw();
 }
 
 pub(crate) fn return_and_resume(view: &Ui<Demo>) {
@@ -232,6 +619,10 @@ pub(crate) fn return_and_resume(view: &Ui<Demo>) {
     tap(view, 396, 40);
     assert!(!ui.get_pulse_open());
     assert_eq!(ui.get_brightness(), BRIGHTNESS);
+    assert!(ui.get_apps_open());
+    assert!(!home.update(ui, 22_300, Some(12)));
+    swipe(view, &[(395, 530), (268, 530), (55, 510)]);
+    assert!(ui.get_overview());
     // A return within the same sampling window still refreshes Home immediately.
     assert!(home.update(ui, 22_500, Some(12)));
     assert_eq!(ui.get_load(), 12);
@@ -248,7 +639,8 @@ pub(crate) fn return_and_resume(view: &Ui<Demo>) {
     assert_eq!(clock.tick(ui, 25_000), 1000);
     assert_eq!(clock.phase, 30_000);
 
-    tap(view, 230, 752);
+    swipe(view, &[(100, 350), (245, 350)]);
+    tap(view, 230, 135);
     assert!(ui.get_pulse_open());
     assert_eq!(ui.get_brightness(), BRIGHTNESS);
     assert_eq!(ui.get_bpm(), bpm);

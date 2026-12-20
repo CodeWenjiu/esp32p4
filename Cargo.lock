@@ -28,6 +28,7 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -551,19 +552,14 @@ dependencies = [
 name = "board"
 version = "0.1.0"
 dependencies = [
- "aligned",
  "board-core",
  "critical-section",
  "display",
- "embassy-futures",
  "embedded-io 0.7.1",
  "esp-hal",
  "esp-log",
- "sdio",
  "static_cell",
  "touch",
- "wireless",
- "zeroize",
 ]
 
 [[package]]
@@ -1443,6 +1439,7 @@ dependencies = [
  "slint-backend",
  "slint-build",
  "touch",
+ "zeroize",
 ]
 
 [[package]]
@@ -2455,8 +2452,6 @@ dependencies = [
  "defmt 1.2.0",
  "esp-bootloader-esp-idf",
  "esp-hal",
- "network",
- "p4-runtime",
 ]
 
 [[package]]
@@ -2464,6 +2459,7 @@ name = "firmware-espp4-a"
 version = "0.1.0"
 dependencies = [
  "board",
+ "bytemuck",
  "defmt 1.2.0",
  "demo-ui",
  "display",
@@ -2474,7 +2470,12 @@ dependencies = [
  "esp-hal",
  "firmware-common",
  "network",
+ "p4-runtime",
+ "p4-wifi",
+ "pbkdf2",
  "power-management",
+ "settings",
+ "sha1",
  "slint-backend",
  "static_cell",
  "touch",
@@ -4759,6 +4760,7 @@ dependencies = [
  "clap",
  "console",
  "espflash",
+ "firmware-common",
  "md-5 0.11.0",
  "miette",
  "pbkdf2",
@@ -4785,6 +4787,21 @@ dependencies = [
  "esp-hal",
  "riscv",
  "static_cell",
+]
+
+[[package]]
+name = "p4-wifi"
+version = "0.1.0"
+dependencies = [
+ "aligned",
+ "board-core",
+ "embassy-futures",
+ "embedded-hal-async",
+ "esp-hal",
+ "network",
+ "sdio",
+ "wireless",
+ "zeroize",
 ]
 
 [[package]]
@@ -5670,6 +5687,16 @@ dependencies = [
  "scopeguard",
  "unescaper",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "settings"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "aes-kw",
+ "crc32fast",
+ "zeroize",
 ]
 
 [[package]]

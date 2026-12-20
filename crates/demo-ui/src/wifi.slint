@@ -1,0 +1,212 @@
+import { Night } from "theme.slint";
+
+export struct WifiRow { name: string, detail: string, signal: int, secure: bool, supported: bool }
+export enum WifiAction { open, back, scan, choose, key, erase, join, disconnect, forget }
+export enum WifiPhase { idle, scanning, empty, ready, joining, dhcp, online, leaving, offline, rejected, lost, timeout, failed }
+export global Wifi {
+    in-out property <bool> enabled;
+    in-out property <bool> opened;
+    in-out property <WifiPhase> phase;
+    out property <bool> busy: phase == WifiPhase.scanning || phase == WifiPhase.joining || phase == WifiPhase.leaving;
+    out property <bool> linked: phase == WifiPhase.dhcp || phase == WifiPhase.online || phase == WifiPhase.leaving;
+    out property <bool> failed: phase == WifiPhase.failed;
+    out property <string> status: phase == WifiPhase.scanning ? "正在搜索…"
+        : phase == WifiPhase.empty ? "未找到网络"
+        : phase == WifiPhase.ready ? "选择网络"
+        : phase == WifiPhase.joining ? "正在连接…"
+        : phase == WifiPhase.dhcp ? "正在获取地址…"
+        : phase == WifiPhase.online ? "已连接"
+        : phase == WifiPhase.leaving ? "正在断开"
+        : phase == WifiPhase.offline ? "已断开"
+        : phase == WifiPhase.rejected ? "连接失败，检查密码或信号"
+        : phase == WifiPhase.lost ? "连接已中断"
+        : phase == WifiPhase.timeout ? "获取地址超时"
+        : phase == WifiPhase.failed ? "无线异常，请断电重启" : "未连接";
+    public pure function description(ap: WifiRow) -> string {
+        return (!ap.supported ? "不支持" : ap.secure ? "WPA2" : "开放") + "  /  " + ap.detail;
+    }
+    in-out property <string> address;
+    in-out property <string> network;
+    in-out property <[WifiRow]> rows;
+    in-out property <length> scroll-y;
+    in-out property <bool> cached;
+    in-out property <int> pressed: -1;
+    in-out property <int> selected: -1;
+    in-out property <int> length;
+    in-out property <string> mask;
+    in-out property <bool> remembered;
+    in-out property <int> saved-index: -1;
+    callback action(WifiAction, int, string);
+}
+
+export component WifiIcon inherits Image {
+    source: Wifi.address != "" || Wifi.busy || Wifi.linked ? @image-url("../icons/wifi.svg") : @image-url("../icons/wifi-off.svg");
+    colorize: Wifi.failed ? Night.rose : Wifi.busy || Wifi.phase == WifiPhase.dhcp ? Night.amber
+        : Wifi.address != "" ? Night.mint : Night.blue;
+}
+
+component NetworkCard inherits Rectangle {
+    in property <WifiRow> ap;
+    in property <bool> saved;
+    in property <bool> pressed;
+    border-radius: 16px; background: pressed ? Night.control : Night.panel;
+    Image { x: 14px; y: 23px; width: 34px; height: 34px;
+        source: parent.ap.signal >= -60 ? @image-url("../icons/wifi.svg")
+            : parent.ap.signal >= -75 ? @image-url("../icons/wifi-medium.svg") : @image-url("../icons/wifi-low.svg");
+        colorize: !parent.ap.supported ? Night.secondary : parent.ap.signal >= -67 ? Night.mint : Night.amber; }
+    Text { x: 60px; y: 10px; width: 260px; overflow: elide; font-size: 21px;
+        text: parent.ap.name; color: parent.ap.supported ? Night.text : Night.secondary; }
+    Text { x: 60px; y: 45px; text: Wifi.description(parent.ap) + (parent.saved ? "  /  已记住" : ""); color: Night.secondary; font-size: 15px; }
+    Text { x: 328px; y: 25px; width: 96px; horizontal-alignment: right;
+        text: "\{parent.ap.signal} dBm"; color: Night.secondary; }
+}
+
+export component NetworkTile inherits Window {
+    width: 480px; height: 89px; default-font-size: 16px;
+    background: Night.base;
+    in property <WifiRow> ap;
+    in property <bool> saved;
+    in property <bool> pressed;
+    NetworkCard { x: 18px; y: 0px; width: 444px; height: 81px; ap: root.ap; saved: root.saved; pressed: root.pressed; }
+}
+
+component Networks inherits Rectangle {
+    // One extra row covers partially visible items. Reuse the same delegates
+    // even when all 24 networks are present, keeping the UI heap bounded.
+    private property <length> pitch: 89px;
+    private property <int> slots: ceil(self.height / self.pitch) + 1;
+    private property <int> first: clamp(floor(-list.content-y / self.pitch), 0, max(0, Wifi.rows.length - self.slots));
+    // Removing the opaque backing also invalidates the old cached viewport.
+    if Wifi.cached : Rectangle { background: Night.base; }
+    list := Flickable {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        content-width: self.width;
+        content-height: max(self.height, Wifi.rows.length * root.pitch - 8px);
+        content-y <=> Wifi.scroll-y;
+        interactive: self.content-height > self.height;
+        mouse-drag-pan-enabled: true;
+        for i in min(root.slots, Wifi.rows.length) : Rectangle {
+            property <int> row-index: root.first + i;
+            property <WifiRow> ap: Wifi.rows[self.row-index];
+            x: 0px; y: self.row-index * root.pitch; width: root.width; height: root.pitch - 8px;
+            if !Wifi.cached : NetworkCard { ap: parent.ap;
+                saved: Wifi.remembered && Wifi.saved-index == parent.row-index && parent.ap.secure;
+                pressed: hit.pressed; }
+            hit := TouchArea { enabled: parent.ap.supported;
+                changed pressed => { Wifi.pressed = self.pressed ? parent.row-index : -1; }
+                clicked => { Wifi.action(WifiAction.choose, parent.row-index, ""); } }
+        }
+    }
+    if list.content-height > list.height : Rectangle {
+        x: parent.width + 5px; width: 4px; border-radius: 2px; background: Night.rail;
+        height: list.height * (list.height / list.content-height);
+        y: clamp(-list.content-y * (list.height / list.content-height), 0px, list.height - self.height);
+    }
+}
+
+component Button inherits Rectangle {
+    in property <string> label;
+    in property <color> ink: Night.text;
+    in property <color> fill: Night.control;
+    in property <bool> enabled: true;
+    callback activate();
+    border-radius: 12px;
+    background: hit.pressed ? Night.rail : root.enabled ? root.fill : Night.panel;
+    Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center;
+        text: root.label; font-size: 19px; color: root.enabled ? root.ink : Night.secondary; }
+    hit := TouchArea { enabled: root.enabled; clicked => { root.activate(); } }
+}
+
+component Keyboard inherits Rectangle {
+    private property <bool> caps;
+    private property <bool> symbols;
+    private property <[string]> keys: symbols ? [
+        "!", "@", "#", "$", "%", "^", "&", "*", "(", ")",
+        "-", "_", "=", "+", "[", "]", "{", "}", "|", "\\",
+        ";", ":", "'", "\"", ",", ".", "<", ">", "/", "?",
+        "`", "~", "1", "2", "3", "4", "5", "6", "7", "8"
+    ] : caps ? [
+        "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
+        "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P",
+        "A", "S", "D", "F", "G", "H", "J", "K", "L", "-",
+        "Z", "X", "C", "V", "B", "N", "M", "_", ".", "@"
+    ] : [
+        "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
+        "q", "w", "e", "r", "t", "y", "u", "i", "o", "p",
+        "a", "s", "d", "f", "g", "h", "j", "k", "l", "-",
+        "z", "x", "c", "v", "b", "n", "m", "_", ".", "@"
+    ];
+    for key[i] in root.keys : Button {
+        x: mod(i, 10) * 46px; y: floor(i / 10) * 65px; width: 42px; height: 59px;
+        label: key; activate => { Wifi.action(WifiAction.key, 0, key); }
+    }
+    Button { x: 0px; y: 260px; width: 91px; height: 59px; label: root.caps ? "大写" : "小写";
+        ink: Night.blue; activate => { root.symbols = false; root.caps = !root.caps; } }
+    Button { x: 96px; y: 260px; width: 84px; height: 59px; label: root.symbols ? "ABC" : "#+=";
+        ink: Night.blue; activate => { root.symbols = !root.symbols; } }
+    Button { x: 185px; y: 260px; width: 164px; height: 59px; label: "空格";
+        activate => { Wifi.action(WifiAction.key, 0, " "); } }
+    Button { x: 354px; y: 260px; width: 102px; height: 59px; label: "删除"; ink: Night.rose;
+        activate => { Wifi.action(WifiAction.erase, 0, ""); } }
+}
+
+export component WifiPanel inherits Rectangle {
+    background: Night.base;
+    WifiIcon { x: 18px; y: 19px; width: 40px; height: 40px; }
+    Text { x: 70px; y: 19px; text: "Wi-Fi"; font-size: 32px; color: Night.text; }
+    Button { x: 338px; y: 12px; width: 124px; height: 54px;
+        label: Wifi.selected >= 0 ? "←  返回" : "←  应用";
+        activate => { Wifi.action(WifiAction.back, 0, ""); } }
+    if Wifi.selected < 0 && Wifi.remembered : Button {
+        x: 184px; y: 16px; width: 132px; height: 46px;
+        label: "忘记网络"; ink: Night.rose; enabled: !Wifi.busy && Wifi.phase != WifiPhase.dhcp;
+        activate => { Wifi.action(WifiAction.forget, 0, ""); } }
+    if Wifi.selected < 0 : Rectangle {
+        x: 18px; y: 86px; width: 444px; height: 752px;
+        Rectangle { x: 0px; y: 0px; width: parent.width; height: 110px; border-radius: 20px;
+            background: Wifi.linked ? Night.mint-panel : Night.blue-panel;
+            Text { x: 18px; y: 15px; width: 270px; text: Wifi.status; overflow: elide;
+                font-size: 21px; color: Wifi.linked ? Night.mint : Night.text; }
+            Text { x: 18px; y: 61px; width: 268px; overflow: elide; color: Night.secondary;
+                text: Wifi.network == "" ? "2.4 GHz  /  信道 1–11" : Wifi.network; }
+            if !Wifi.failed : Button { x: 300px; y: 24px; width: 126px; height: 62px;
+                label: Wifi.linked ? "断开连接" : Wifi.busy ? "请稍候" : "重新搜索";
+                enabled: !Wifi.busy; ink: Wifi.linked ? Night.rose : Night.blue;
+                activate => { Wifi.action(Wifi.linked ? WifiAction.disconnect : WifiAction.scan, 0, ""); } }
+        }
+        if Wifi.linked : Rectangle {
+            x: 0px; y: 126px; width: parent.width; height: 92px; border-radius: 18px; background: Night.panel;
+            Text { x: 20px; y: 30px; text: "IPv4"; color: Night.secondary; font-size: 20px; }
+            Text { x: 100px; y: 30px; width: 320px; horizontal-alignment: right; font-size: 22px;
+                text: Wifi.address == "" ? "等待 DHCP" : Wifi.address; color: Night.mint; }
+        }
+        if Wifi.phase == WifiPhase.ready : Networks {
+            x: 0px; y: 125px; width: parent.width; height: 627px;
+        }
+    }
+    if Wifi.selected >= 0 : Rectangle {
+        property <WifiRow> ap: Wifi.rows[Wifi.selected];
+        x: 12px; y: 86px; width: 456px; height: 750px;
+        Rectangle { x: 6px; y: 0px; width: 444px; height: 121px; border-radius: 18px; background: Night.blue-panel;
+            Text { x: 18px; y: 18px; width: 408px; overflow: elide; text: ap.name; font-size: 23px; color: Night.text; }
+            Text { x: 18px; y: 71px; color: Night.secondary;
+                text: Wifi.description(ap) + (Wifi.remembered && Wifi.saved-index == Wifi.selected && ap.secure ? "  /  已记住" : ""); } }
+        if ap.secure : Rectangle {
+            x: 6px; y: 137px; width: 444px; height: 110px; border-radius: 18px; background: Night.panel;
+            Text { x: 18px; y: 14px; color: Night.secondary;
+                text: Wifi.remembered && Wifi.saved-index == Wifi.selected
+                    ? "已记住  /  可直接连接或重新输入覆盖" : "密码  /  8–63 个字符"; }
+            Text { x: 333px; y: 14px; width: 90px; horizontal-alignment: right; text: "\{Wifi.length} / 63"; color: Night.blue; }
+            Text { x: 18px; y: 52px; text: Wifi.mask; font-size: 22px; color: Night.text; }
+        }
+        if ap.secure : Keyboard { x: 0px; y: 269px; width: 456px; height: 319px; }
+        if !ap.secure : Text { x: 16px; y: 170px; text: "开放网络没有加密，请确认网络可信。"; color: Night.amber; font-size: 20px; }
+        Button { x: 6px; y: 653px; width: 444px; height: 82px;
+            label: parent.ap.secure && Wifi.length == 0 && Wifi.remembered && Wifi.saved-index == Wifi.selected
+                ? "使用已记住的凭据连接" : parent.ap.secure ? "连接" : "确认连接开放网络";
+            enabled: !parent.ap.secure || Wifi.length >= 8
+                || (Wifi.length == 0 && Wifi.remembered && Wifi.saved-index == Wifi.selected);
+            fill: Night.mint-panel; ink: Night.mint;
+            activate => { Wifi.action(WifiAction.join, 0, ""); } }
+    }
+}

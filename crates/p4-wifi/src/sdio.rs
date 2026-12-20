@@ -4,8 +4,12 @@ mod radio;
 pub use radio::{Channel, IoTiming, RadioError, RxBuffer, RxMeter, RxStats};
 
 use aligned::{A4, Aligned};
-use core::mem::DropGuard;
+use core::{
+    mem::DropGuard,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use embassy_futures::select::{Either, select};
+use embedded_hal_async::delay::DelayNs;
 use esp_hal::{
     Async, Blocking,
     delay::Delay,
@@ -26,7 +30,7 @@ use wireless::{
     sdio::{self as protocol, Card, Command, ProbeError},
 };
 
-use super::{WirelessParts, WirelessPins};
+use board_core::p4::{SdioPins, SdioSlot1};
 
 #[derive(Debug)]
 pub enum Error {
@@ -50,7 +54,7 @@ const RX_CHUNK_BLOCKS: usize = 16;
 
 fn wireless_slot<'a>(
     controller: &'a SdHostController<'static>,
-    pins: WirelessPins,
+    pins: SdioPins,
     config: sdmmc::SlotConfig,
 ) -> Result<Slot<'a, 1, Blocking>, Error> {
     Ok(controller
@@ -64,10 +68,9 @@ fn wireless_slot<'a>(
         .with_data3(pins.d3))
 }
 
-/// Use the shared SDHOST exclusively for this diagnostic. GPIO54's reset
-/// polarity is undocumented; leave it at its board-defined power-on level.
-pub fn blocking_probe(parts: WirelessParts) -> Result<Card, Error> {
-    let WirelessParts { host, pins } = parts;
+/// Consume the shared SDHOST exclusively for this diagnostic.
+pub fn blocking_probe(parts: impl Into<SdioSlot1>) -> Result<Card, Error> {
+    let SdioSlot1 { host, pins } = parts.into();
     let controller = SdHostController::new(host, Default::default()).map_err(Error::Configure)?;
     let mut slot = wireless_slot(&controller, pins, Default::default())?;
     slot.set_bus_low_level(BusWidth::Bit1, INIT_HZ)
@@ -98,7 +101,7 @@ pub fn blocking_probe(parts: WirelessParts) -> Result<Card, Error> {
 /// Owns the shared SDHOST. The HAL allows Slot 1 to be taken only once.
 pub struct WirelessHost {
     controller: SdHostController<'static>,
-    pins: Option<WirelessPins>,
+    pins: Option<SdioPins>,
     slot_config: sdmmc::SlotConfig,
 }
 
@@ -108,18 +111,18 @@ pub enum Progress<'a> {
 }
 
 impl WirelessHost {
-    pub fn new(parts: WirelessParts) -> Result<Self, Error> {
+    pub fn new(parts: impl Into<SdioSlot1>) -> Result<Self, Error> {
         Self::with_config(parts, Default::default(), Default::default())
     }
 
     /// Select controller-wide clocking and Slot 1 sampling once at startup.
     /// The HAL resets SDHOST synchronously; do this before other tasks need service.
     pub fn with_config(
-        parts: WirelessParts,
+        parts: impl Into<SdioSlot1>,
         config: sdmmc::Config,
         slot_config: sdmmc::SlotConfig,
     ) -> Result<Self, Error> {
-        let WirelessParts { host, pins } = parts;
+        let SdioSlot1 { host, pins } = parts.into();
         let controller = SdHostController::new(host, config).map_err(Error::Configure)?;
         Ok(Self {
             controller,
@@ -128,17 +131,17 @@ impl WirelessHost {
         })
     }
 
-    async fn take_bus(
+    async fn take_bus<D: DelayNs>(
         &mut self,
-        delay: &mut OneShotTimer<'_, Async>,
-        timeout: OneShotTimer<'static, Async>,
-    ) -> Result<Bus<'_>, Error> {
+        delay: &mut impl DelayNs,
+        timeout: D,
+    ) -> Result<Bus<'_, D>, Error> {
         let slot = wireless_slot(
             &self.controller,
             self.pins.take().ok_or(Error::SlotTaken)?,
             self.slot_config,
         )?;
-        delay.delay_millis_async(10).await;
+        delay.delay_ms(10).await;
         // Turn off the controller-wide interrupt on every exit, including cancellation.
         let mut bus = Bus {
             slot: DropGuard::new(slot.into_async(), |slot| {
@@ -154,13 +157,13 @@ impl WirelessHost {
 
     /// Explicit recovery for a selected D40LN, before any F0 CMD53 checks.
     /// Never used as an automatic fallback for an ambiguous boot failure.
-    pub async fn reset_aic8800_sdio(
+    pub async fn reset_aic8800_sdio<D: DelayNs>(
         &mut self,
-        delay: &mut OneShotTimer<'_, Async>,
-        timeout: OneShotTimer<'static, Async>,
-    ) -> Result<Aic8800<'_>, Error> {
+        delay: &mut impl DelayNs,
+        timeout: D,
+    ) -> Result<Aic8800<'_, D>, Error> {
         let mut bus = self.take_bus(delay, timeout).await?;
-        let info = aic8800::reset_function(&mut bus, async |ms| delay.delay_millis_async(ms).await)
+        let info = aic8800::reset_function(&mut bus, async |ms| delay.delay_ms(ms).await)
             .await
             .map_err(Error::ResetSdio)?;
         bus.verify(info, link::Speed::Initial, |_| {}).await
@@ -168,15 +171,15 @@ impl WirelessHost {
 
     /// Take Slot 1 and verify F1 and the data link. An error or cancellation
     /// consumes this slot too: the card may be only partially configured.
-    pub async fn init_aic8800(
+    pub async fn init_aic8800<D: DelayNs>(
         &mut self,
-        delay: &mut OneShotTimer<'_, Async>,
-        timeout: OneShotTimer<'static, Async>,
+        delay: &mut impl DelayNs,
+        timeout: D,
         speed: link::Speed,
         mut report: impl FnMut(Progress<'_>),
-    ) -> Result<Aic8800<'_>, Error> {
+    ) -> Result<Aic8800<'_, D>, Error> {
         let mut bus = self.take_bus(delay, timeout).await?;
-        let mut wait = async |ms| delay.delay_millis_async(ms).await;
+        let mut wait = async |ms| delay.delay_ms(ms).await;
         let info = match aic8800::init(&mut bus, &mut wait).await {
             Err(aic8800::Error::Probe(ProbeError::Command(protocol::CommandError::Host {
                 cmd: Command::Cmd5,
@@ -200,29 +203,39 @@ impl WirelessHost {
 
 type AsyncSlot<'a> = Slot<'a, 1, Async>;
 
-struct Bus<'a> {
+struct Bus<'a, D> {
     slot: DropGuard<AsyncSlot<'a>, fn(AsyncSlot<'a>)>,
-    timeout: OneShotTimer<'static, Async>,
+    timeout: D,
 }
 
-async fn timed<T>(
-    timer: &mut OneShotTimer<'_, Async>,
+// Slot 1 has one owner and serializes commands. This is only an observation
+// for the foreground executor, not a lock between CPUs.
+static TRANSFERRING: AtomicBool = AtomicBool::new(false);
+
+pub fn is_transfer_active() -> bool {
+    TRANSFERRING.load(Ordering::Relaxed)
+}
+
+async fn timed<D: DelayNs, T>(
+    timer: &mut D,
     ms: u32,
     operation: impl Future<Output = Result<T, MmcError>>,
 ) -> Result<T, MmcError> {
-    match select(operation, timer.delay_millis_async(ms)).await {
+    TRANSFERRING.store(true, Ordering::Relaxed);
+    let _active = DropGuard::new((), |()| TRANSFERRING.store(false, Ordering::Relaxed));
+    match select(operation, timer.delay_ms(ms)).await {
         Either::First(result) => result,
         Either::Second(()) => Err(MmcError::Timeout),
     }
 }
 
-impl<'a> Bus<'a> {
+impl<'a, D: DelayNs> Bus<'a, D> {
     async fn verify(
         mut self,
         info: aic8800::Info,
         speed: link::Speed,
         report: impl FnMut(link::Event),
-    ) -> Result<Aic8800<'a>, Error> {
+    ) -> Result<Aic8800<'a, D>, Error> {
         let link = link::negotiate(&mut self, speed, report)
             .await
             .map_err(Error::Link)?;
@@ -235,7 +248,7 @@ impl<'a> Bus<'a> {
     }
 }
 
-impl protocol::CommandBus for Bus<'_> {
+impl<D: DelayNs> protocol::CommandBus for Bus<'_, D> {
     type Error = MmcError;
 
     async fn command(&mut self, cmd: Command, arg: u32) -> Result<u32, MmcError> {
@@ -248,7 +261,7 @@ impl protocol::CommandBus for Bus<'_> {
     }
 }
 
-impl link::Bus for Bus<'_> {
+impl<D: DelayNs> link::Bus for Bus<'_, D> {
     fn set_bus(&mut self, config: link::Config) -> Result<(), MmcError> {
         let width = if config.four_bit {
             sdio::BusWidth::W4
@@ -314,14 +327,14 @@ pub enum IdentityError {
 
 /// Verified SDIO transport, not a running radio. The caller must establish
 /// firmware readiness and FIFO flow control before using either data port.
-pub struct Aic8800<'a> {
-    bus: Bus<'a>,
+pub struct Aic8800<'a, D = OneShotTimer<'static, Async>> {
+    bus: Bus<'a, D>,
     info: aic8800::Info,
     link: link::Link,
     fifo: Fifo,
 }
 
-impl<'a> Aic8800<'a> {
+impl<'a, D: DelayNs> Aic8800<'a, D> {
     pub fn info(&self) -> &aic8800::Info {
         &self.info
     }
@@ -330,7 +343,7 @@ impl<'a> Aic8800<'a> {
         self.link
     }
 
-    fn status_bus(&mut self) -> Result<&mut Bus<'a>, TransferError> {
+    fn status_bus(&mut self) -> Result<&mut Bus<'a, D>, TransferError> {
         if !self.fifo.is_usable() {
             return Err(TransferError::LinkLost);
         }
@@ -346,16 +359,13 @@ impl<'a> Aic8800<'a> {
 
     /// Query the ROM before loading firmware. Consume the session so a failed
     /// or cancelled transaction cannot leave a stale confirmation for reuse.
-    pub async fn identify(
-        mut self,
-        delay: &mut OneShotTimer<'_, Async>,
-    ) -> Result<Identity, IdentityError> {
+    pub async fn identify(mut self, delay: &mut impl DelayNs) -> Result<Identity, IdentityError> {
         self.query_identity(delay).await
     }
 
     async fn query_identity(
         &mut self,
-        delay: &mut OneShotTimer<'_, Async>,
+        delay: &mut impl DelayNs,
     ) -> Result<Identity, IdentityError> {
         if !self.link.multi_block {
             return Err(IdentityError::Transfer(TransferError::BlockModeUnsupported));
@@ -378,7 +388,7 @@ impl<'a> Aic8800<'a> {
     async fn identity_word(
         &mut self,
         word: IdentityWord,
-        delay: &mut OneShotTimer<'_, Async>,
+        delay: &mut impl DelayNs,
     ) -> Result<u32, IdentityError> {
         let mut block = [EMPTY_BLOCK];
         word.request(&mut block[0])
@@ -387,7 +397,7 @@ impl<'a> Aic8800<'a> {
             .await
             .map_err(IdentityError::Transfer)?;
         for _ in 0..100 {
-            delay.delay_millis_async(1).await;
+            delay.delay_ms(1).await;
             let status = self.read_status().await.map_err(IdentityError::Transfer)?;
             match status.misc {
                 0 => continue,

@@ -2,17 +2,12 @@
 #![no_std]
 #![no_main]
 
-use board::{
-    Board, Button, Model,
-    smartarduino::{
-        P4DevKit,
-        sdio::{
-            Progress, WirelessHost,
-            link::{Event, Speed},
-        },
-    },
+use board::{Board, Button, Model, smartarduino::P4DevKit};
+use p4_runtime as runtime;
+use p4_wifi::sdio::{
+    Progress, WirelessHost,
+    link::{Event, Speed},
 };
-use firmware_common::runtime;
 
 #[esp_hal::main]
 fn main() -> ! {
@@ -24,7 +19,7 @@ fn main() -> ! {
             firmware_common::monitor_boot(parts.boot)
         }
     };
-    runtime::run(parts.runtime, |spawner, timers| {
+    runtime::run(parts.soc.runtime, |spawner, timers| {
         spawner.spawn(probe(host, timers, parts.boot).expect("probe already spawned"));
     })
 }

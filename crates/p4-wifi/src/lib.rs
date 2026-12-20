@@ -1,5 +1,11 @@
-//! Run one IPv4 application on an already authorized network session.
+//! ESP32-P4 SDIO transport and IPv4 session adapters. Pin selection belongs
+//! to the board; scanning, credentials and reconnection policy to firmware.
+#![no_std]
+#![forbid(unsafe_code)]
 use network::{Config, Exit, Network, Progress, Resources, Session, Stack};
+
+pub mod aic8800;
+pub mod sdio;
 
 pub struct Wifi<S> {
     link: S,

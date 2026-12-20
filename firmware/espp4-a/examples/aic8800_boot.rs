@@ -2,8 +2,6 @@
 #![no_std]
 #![no_main]
 
-#[path = "aic8800_boot/adapter.rs"]
-mod adapter;
 #[path = "aic8800_boot/check.rs"]
 mod check;
 #[path = "aic8800_boot/ipv4.rs"]
@@ -11,15 +9,12 @@ mod ipv4;
 #[path = "aic8800_boot/session.rs"]
 mod session;
 
-use board::{
-    Board, Button, Console, Model,
-    smartarduino::{
-        P4DevKit,
-        sdio::{RxBuffer, WirelessHost, link::Speed},
-    },
-};
+use board::{Board, Button, Console, Model, p4::Entropy, smartarduino::P4DevKit};
 use esp_hal::sdmmc::{Config, DelayPhase, SlotConfig};
-use firmware_common::runtime::{self, OneShot, Timers};
+use firmware_common as _;
+use p4_runtime as runtime;
+use p4_runtime::{OneShot, Timers};
+use p4_wifi::sdio::{RxBuffer, WirelessHost, link::Speed};
 use session::Target;
 use static_cell::ConstStaticCell;
 use wireless::{aic8800::boot::U02c, provision};
@@ -28,7 +23,7 @@ static RX: ConstStaticCell<RxBuffer> = ConstStaticCell::new(RxBuffer::empty());
 
 struct Provisioning {
     rx: <P4DevKit as Model>::Console,
-    entropy: <P4DevKit as Model>::Entropy,
+    entropy: Entropy,
 }
 
 impl Provisioning {
@@ -105,9 +100,9 @@ fn main() -> ! {
     let images = wireless::include_u02c!().expect("invalid U02C firmware");
     let input = Provisioning {
         rx: parts.debug_rx,
-        entropy: parts.entropy,
+        entropy: parts.soc.entropy,
     };
-    runtime::run(parts.runtime, |spawner, timers| {
+    runtime::run(parts.soc.runtime, |spawner, timers| {
         spawner.spawn(
             boot(parts.network, timers, images, parts.boot, input).expect("boot already spawned"),
         );

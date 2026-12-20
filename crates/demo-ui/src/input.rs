@@ -56,6 +56,13 @@ impl Input {
         if matches!(self, Self::Suppressed) {
             return;
         }
+        // Moving snapshots and the destination page have different hit targets.
+        // Don't turn a press during the transition into a tap when it settles.
+        if view.is_sliding() {
+            view.cancel_touch();
+            *self = Self::Suppressed;
+            return;
+        }
         let ui = &view.component;
         if matches!(self, Self::Idle) {
             *self = if ui.get_pulse_open() && points.iter().all(|p| track(ui, p).is_some()) {

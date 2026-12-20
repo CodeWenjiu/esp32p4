@@ -12,21 +12,25 @@ SECTIONS {
      version-sensitive selectors and their SRAM cost separate. */
   .ram_dependencies : ALIGN(4) {
     __slint_dependency_start = .;
-    *(.text.*i_slint_core*partial_renderer* .text.*i_slint_core*item_rendering*)
-    *(.text.*i_slint_core*item_tree*visit* .text.*i_slint_core*item_tree*ItemRc*)
+    /* The offscreen renderer is instantiated in demo_ui, the live Surface in
+       the firmware. Do not pull two sets of renderer visitors into SRAM. */
+    *(EXCLUDE_FILE (*demo_ui*) .text.*i_slint_core*partial_renderer* EXCLUDE_FILE (*demo_ui*) .text.*i_slint_core*item_rendering*)
+    *(EXCLUDE_FILE (*demo_ui*) .text.*i_slint_core*item_tree*visit* EXCLUDE_FILE (*demo_ui*) .text.*i_slint_core*item_tree*ItemRc*)
     /* Keep text layout hot, but not the text editor, context menus or drop glue. */
-    *(.text.*i_slint_core*properties* .text.*i_slint_core*textlayout* .text.*i_slint_core*items*text_layout_info*)
+    /* Keep generic property bindings and repeater construction in flash: each
+       screen adds specializations, competing with the station task for SRAM. */
+    *(.text.*i_slint_core*textlayout* .text.*i_slint_core*items*text_layout_info*)
     /* Keep the large process_mouse_input dispatchers in flash. Reserve SRAM
        for the in-flight DMA descriptors, UI task and UART queue instead. */
     *(.text.*i_slint_core*dispatch_event* .text.*i_slint_core*mouse_event*)
-    *(.text.*i_slint_renderer_software*RenderToBuffer* .text.*i_slint_renderer_software*pixelfont*)
+    *(EXCLUDE_FILE (*demo_ui*) .text.*i_slint_renderer_software*RenderToBuffer* EXCLUDE_FILE (*demo_ui*) .text.*i_slint_renderer_software*pixelfont*)
     *(.text.*i_slint_renderer_software*PhysicalRegion* .text.*i_slint_renderer_software*region_line_ranges*)
     /* At 200 MHz, keep repeated tree walks and temporary clip allocations in SRAM. */
     *(.text.*i_slint_core*item_tree*item_geometry* .text.*get_item_ref* .text.*vtable*VRc*ItemTree*drop*)
     *(.text.*i_slint_core*model*visit_instances* .text.*i_slint_core*model*ensure_children_instantiated*)
     *(.text.*i_slint_core*TouchArea* .text.*i_slint_core*handle_mouse_grab* .text.*i_slint_core*resolved_font_request*)
-    *(.text.*i_slint_core*model*ensure_updated* .text.*i_slint_renderer_software*fonts*)
-    *(.text.*i_slint_renderer_software*draw_texture_line*Rgb565Pixel* .text.*from_target_texture*)
+    *(EXCLUDE_FILE (*demo_ui*) .text.*i_slint_renderer_software*fonts*)
+    *(EXCLUDE_FILE (*demo_ui*) .text.*i_slint_renderer_software*draw_texture_line*Rgb565Pixel* EXCLUDE_FILE (*demo_ui*) .text.*from_target_texture*)
     __slint_dependency_end = .;
 
     *(.text.*linked_list_allocator* .text.*embedded_alloc* .text.*__rust_*alloc*)

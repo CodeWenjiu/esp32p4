@@ -13,9 +13,7 @@ pub(crate) use crate::cli::FlashMode;
 pub(crate) const STUB_THRESHOLD: u32 = 128 * 1024;
 pub(crate) const MIN_REV: u16 = 300;
 pub(crate) const FLASH: FlashSize = FlashSize::_16Mb;
-pub(crate) const TABLE: u32 = 0x8000;
-pub(crate) const FACTORY: u32 = 0x10000;
-pub(crate) const FACTORY_SIZE: usize = 0xfa0000;
+pub(crate) use firmware_common::flash_layout::{FACTORY, FACTORY_SIZE, TABLE};
 
 pub(crate) struct Image<'a> {
     pub(crate) app: Segment<'a>,
@@ -55,6 +53,10 @@ pub(crate) fn image(elf: &Vec<u8>) -> Result<Image<'_>> {
         .try_into()
         .map_err(|_| miette::miette!("unexpected image layout"))?;
     check_layout(table.addr, table.data().len(), app.addr, app.data().len())?;
+    ensure!(
+        firmware_common::flash_layout::matches_table(table.data()),
+        "unexpected factory partition layout; settings area not reserved"
+    );
     Ok(Image {
         app,
         table,

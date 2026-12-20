@@ -142,14 +142,45 @@ impl<'a> Ppa<'a> {
     /// Move all three owners into the future: forgetting it can leak the
     /// resources but cannot make a DMA range or either channel reusable.
     pub async fn copy_to_frame(
-        mut self,
-        mut frame: Frame,
+        self,
+        frame: Frame,
         source: &'static mut [u16],
         x: Range<usize>,
         y: Range<usize>,
         timer: &mut impl DelayNs,
     ) -> (Self, Frame, &'static mut [u16], Result<(), PpaError>) {
-        let result = self.copy_window(frame.pixels(), source, x, y, timer).await;
+        self.copy_rows_to_frame(frame, source, x, y.start, y, timer)
+            .await
+    }
+
+    /// Copy a vertical slice of a same-stride image, possibly taller than the panel.
+    pub async fn copy_rows_to_frame(
+        self,
+        frame: Frame,
+        source: &'static mut [u16],
+        x: Range<usize>,
+        source_top: usize,
+        y: Range<usize>,
+        timer: &mut impl DelayNs,
+    ) -> (Self, Frame, &'static mut [u16], Result<(), PpaError>) {
+        self.copy_rect_to_frame(frame, source, (x.start, source_top), x, y, timer)
+            .await
+    }
+
+    /// Copy a same-stride rectangle from a distinct source origin. Both
+    /// horizontal origins and the width must be aligned to pixel pairs.
+    pub async fn copy_rect_to_frame(
+        mut self,
+        mut frame: Frame,
+        source: &'static mut [u16],
+        origin: (usize, usize),
+        x: Range<usize>,
+        y: Range<usize>,
+        timer: &mut impl DelayNs,
+    ) -> (Self, Frame, &'static mut [u16], Result<(), PpaError>) {
+        let result = self
+            .copy_window(frame.pixels(), source, x, origin, y, timer)
+            .await;
         (self, frame, source, result)
     }
 
@@ -158,13 +189,14 @@ impl<'a> Ppa<'a> {
         frame: &mut [u16],
         source: &[u16],
         x: Range<usize>,
+        origin: (usize, usize),
         y: Range<usize>,
         timer: &mut impl DelayNs,
     ) -> Result<(), PpaError> {
         if let Some(err) = self.copy_error {
             return Err(err);
         }
-        let window = CopyWindow::new(self.layout, frame, source, &x, &y)?;
+        let window = CopyWindow::new(self.layout, frame, source, &x, origin, &y)?;
         let mut descriptors = Descriptors::new();
         COPY_DONE.reset();
         // SAFETY: the outer future owns both pixel ranges. The descriptor
@@ -186,6 +218,35 @@ impl<'a> Ppa<'a> {
         result
     }
 
+    #[ram_hot]
+    fn copy_rect(
+        &mut self,
+        frame: &mut [u16],
+        source: &[u16],
+        x: Range<usize>,
+        origin: (usize, usize),
+        y: Range<usize>,
+    ) -> Result<(), PpaError> {
+        if let Some(err) = self.copy_error {
+            return Err(err);
+        }
+        let window = CopyWindow::new(self.layout, frame, source, &x, origin, &y)?;
+        // SAFETY: equal checked extents, disjoint DMA-aligned bands. Both
+        // borrows survive the synchronous TX0/RX0 drain.
+        let result = unsafe {
+            self.engine.run(
+                window.output,
+                x.len(),
+                y.len(),
+                Operation::Copy(window.input),
+            )
+        };
+        if let Err(err) = result {
+            self.copy_error = Some(err);
+        }
+        result
+    }
+
     fn probe_copy(&mut self, source: &mut [u16], frame: &mut [u16]) -> Result<(), PpaError> {
         self.engine.stop(&[BG])?;
         let stride = self.layout.width;
@@ -194,11 +255,17 @@ impl<'a> Ppa<'a> {
             *pixel = (i as u16).wrapping_mul(0x9e37);
         }
         frame[..n].fill(0x1234);
-        self.copy(frame, source, 14..60, 1..5)?;
+        // Different source/destination parity exercises both cache bands and
+        // descriptor offsets used by vertical scrolling.
+        self.copy_rect(frame, source, 14..60, (20, 0), 1..5)?;
         for (i, &pixel) in frame[..n].iter().enumerate() {
             let inside = (14..60).contains(&(i % stride)) && (1..5).contains(&(i / stride));
             let expected = (i as u16).wrapping_mul(0x9e37);
-            let output = if inside { expected } else { 0x1234 };
+            let output = if inside {
+                ((i - stride + 6) as u16).wrapping_mul(0x9e37)
+            } else {
+                0x1234
+            };
             if pixel != output || source[i] != expected {
                 return Err(PpaError::Readback);
             }
@@ -294,24 +361,10 @@ impl Accelerator for Ppa<'_> {
         x: Range<usize>,
         y: Range<usize>,
     ) -> Result<(), PpaError> {
-        if let Some(err) = self.copy_error {
-            return Err(err);
+        if source.len() != frame.len() {
+            return Err(PpaError::Bounds);
         }
-        let window = CopyWindow::new(self.layout, frame, source, &x, &y)?;
-        // SAFETY: identical checked windows, disjoint DMA-aligned source and
-        // destination. Both borrows survive the synchronous TX0/RX0 drain.
-        let result = unsafe {
-            self.engine.run(
-                window.output,
-                x.len(),
-                y.len(),
-                Operation::Copy(window.input),
-            )
-        };
-        if let Err(err) = result {
-            self.copy_error = Some(err);
-        }
-        result
+        self.copy_rect(frame, source, x.clone(), (x.start, y.start), y)
     }
 
     #[ram_hot]
@@ -379,33 +432,43 @@ impl<'a> CopyWindow<'a> {
         frame: &'a mut [u16],
         source: &'a [u16],
         x: &Range<usize>,
+        (source_left, source_top): (usize, usize),
         y: &Range<usize>,
     ) -> Result<Self, PpaError> {
-        if source.len() != frame.len()
+        let stride = layout.width;
+        let input_layout = Layout::new(stride, source.len() / stride).ok_or(PpaError::Bounds)?;
+        let source_x = source_left..source_left.checked_add(x.len()).ok_or(PpaError::Bounds)?;
+        let source_y = source_top..source_top.checked_add(y.len()).ok_or(PpaError::Bounds)?;
+        if !input_layout.contains(source.len(), &source_x, &source_y)
             || !layout.contains(frame.len(), x, y)
-            || (x.start | x.end) & 1 != 0
+            || (source_left | x.start | x.end) & 1 != 0
         {
             return Err(PpaError::Bounds);
         }
         let rows = layout.band(y);
-        let stride = layout.width;
+        let input_rows = input_layout.band(&source_y);
         let pixels = rows.start * stride..rows.end * stride;
-        let src = DmaAlignedRef::new(&source[pixels.clone()]).map_err(|_| PpaError::Unsupported)?;
+        let src = DmaAlignedRef::new(&source[input_rows.start * stride..input_rows.end * stride])
+            .map_err(|_| PpaError::Unsupported)?;
         let mut dst = DmaAlignedMut::new(&mut frame[pixels]).map_err(|_| PpaError::Unsupported)?;
         src.writeback();
         dst.writeback();
-        let window = |address| {
-            descriptor(
-                address,
-                stride,
-                rows.len(),
-                x.start,
-                y.start - rows.start,
-                3,
-            )
-        };
-        let input = window(src.as_ptr() as u32);
-        let output = window(dst.as_mut_ptr() as u32);
+        let input = descriptor(
+            src.as_ptr() as u32,
+            stride,
+            input_rows.len(),
+            source_left,
+            source_top - input_rows.start,
+            3,
+        );
+        let output = descriptor(
+            dst.as_mut_ptr() as u32,
+            stride,
+            rows.len(),
+            x.start,
+            y.start - rows.start,
+            3,
+        );
         Ok(Self {
             _src: src,
             dst,

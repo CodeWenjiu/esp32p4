@@ -9,11 +9,12 @@ extern crate alloc;
 mod events;
 mod home;
 mod input;
+pub mod wifi;
 
 use embassy_sync::blocking_mutex::raw::RawMutex;
 pub use events::{Contact, Event, Mailbox, Sample, TaskLoad};
-use slint::{Model, VecModel};
-use slint_backend::{Ui, Update};
+use slint::{ComponentHandle, Model, VecModel};
+use slint_backend::{Slide, Ui, Update};
 
 slint::include_modules!();
 
@@ -37,29 +38,69 @@ pub struct SystemMemory {
 pub struct Config {
     pub chip: &'static str,
     pub core_id: u8,
+    /// Restored backlight brightness percentage; invalid values fall back to 60.
+    pub brightness: u8,
     /// System-wide memory counters supplied by the firmware.
     pub memory: SystemMemory,
 }
 
+// The launcher sits to the left of the overview. Apps push onto either
+// page from the right; Wi-Fi's internal connection states aren't new pages.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Page {
+    Apps,
+    Overview,
+    Application,
+}
+
+impl Page {
+    fn current(ui: &Demo) -> Self {
+        if ui.get_pulse_open() || ui.global::<Wifi>().get_opened() {
+            Self::Application
+        } else if ui.get_apps_open() {
+            Self::Apps
+        } else {
+            Self::Overview
+        }
+    }
+}
+
 pub struct App {
+    page: Page,
     startup: Option<(&'static str, u8)>,
+    brightness: u8,
     memory: SystemMemory,
     home: home::Home,
     input: input::Input,
     clock: Clock,
     latest: Sample,
+    list: wifi::ListCache,
 }
 
 impl App {
     pub fn new(config: Config, initial: Sample) -> Self {
         Self {
+            page: Page::Overview,
             startup: Some((config.chip, config.core_id)),
+            brightness: if (5..=100).contains(&config.brightness) {
+                config.brightness
+            } else {
+                60
+            },
             memory: config.memory,
             home: home::Home::default(),
             input: input::Input::default(),
             clock: Clock::default(),
             latest: initial,
+            list: wifi::ListCache::default(),
         }
+    }
+
+    pub const STRIP_BYTES: usize = wifi::STRIP_BYTES;
+
+    /// After dispatch, before the scene is prepared. Other screens use normal Slint damage.
+    pub fn paint_strip(&mut self, view: &Ui<Demo>, strip: &mut slint_backend::Strip) {
+        self.list.update(view, strip);
     }
 
     pub fn is_drawing(&self) -> bool {
@@ -77,6 +118,7 @@ impl App {
         if let Some((chip, core_id)) = self.startup.take() {
             ui.set_chip(chip.into());
             ui.set_core_id(core_id.into());
+            ui.set_brightness(self.brightness.into());
             ui.set_heap_capacity_kib(self.memory.heap_capacity_bytes.div_ceil(1024) as i32);
             ui.set_psram_reserved_kib(self.memory.psram_reserved_bytes.div_ceil(1024) as i32);
             ui.set_psram_capacity_mib((self.memory.psram_capacity_bytes / (1024 * 1024)) as i32);
@@ -100,11 +142,19 @@ impl App {
             ui.set_task_load(
                 self.latest
                     .tasks
-                    .map_or([-1; 5], |t| t.0.map(i32::from))
+                    .map_or([-1; 6], |t| t.0.map(i32::from))
                     .into(),
             );
         }
+        let page = Page::current(ui);
+        let slide = match page.cmp(&self.page) {
+            core::cmp::Ordering::Less => Some(Slide::Right),
+            core::cmp::Ordering::Greater => Some(Slide::Left),
+            core::cmp::Ordering::Equal => None,
+        };
+        self.page = page;
         Update {
+            slide,
             delay_ms: self.clock.tick(ui, now_ms),
             brightness: ui.get_brightness() as u8,
         }

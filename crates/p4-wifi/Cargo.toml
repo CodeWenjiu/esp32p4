@@ -1,0 +1,21 @@
+[package]
+name = "p4-wifi"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+bench = false
+doctest = false
+
+[dependencies]
+aligned = "0.4"
+board-core.workspace = true
+embassy-futures = "0.1"
+embedded-hal-async = "1"
+esp-hal = { workspace = true, features = ["unstable"] }
+network.workspace = true
+sdio = "0.5.4"
+wireless.workspace = true
+zeroize = { version = "1.8", default-features = false }

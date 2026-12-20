@@ -1,19 +1,16 @@
 //! SmartArduino ESPP4-A DevKit v1.1.
 mod console;
 mod onboard;
-pub mod sdio;
 
 use crate::{
     Board, Header, Model,
-    p4::{DebugRx, Entropy, GpioButton, GpioLed, RuntimeParts},
+    p4::{DebugRx, Entropy, GpioButton, GpioLed, RuntimeParts, SdioPins, SdioSlot1, Soc},
 };
 pub use console::dropped_frames as dropped_log_frames;
 use display::{p4::Graphics, st7102::PORTRAIT_480X854};
 use esp_hal::{
     gpio::{AnyPin, Input, InputConfig, Level, Pull},
-    peripherals::{
-        GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO54, PSRAM, Peripherals, SDHOST,
-    },
+    peripherals::{GPIO54, PSRAM, Peripherals, SDHOST},
 };
 pub use onboard::{Audio, Camera, Extras, SdCardPins};
 use onboard::{DsiDisplay, St7123Touch};
@@ -22,6 +19,7 @@ pub struct P4DevKit;
 
 impl Model for P4DevKit {
     type Peripherals = Peripherals;
+    type Soc = Soc;
     type Button = GpioButton;
     type Indicator = GpioLed;
     type Console = DebugRx;
@@ -31,8 +29,7 @@ impl Model for P4DevKit {
     type Display = DsiDisplay;
     type Touch = St7123Touch;
     type Graphics = Graphics;
-    type Runtime = RuntimeParts;
-    type Entropy = Entropy;
+
     type Extras = Extras;
 
     /// Only UART-DEBUG and BOOT are configured here. All other tokens stay idle.
@@ -44,11 +41,16 @@ impl Model for P4DevKit {
             // LED1 is wired to the 3.3 V rail.
             led: None,
             debug_rx,
-            runtime: RuntimeParts {
-                timg0: p.TIMG0,
-                timg1: p.TIMG1,
+            soc: Soc {
+                runtime: RuntimeParts {
+                    timg0: p.TIMG0,
+                    timg1: p.TIMG1,
+                },
+                entropy: Entropy::new(p.RNG, p.ADC1),
+                tsens: p.TSENS,
+                flash: p.FLASH,
+                sha: p.SHA,
             },
-            entropy: Entropy::new(p.RNG, p.ADC1),
             // Logical order is part of the BSP API. See docs/board.md for JP2 positions.
             io: Header::new([
                 p.GPIO0.into(),
@@ -66,15 +68,15 @@ impl Model for P4DevKit {
             ]),
             network: WirelessParts {
                 host: p.SDHOST,
-                pins: WirelessPins {
-                    clk: p.GPIO18,
-                    cmd: p.GPIO19,
-                    d0: p.GPIO14,
-                    d1: p.GPIO15,
-                    d2: p.GPIO16,
-                    d3: p.GPIO17,
-                    _reset: p.GPIO54,
+                pins: SdioPins {
+                    clk: p.GPIO18.into(),
+                    cmd: p.GPIO19.into(),
+                    d0: p.GPIO14.into(),
+                    d1: p.GPIO15.into(),
+                    d2: p.GPIO16.into(),
+                    d3: p.GPIO17.into(),
                 },
+                _reset: p.GPIO54,
             },
             psram: p.PSRAM,
             display: DsiDisplay {
@@ -99,7 +101,6 @@ impl Model for P4DevKit {
                 _interrupt: p.GPIO50,
             },
             extras: Extras {
-                tsens: p.TSENS,
                 camera: Camera {
                     i2c: p.LP_I2C0,
                     sda: p.GPIO9,
@@ -138,16 +139,16 @@ impl Model for P4DevKit {
 /// Slot 1 and the only controller shared with the TF card on Slot 0.
 pub struct WirelessParts {
     host: SDHOST<'static>,
-    pins: WirelessPins,
-}
-
-struct WirelessPins {
-    clk: GPIO18<'static>,
-    cmd: GPIO19<'static>,
-    d0: GPIO14<'static>,
-    d1: GPIO15<'static>,
-    d2: GPIO16<'static>,
-    d3: GPIO17<'static>,
+    pins: SdioPins,
     // The polarity and timing have not been confirmed. Never drive this pin.
     _reset: GPIO54<'static>,
+}
+
+impl From<WirelessParts> for SdioSlot1 {
+    fn from(parts: WirelessParts) -> Self {
+        Self {
+            host: parts.host,
+            pins: parts.pins,
+        }
+    }
 }

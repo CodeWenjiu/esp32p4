@@ -47,6 +47,18 @@ impl Psram {
         self.capacity - self.free.len()
     }
 
+    /// Reserve a typed slot for a long-lived buffer. Initialize it with `write`
+    /// before use; an all-zero bit pattern is not valid for arbitrary `T`.
+    pub fn reserve_slot<T>(&mut self) -> Option<&'static mut MaybeUninit<T>> {
+        if align_of::<T>() > 128 {
+            return None;
+        }
+        let bytes = self.reserve(size_of::<T>())?;
+        // SAFETY: reserve returns an exclusive, 128-byte aligned allocation of
+        // exactly this size. MaybeUninit does not require a valid T yet.
+        Some(unsafe { &mut *bytes.as_mut_ptr().cast::<MaybeUninit<T>>() })
+    }
+
     /// Zero just the requested bytes. Never share a P4 cache line between DMA
     /// clients. On failure the whole suffix remains available for a smaller retry.
     pub fn reserve(&mut self, bytes: usize) -> Option<&'static mut [u8]> {

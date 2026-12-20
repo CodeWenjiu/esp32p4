@@ -15,6 +15,8 @@ pub use board_core::{Button, Console, Header, Io, Led};
 /// that need that capability require its trait. No feature flags or registry.
 pub trait Model: Sized {
     type Peripherals;
+    /// Pin-independent resources shared by boards built around the same SoC.
+    type Soc;
     type Button: Button;
     type Indicator: Led;
     type Console: Console;
@@ -24,8 +26,7 @@ pub trait Model: Sized {
     type Display;
     type Touch;
     type Graphics;
-    type Runtime;
-    type Entropy;
+
     type Extras;
 
     fn map(peripherals: Self::Peripherals) -> Board<Self>;
@@ -34,6 +35,7 @@ pub trait Model: Sized {
 /// Each resource is independently movable. Moving a display does not initialize
 /// the touch bus, graphics accelerator or network transport.
 pub struct Board<M: Model> {
+    pub soc: M::Soc,
     pub boot: M::Button,
     pub led: Option<M::Indicator>,
     pub debug_rx: M::Console,
@@ -43,8 +45,7 @@ pub struct Board<M: Model> {
     pub display: M::Display,
     pub touch: M::Touch,
     pub graphics: M::Graphics,
-    pub runtime: M::Runtime,
-    pub entropy: M::Entropy,
+
     pub extras: M::Extras,
 }
 

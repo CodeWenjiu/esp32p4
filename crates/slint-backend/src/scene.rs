@@ -10,6 +10,7 @@ use slint::{
 pub struct Scene<'a> {
     pub(crate) pixels: &'a mut [u16],
     previous: PhysicalRegion,
+    restore: u8,
 }
 
 impl<'a> Scene<'a> {
@@ -19,6 +20,7 @@ impl<'a> Scene<'a> {
         Self {
             pixels,
             previous: PhysicalRegion::default(),
+            restore: 0,
         }
     }
 
@@ -56,7 +58,7 @@ impl<'a> Scene<'a> {
         cache: &mut RenderCache<'_>,
         accelerator: &mut impl Accelerator,
     ) -> Option<PhysicalRegion> {
-        match self.prepare(view, cache, accelerator) {
+        match self.prepare(view, cache, accelerator, false) {
             Prepared::Direct => view.draw_accelerated(back, cache, accelerator),
             Prepared::Idle => None,
             Prepared::Copy(windows) => {
@@ -68,6 +70,13 @@ impl<'a> Scene<'a> {
         }
     }
 
+    /// Both alternating buffers may contain a mix of the two pages. Repair
+    /// them on their next actual presents, even if Slint only dirties a label.
+    #[cfg(any(target_os = "none", test))]
+    pub(crate) fn invalidate_scanout(&mut self) {
+        self.restore = 2;
+    }
+
     /// Rasterize before the flip barrier. Execute the plan once on the idle
     /// buffer, or abandon the session: damage history advances with this call.
     #[ram_hot]
@@ -76,23 +85,51 @@ impl<'a> Scene<'a> {
         view: &Ui<C>,
         cache: &mut RenderCache<'_>,
         accelerator: &mut impl Accelerator,
+        overlay_changed: bool,
     ) -> Prepared {
         let size = view.window.size();
         let stride = size.width as usize;
         if self.pixels.len() != stride * size.height as usize {
             return Prepared::Direct;
         }
-        let Some(damage) = view
+        let damage = view
             .render_into(
                 self.pixels,
                 cache,
                 accelerator,
                 RepaintBufferType::ReusedBuffer,
             )
-            .filter(|d| d.bounding_box_size().width != 0)
-        else {
+            .unwrap_or_default();
+        self.plan(damage, stride, size.height as usize, overlay_changed)
+    }
+
+    fn plan(
+        &mut self,
+        damage: PhysicalRegion,
+        stride: usize,
+        height: usize,
+        overlay_changed: bool,
+    ) -> Prepared {
+        // A strip-only flip also advances the age of the back buffer. It must
+        // replay the previous Slint damage even when this frame has none.
+        if !overlay_changed && damage.bounding_box_size().width == 0 {
             return Prepared::Idle;
-        };
+        }
+        if self.restore != 0 {
+            self.restore -= 1;
+            self.previous = damage;
+            let mut pending = [Window::default(); 6];
+            pending[0] = Window {
+                right: stride,
+                bottom: height,
+                ..Window::default()
+            };
+            return Prepared::Copy(Windows {
+                pending,
+                count: 1,
+                stride,
+            });
+        }
         // The idle buffer is two presents old. Copy both generations from the
         // latest scene; never read the scanned frame or union the generations
         // through Slint's three-rectangle damage limit. The first full damage
@@ -258,6 +295,27 @@ mod tests {
         ) -> Result<(), Self::Error> {
             panic!("unexpected blend")
         }
+    }
+
+    #[test]
+    fn slide_repairs_both_scanout_buffers_even_across_idle_ticks() {
+        let mut scene = Scene::new(&mut []);
+        scene.invalidate_scanout();
+        for _ in 0..2 {
+            assert!(matches!(
+                scene.plan(PhysicalRegion::default(), 480, 854, false),
+                Prepared::Idle
+            ));
+            let Prepared::Copy(windows) = scene.plan(PhysicalRegion::default(), 480, 854, true)
+            else {
+                panic!()
+            };
+            assert_eq!(windows.as_slice()[0].area(), 480 * 854);
+        }
+        let Prepared::Copy(windows) = scene.plan(PhysicalRegion::default(), 480, 854, true) else {
+            panic!()
+        };
+        assert!(windows.as_slice().is_empty());
     }
 
     #[test]

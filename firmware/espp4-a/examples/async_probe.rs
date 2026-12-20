@@ -6,7 +6,8 @@ use board::{Board, Button, Model, smartarduino::P4DevKit};
 use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_futures::select::{Either, select};
 use esp_hal::timer::{OneShotTimer, timg::Timer};
-use firmware_common::runtime::{self, time};
+use firmware_common as _;
+use p4_runtime::{self as runtime, time};
 
 static IDLE_RETURNS: AtomicU32 = AtomicU32::new(0);
 
@@ -15,7 +16,7 @@ fn main() -> ! {
     let peripherals = esp_hal::init(Default::default());
     let parts = Board::<P4DevKit>::new(peripherals);
     runtime::run_with_idle_hook(
-        parts.runtime,
+        parts.soc.runtime,
         |spawner, timers| {
             runtime::start_time(spawner, timers.timer0);
             spawner.spawn(heartbeat(timers.timer1).expect("heartbeat already spawned"));

@@ -29,7 +29,7 @@ impl Home {
             self.history[self.history.len() - 1] = percent;
         }
         let was_visible = self.visible;
-        self.visible = !ui.get_pulse_open();
+        self.visible = ui.get_overview();
         if !self.visible || (was_visible && !new_sample) {
             return false;
         }

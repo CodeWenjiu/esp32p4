@@ -25,7 +25,8 @@ component Key inherits Rectangle {
 }
 
 export component Pulse inherits Rectangle {
-    callback home();
+    in property <string> back-label;
+    callback back();
     background: Night.base;
 
     in-out property <int> bpm: 120;
@@ -48,7 +49,7 @@ export component Pulse inherits Rectangle {
     }
     Text { x: 68px; y: 19px; text: "Pulse / 08"; color: Night.text; font-size: 32px; }
     Key { x: 340px; y: 12px; width: 122px; height: 54px;
-        label: "←  主页"; activate => { root.home(); } }
+        label: root.back-label; activate => { root.back(); } }
 
     // Keep the two changed columns together before the meter animation consumes
     // the software renderer's three damage rectangles. The active column clears

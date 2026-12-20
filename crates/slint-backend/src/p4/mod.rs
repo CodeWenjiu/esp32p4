@@ -1,7 +1,7 @@
 //! One foreground UI future. The application supplies scheduling and events.
 mod metrics;
 
-use crate::{RenderCache, Scene, Ui, scene::Prepared};
+use crate::{RenderCache, Scene, Slide, Strip, Ui, scene::Prepared};
 use core::time::Duration;
 use display::p4::{Error, Graphics, Panel, Ppa};
 use embassy_futures::{select::select, yield_now};
@@ -18,6 +18,7 @@ pub struct Resources<D> {
     pub graphics: Graphics,
     pub timer: D,
     /// Supply 128-byte aligned storage for `RASTER_BYTES` plus two bytes per pixel.
+    /// Additional storage backs the optional same-stride scrolling strip.
     /// Shorter storage disables the canvas first, then the caches and BLEND.
     pub workspace: &'static mut [u8],
 }
@@ -39,7 +40,7 @@ pub async fn run<C: ComponentHandle, F: Future<Output = ()>, G: Future, L>(
     wait_for_event: impl Fn() -> F,
     render_permit: impl Fn() -> G,
     lock_bus: impl Fn() -> L,
-    mut tick: impl FnMut(&Ui<C>, u64, &Stats) -> Update,
+    mut tick: impl FnMut(&Ui<C>, u64, &Stats, &mut Strip) -> Update,
 ) -> Result<(), Error> {
     let Resources {
         mut panel,
@@ -58,7 +59,8 @@ pub async fn run<C: ComponentHandle, F: Future<Output = ()>, G: Future, L>(
     let (scratch, cache) = storage.split_at_mut(storage.len().min(Ppa::SCRATCH_BYTES));
     let mut cache = RenderCache::new(cache);
     let mut raster = Raster::new(Ppa::new(graphics, &mut panel, scratch));
-    let canvas = canvas.get_mut(..width * height * 2).unwrap_or_default();
+    let (canvas, extra) = canvas.split_at_mut(canvas.len().min(width * height * 2));
+    let mut strip = Strip::new(extra, (width, height));
     let mut scene = Scene::new(bytemuck::try_cast_slice_mut(canvas).unwrap_or_default());
     let mut stats = Stats {
         draw_us: 0,
@@ -68,6 +70,7 @@ pub async fn run<C: ComponentHandle, F: Future<Output = ()>, G: Future, L>(
         &view,
         Instant::now().duration_since_epoch().as_millis(),
         &stats,
+        &mut strip,
     );
     let start = Instant::now();
     assert!(
@@ -75,6 +78,11 @@ pub async fn run<C: ComponentHandle, F: Future<Output = ()>, G: Future, L>(
             .draw_first(&view, panel.frames_mut(), &mut cache, &mut raster)
             .is_some()
     );
+    if strip.take_changed() {
+        for frame in panel.frames_mut() {
+            strip.copy_cpu(frame);
+        }
+    }
     stats.draw_us = start.elapsed().as_micros() as i32;
     raster.log_first();
     cache.clear_counts();
@@ -86,6 +94,7 @@ pub async fn run<C: ComponentHandle, F: Future<Output = ()>, G: Future, L>(
     on_ready();
     let mut last_second = Instant::now().duration_since_epoch().as_millis() / 1000;
     let mut timings = Timings::new();
+    let mut motion: Option<(Slide, Instant)> = None;
     loop {
         let permit = render_permit().await;
         platform::update_timers_and_animations();
@@ -98,14 +107,35 @@ pub async fn run<C: ComponentHandle, F: Future<Output = ()>, G: Future, L>(
                 defmt::error!("UI: scan fault: {}", defmt::Debug2Format(&err));
             }
         }
-        let update = tick(&view, now_ms, &stats);
-        display.set_brightness(update.brightness);
         let draw = Instant::now();
-        let plan = scene.prepare(&view, &mut cache, &mut raster);
+        let outgoing = strip.visible.clone();
+        let update = tick(&view, now_ms, &stats, &mut strip);
+        display.set_brightness(update.brightness);
+        let was_sliding = motion.is_some();
+        let start_slide = update.slide.filter(|_| {
+            !was_sliding && strip.snapshot(scene.pixels, outgoing.as_ref(), &mut raster)
+        });
+        // A new navigation request or an active overlay takes priority over a
+        // running transition. Never use a repopulated strip as a page snapshot.
+        if strip.visible.is_some() || update.slide.is_some() {
+            motion = None;
+        }
+        let redraw = strip.take_changed() || was_sliding || start_slide.is_some();
+        let plan = scene.prepare(&view, &mut cache, &mut raster, redraw);
         drop(permit);
         let wait = Instant::now();
         let mut frame = display.next_frame(&mut timer).await?;
         let ready = Instant::now();
+        if let Some(direction) = start_slide {
+            motion = Some((direction, ready));
+        }
+        let slices = motion.and_then(|(direction, start)| {
+            direction.slices(width, height, (ready - start).as_millis())
+        });
+        if slices.is_none() {
+            motion = None;
+        }
+        view.sliding.set(motion.is_some());
         let submitted = match plan {
             Prepared::Direct => {
                 let _permit = render_permit().await;
@@ -115,9 +145,24 @@ pub async fn run<C: ComponentHandle, F: Future<Output = ()>, G: Future, L>(
             Prepared::Idle => false,
             Prepared::Copy(windows) => {
                 let _bus = lock_bus();
-                frame = raster
-                    .present(frame, &mut scene.pixels, &windows, &mut timer)
-                    .await;
+                if let Some([old, new]) = slices {
+                    frame = raster
+                        .present_region(frame, &mut strip.pixels, &old, width, &mut timer)
+                        .await;
+                    frame = raster
+                        .present_region(frame, &mut scene.pixels, &new, width, &mut timer)
+                        .await;
+                    scene.invalidate_scanout();
+                } else {
+                    frame = raster
+                        .present(frame, &mut scene.pixels, &windows, &mut timer)
+                        .await;
+                    if let Some(v) = &strip.visible {
+                        frame = raster
+                            .present_region(frame, &mut strip.pixels, v, width, &mut timer)
+                            .await;
+                    }
+                }
                 true
             }
         };
@@ -140,7 +185,7 @@ pub async fn run<C: ComponentHandle, F: Future<Output = ()>, G: Future, L>(
             timings.log_next();
         }
 
-        if submitted && update.delay_ms == 0 {
+        if submitted && (update.delay_ms == 0 || view.is_animating() || was_sliding) {
             // A late frame can find the flip already complete. Even then, give
             // other runnable tasks a turn without a full millisecond delay.
             yield_now().await;

@@ -1,15 +1,16 @@
 //! Ordered mailbox between foreground tasks. Only the consumer calls Slint.
 use embassy_sync::{blocking_mutex::raw::RawMutex, channel::Channel};
+use slint::ComponentHandle;
 use touch::Report;
 
 pub type Mailbox<M> = Channel<M, Event, 16>;
 
-/// Poll time per thousand wall-clock units, in UI, touch, alarm, button, monitor order.
+/// Poll time per thousand wall-clock units, in UI, touch, alarm, button, monitor, Wi-Fi order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TaskLoad(pub(super) [u16; 5]);
+pub struct TaskLoad(pub(super) [u16; 6]);
 
 impl TaskLoad {
-    pub fn between(previous: [u32; 5], current: [u32; 5], elapsed_us: u64) -> Option<Self> {
+    pub fn between(previous: [u32; 6], current: [u32; 6], elapsed_us: u64) -> Option<Self> {
         if elapsed_us == 0 || elapsed_us > u64::from(u32::MAX) {
             return None;
         }
@@ -37,6 +38,7 @@ pub enum Event {
     /// Open Pulse from Home, or toggle playback in Pulse.
     Button,
     Sample(Sample),
+    Wifi(crate::wifi::Notice),
 }
 
 pub struct Contact {
@@ -112,13 +114,19 @@ pub(super) fn dispatch<M: RawMutex>(
         Event::Cancel => input.cancel(view),
         Event::Button => {
             input.cancel(view);
-            if ui.get_pulse_open() {
+            let wifi = ui.global::<crate::Wifi>();
+            if wifi.get_opened() {
+                wifi.invoke_action(crate::WifiAction::Back, 0, Default::default());
+            } else if ui.get_pulse_open() {
                 ui.set_playing(!ui.get_playing());
+            } else if ui.get_apps_open() {
+                ui.set_apps_open(false);
             } else {
                 ui.set_pulse_open(true);
             }
         }
         Event::Sample(sample) => latest = Some(sample),
+        Event::Wifi(notice) => crate::wifi::update(ui, notice),
     });
     latest
 }

@@ -9,6 +9,7 @@ embassy-sync = "0.9"
 slint.workspace = true
 slint-backend.workspace = true
 touch.workspace = true
+zeroize = { version = "1.8", default-features = false }
 
 [dev-dependencies]
 display.workspace = true

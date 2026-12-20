@@ -207,37 +207,73 @@ impl<'a> Raster<'a> {
         const IRQ_PIXELS: usize = 8192;
         for &window in windows.as_slice() {
             let area = window.area();
-            if area >= IRQ_PIXELS
-                && window.right.is_multiple_of(2)
-                && self
-                    .engine
-                    .as_ref()
-                    .is_some_and(|e| e.copy_error().is_none())
-                && let Some(engine) = self.engine.take()
-            {
-                let start = Instant::now();
-                let (engine, returned, pixels, result) = engine
-                    .copy_to_frame(
-                        frame,
-                        core::mem::take(canvas),
-                        window.left..window.right,
-                        window.top..window.bottom,
-                        timer,
-                    )
+            if area >= IRQ_PIXELS && window.right.is_multiple_of(2) {
+                let region = crate::strip::Viewport {
+                    x: window.left..window.right,
+                    y: window.top..window.bottom,
+                    source_left: window.left,
+                    source_top: window.top,
+                };
+                frame = self
+                    .present_region(frame, canvas, &region, windows.stride, timer)
                     .await;
-                frame = returned;
-                *canvas = pixels;
-                self.engine = Some(engine);
-                if self.record_copy(start, area, result).is_ok() {
-                    self.ops.irq_copies += 1;
-                } else {
-                    window.copy_cpu(frame.pixels(), canvas, windows.stride);
-                }
             } else {
                 window.copy(frame.pixels(), canvas, windows.stride, self);
             }
         }
         frame
+    }
+
+    pub(super) async fn present_region(
+        &mut self,
+        frame: Frame,
+        source: &mut &'static mut [u16],
+        region: &crate::strip::Viewport,
+        stride: usize,
+        timer: &mut impl DelayNs,
+    ) -> Frame {
+        let (mut frame, copied) = self.copy_irq(frame, source, region, timer).await;
+        if !copied {
+            region.copy_cpu(source, frame.pixels(), stride);
+        }
+        frame
+    }
+
+    async fn copy_irq(
+        &mut self,
+        frame: Frame,
+        source: &mut &'static mut [u16],
+        v: &crate::strip::Viewport,
+        timer: &mut impl DelayNs,
+    ) -> (Frame, bool) {
+        if !self
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.copy_error().is_none())
+        {
+            return (frame, false);
+        }
+        let Some(engine) = self.engine.take() else {
+            return (frame, false);
+        };
+        let start = Instant::now();
+        let (engine, frame, pixels, result) = engine
+            .copy_rect_to_frame(
+                frame,
+                core::mem::take(source),
+                (v.source_left, v.source_top),
+                v.x.clone(),
+                v.y.clone(),
+                timer,
+            )
+            .await;
+        self.engine = Some(engine);
+        *source = pixels;
+        let copied = self
+            .record_copy(start, v.x.len() * v.y.len(), result)
+            .is_ok();
+        self.ops.irq_copies += u32::from(copied);
+        (frame, copied)
     }
 
     fn record_copy(

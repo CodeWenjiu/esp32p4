@@ -5,7 +5,8 @@
 use board::{Board, Display, smartarduino::P4DevKit};
 use display::p4::{Error, Panel};
 use esp_hal::time::Instant;
-use firmware_common::{psram::Psram, runtime};
+use firmware_common::psram::Psram;
+use p4_runtime as runtime;
 
 #[esp_hal::main]
 fn main() -> ! {
@@ -40,7 +41,7 @@ fn main() -> ! {
     for pixels in panel.frames_mut() {
         pattern(pixels, width, height);
     }
-    runtime::run(parts.runtime, |spawner, timers| {
+    runtime::run(parts.soc.runtime, |spawner, timers| {
         spawner.spawn(show(panel, timers).expect("display task already spawned"));
     })
 }

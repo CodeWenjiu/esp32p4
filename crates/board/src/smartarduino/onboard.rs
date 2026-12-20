@@ -13,7 +13,6 @@ use esp_hal::{
 use touch::{Controller, st7123::St7123};
 
 pub struct Extras {
-    pub tsens: p::TSENS<'static>,
     pub camera: Camera,
     pub audio: Audio,
     pub sd_card: SdCardPins,

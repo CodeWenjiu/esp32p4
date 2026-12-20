@@ -46,6 +46,7 @@ path = "examples/aic8800_boot.rs"
 
 [target.'cfg(target_os = "none")'.dependencies]
 board.workspace = true
+bytemuck = { version = "1", default-features = false }
 defmt.workspace = true
 demo-ui.workspace = true
 embassy-executor.workspace = true
@@ -54,13 +55,19 @@ embassy-sync = "0.9"
 embedded-alloc = { version = "0.7", default-features = false, features = ["llff"] }
 esp-hal = { workspace = true, features = ["defmt", "unstable"] }
 firmware-common.workspace = true
+p4-runtime.workspace = true
+p4-wifi.workspace = true
 power-management.workspace = true
+settings.workspace = true
 slint-backend.workspace = true
 touch.workspace = true
 
-[target.'cfg(target_os = "none")'.dev-dependencies]
-display.workspace = true
 network.workspace = true
-static_cell = "2"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = { version = "0.10", default-features = false }
 wireless.workspace = true
 zeroize = { version = "1.8", default-features = false }
+
+[target.'cfg(target_os = "none")'.dev-dependencies]
+display.workspace = true
+static_cell = "2"

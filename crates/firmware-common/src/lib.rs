@@ -1,14 +1,12 @@
-//! Shared runtime and BOOT button monitor for the firmware and board examples.
+//! Shared image layout, boot diagnostics and memory reservations.
+//! Applications choose their executor and network drivers independently.
 #![no_std]
 
 #[cfg(target_os = "none")]
 use core::hint::spin_loop;
 
+pub mod flash_layout;
 pub mod psram;
-#[cfg(target_os = "none")]
-pub use p4_runtime as runtime;
-#[cfg(target_os = "none")]
-pub mod wifi;
 
 #[cfg(target_os = "none")]
 esp_bootloader_esp_idf::esp_app_desc!();

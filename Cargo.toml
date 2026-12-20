@@ -20,8 +20,11 @@ firmware-common = { path = "crates/firmware-common" }
 # The experimental RGB565 hooks must match Slint's software renderer.
 i-slint-renderer-software = { version = "=1.19.1", default-features = false, features = ["experimental"] }
 network = { path = "crates/network" }
+p4-runtime = { path = "crates/p4-runtime" }
+p4-wifi = { path = "crates/p4-wifi" }
 power-management = { path = "crates/power-management" }
 ram-hot = { path = "crates/ram-hot" }
+settings = { path = "crates/settings" }
 slint = { version = "=1.19.1", default-features = false, features = ["compat-1-18", "unsafe-single-threaded", "libm", "renderer-software"] }
 slint-backend = { path = "crates/slint-backend" }
 touch = { path = "crates/touch" }
