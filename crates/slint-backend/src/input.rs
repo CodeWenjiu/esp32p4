@@ -56,7 +56,7 @@ impl<C: ComponentHandle> Ui<C> {
                 self.pointer.set(Pointer::Down { id, position });
                 self.window.dispatch_event(event);
             }
-            Report::Multiple | Report::Single { .. } => {
+            Report::Contacts(_) | Report::Multiple | Report::Single { .. } => {
                 self.cancel_touch();
                 self.pointer.set(Pointer::Suppressed);
             }

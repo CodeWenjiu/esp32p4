@@ -11,8 +11,8 @@ use crate::{
 pub use ppa::{Graphics, Ppa, PpaError};
 
 use embassy_futures::select::{Either, select};
+use embedded_hal_async::delay::DelayNs;
 use esp_hal::{
-    Async,
     dma::{DmaBufError, aligned::DmaAlignedMut},
     gpio::Output,
     mipi_dsi::{
@@ -20,7 +20,6 @@ use esp_hal::{
         dpi::{ColorFormat, DpiClockSource, DpiConfig, DsiDpi, FrameTiming},
     },
     peripherals::{MIPI_DSI, MIPI_DSI_BRIDGE, MIPI_DSI_HOST},
-    timer::OneShotTimer,
 };
 
 fn dpi_config(profile: &Profile) -> DpiConfig {
@@ -158,21 +157,21 @@ impl Panel {
     /// Start scanout, then apply the initial backlight duty (0–100%) without a full-brightness flash.
     pub async fn start(
         mut self,
-        timer: &mut OneShotTimer<'_, Async>,
+        timer: &mut impl DelayNs,
         brightness: u8,
     ) -> Result<Display, Error> {
         let [before, pulse, after] = self.profile.reset_ms;
-        timer.delay_millis_async(before).await;
+        timer.delay_ms(before).await;
         self.pins.reset.set_low();
-        timer.delay_millis_async(pulse).await;
+        timer.delay_ms(pulse).await;
         self.pins.reset.set_high();
-        timer.delay_millis_async(after).await;
+        timer.delay_ms(after).await;
         let mut dbi = self.bus.dbi(0);
         for &(cmd, params, ms) in self.profile.init {
             dbi.write_cmd(cmd, params)
                 .map_err(|source| Error::Command { cmd, source })?;
             if ms != 0 {
-                timer.delay_millis_async(ms).await;
+                timer.delay_ms(ms).await;
             }
         }
         // esp-hal 1.3 preserves LP_VACT_EN in dpi(); set it in command mode.
@@ -235,14 +234,14 @@ impl Display {
         })
     }
 
-    async fn wait_for_scan(&mut self, timer: &mut OneShotTimer<'_, Async>) -> Result<(), Error> {
+    async fn wait_for_scan(&mut self, timer: &mut impl DelayNs) -> Result<(), Error> {
         // VDMA reading the front buffer does not prove the bridge is scanning.
         // The first wait may consume an already pending VSYNC; require a fresh one.
         let scan = async {
             self.dpi.wait_for_vsync_async().await;
             self.dpi.wait_for_vsync_async().await;
         };
-        match select(scan, timer.delay_millis_async(150)).await {
+        match select(scan, timer.delay_ms(150)).await {
             Either::First(()) => Ok(()),
             Either::Second(()) => Err(Error::VsyncTimeout {
                 errors: self.take_errors(),
@@ -252,17 +251,9 @@ impl Display {
 
     /// Confirm the last flip without acquiring another frame. This checks VDMA,
     /// not whether the panel has displayed the pixels.
-    pub async fn wait_for_commit(
-        &mut self,
-        timer: &mut OneShotTimer<'_, Async>,
-    ) -> Result<(), Error> {
+    pub async fn wait_for_commit(&mut self, timer: &mut impl DelayNs) -> Result<(), Error> {
         // A flip can take two refresh periods. A stopped VDMA never wakes the HAL future.
-        match select(
-            self.dpi.wait_for_commit_async(),
-            timer.delay_millis_async(150),
-        )
-        .await
-        {
+        match select(self.dpi.wait_for_commit_async(), timer.delay_ms(150)).await {
             Either::First(()) => Ok(()),
             Either::Second(()) => Err(Error::CommitTimeout {
                 errors: self.take_errors(),
@@ -272,7 +263,7 @@ impl Display {
 
     /// Transfer ownership after the flip barrier. An in-flight DMA future must
     /// not expose the back buffer again, even if the future is forgotten.
-    pub async fn next_frame(mut self, timer: &mut OneShotTimer<'_, Async>) -> Result<Frame, Error> {
+    pub async fn next_frame(mut self, timer: &mut impl DelayNs) -> Result<Frame, Error> {
         self.wait_for_commit(timer).await?;
         Ok(Frame(self))
     }

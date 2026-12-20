@@ -21,6 +21,43 @@
         extensions = [ "rustfmt" "clippy" "rust-analyzer" ];
       };
 
+      pythonFontTools = pkgs.python3.withPackages (ps: [ ps.fonttools ]);
+
+      # Source Han Sans 2.005 ships as a collection; Slint's fontique loader
+      # expects one face here, so extract the static Simplified Chinese Regular.
+      # The extracted face is renamed because Source is an OFL Reserved Font Name.
+      cjkFont = pkgs.runCommand "source-han-sans-sc-regular-${pkgs.source-han-sans.version}" {
+        nativeBuildInputs = [ pythonFontTools ];
+      } ''
+        mkdir -p "$out/share/fonts/opentype"
+        python3 - <<'PY'
+        import os
+        from fontTools.ttLib import TTCollection
+
+        ttc = TTCollection("${pkgs.source-han-sans}/share/fonts/truetype/SourceHanSans.ttc")
+        matches = [
+            face for face in ttc.fonts
+            if face["name"].getDebugName(6) == "SourceHanSansSC-Regular"
+        ]
+        if len(matches) != 1:
+            raise SystemExit(f"expected one SourceHanSansSC-Regular face, found {len(matches)}")
+
+        face = matches[0]
+        names = {
+            1: "ESPP4 Han Sans SC",
+            3: "2.005;ADBO;ESPP4HanSansSC-Regular;ADOBE",
+            4: "ESPP4 Han Sans SC Regular",
+            6: "ESPP4HanSansSC-Regular",
+        }
+        for record in face["name"].names:
+            if record.nameID in names:
+                record.string = names[record.nameID].encode(record.getEncoding())
+        face.save(
+            os.path.join(os.environ["out"], "share/fonts/opentype/ESPP4HanSansSC-Regular.otf")
+        )
+        PY
+      '';
+
       # Only fetch the D80N U02C set, not the entire linux-firmware tree.
       aicFirmware = let
         rev = "9aaaf33adb15bf379f002eaf748fefc5cb67ef61";
@@ -42,6 +79,7 @@
         packages = [ rust pkgs.just ];
         AIC8800_FIRMWARE_DIR = aicFirmware;
         SLINT_DEFAULT_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
+        SLINT_FONT_PATH = "${cjkFont}/share/fonts/opentype/ESPP4HanSansSC-Regular.otf";
       };
     };
 }

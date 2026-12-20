@@ -3,7 +3,8 @@ use display::{
     Accelerator, Mask,
     p4::{Frame, Ppa, PpaError},
 };
-use esp_hal::{Async, time::Instant, timer::OneShotTimer};
+use embedded_hal_async::delay::DelayNs;
+use esp_hal::time::Instant;
 
 use crate::{RenderCache, scene::Windows};
 
@@ -201,7 +202,7 @@ impl<'a> Raster<'a> {
         mut frame: Frame,
         canvas: &mut &'static mut [u16],
         windows: &Windows,
-        timer: &mut OneShotTimer<'_, Async>,
+        timer: &mut impl DelayNs,
     ) -> Frame {
         const IRQ_PIXELS: usize = 8192;
         for &window in windows.as_slice() {

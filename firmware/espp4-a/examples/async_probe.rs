@@ -1,14 +1,12 @@
-//! Check single-core Embassy wakeups from both TIMG0 and the BOOT GPIO.
+//! Check shared deadlines against an independent TIMG0 channel, plus BOOT wakeups.
 #![no_std]
 #![no_main]
 
 use board::{Board, Button, Model, smartarduino::P4DevKit};
 use core::sync::atomic::{AtomicU32, Ordering};
-use esp_hal::{
-    time::Duration,
-    timer::{OneShotTimer, PeriodicTimer, timg::Timer},
-};
-use firmware_common::runtime;
+use embassy_futures::select::{Either, select};
+use esp_hal::timer::{OneShotTimer, timg::Timer};
+use firmware_common::runtime::{self, time};
 
 static IDLE_RETURNS: AtomicU32 = AtomicU32::new(0);
 
@@ -19,10 +17,9 @@ fn main() -> ! {
     runtime::run_with_idle_hook(
         parts.runtime,
         |spawner, timers| {
-            spawner.spawn(heartbeat(timers.timer0).expect("heartbeat already spawned"));
-            spawner.spawn(
-                monitor_boot(parts.boot, timers.timer1).expect("BOOT monitor already spawned"),
-            );
+            runtime::start_time(spawner, timers.timer0);
+            spawner.spawn(heartbeat(timers.timer1).expect("heartbeat already spawned"));
+            spawner.spawn(monitor_boot(parts.boot).expect("BOOT monitor already spawned"));
         },
         || {
             IDLE_RETURNS.fetch_add(1, Ordering::Relaxed);
@@ -32,14 +29,31 @@ fn main() -> ! {
 
 #[embassy_executor::task]
 async fn heartbeat(timer: Timer<'static>) {
-    let mut timer = PeriodicTimer::new(timer).into_async();
-    timer
-        .start(Duration::from_secs(1))
-        .expect("invalid heartbeat period");
+    let mut reference = OneShotTimer::new(timer).into_async();
+    let start = time::Instant::now();
+    let later = start + time::Duration::from_millis(100);
+    // Arm the longer deadline first. After an independent IRQ, insert an
+    // earlier one in the same task. Then reuse the queue entry after cancellation.
+    let earlier = async {
+        reference.delay_millis_async(5).await;
+        time::Timer::after_millis(10).await;
+    };
+    let result = select(time::Timer::at(later), earlier).await;
+    let first = start.elapsed().as_micros();
+    assert!(matches!(result, Either::Second(())) && (15_000..100_000).contains(&first));
+    let end = later + time::Duration::from_millis(20);
+    time::Timer::at(end).await;
+    assert!(time::Instant::now() >= end);
+    defmt::info!(
+        "ASYNC: shared deadlines passed, earlier {} us, final {} us",
+        first,
+        start.elapsed().as_micros()
+    );
+    let mut timer = time::Ticker::every(time::Duration::from_secs(1));
     defmt::info!("ASYNC: ready (foreground + WFI). Press BOOT to test GPIO wakeups.");
     let mut count = 0u32;
     loop {
-        timer.wait_async().await;
+        timer.next().await;
         count = count.wrapping_add(1);
         let returns = IDLE_RETURNS.swap(0, Ordering::Relaxed);
         defmt::info!(
@@ -51,8 +65,7 @@ async fn heartbeat(timer: Timer<'static>) {
 }
 
 #[embassy_executor::task]
-async fn monitor_boot(mut boot: <P4DevKit as Model>::Button, timer: Timer<'static>) {
-    let mut debounce = OneShotTimer::new(timer).into_async();
+async fn monitor_boot(mut boot: <P4DevKit as Model>::Button) {
     let mut pressed = boot.is_pressed();
     loop {
         if pressed {
@@ -60,7 +73,7 @@ async fn monitor_boot(mut boot: <P4DevKit as Model>::Button, timer: Timer<'stati
         } else {
             boot.wait_for_press().await;
         }
-        debounce.delay_millis_async(30).await;
+        time::Timer::after_millis(30).await;
         let current = boot.is_pressed();
         if current != pressed {
             pressed = current;

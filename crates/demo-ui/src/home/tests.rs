@@ -18,8 +18,9 @@ fn heap_used_bytes() -> usize {
 }
 
 fn tap(view: &Ui<Demo>, x: u16, y: u16) {
-    view.handle_touch(Report::Single { id: 0, x, y });
-    view.handle_touch(Report::Released);
+    let mut input = crate::input::Input::default();
+    input.handle(view, Report::Single { id: 0, x, y });
+    input.handle(view, Report::Released);
 }
 
 pub(crate) fn launch(view: &Ui<Demo>) {
@@ -34,6 +35,8 @@ pub(crate) fn launch(view: &Ui<Demo>) {
         chip: CHIP,
         core_id: CORE_ID,
         memory: SystemMemory {
+            sram_capacity_bytes: 440 * 1024,
+            stack_usage: || (3073, 112 * 1024),
             heap_used_bytes,
             heap_capacity_bytes: 128 * 1024,
             psram_capacity_bytes: 32 * 1024 * 1024,
@@ -44,6 +47,7 @@ pub(crate) fn launch(view: &Ui<Demo>) {
         at_ms: 0,
         mhz: 200,
         cpu_percent: Some(8),
+        tasks: None,
         celsius: Some(46.2),
     };
     let mut app = App::new(config, initial);
@@ -57,6 +61,11 @@ pub(crate) fn launch(view: &Ui<Demo>) {
     assert_eq!(ui.get_mhz(), 200);
     assert_eq!(ui.get_heap_used_kib(), 86);
     assert_eq!(ui.get_heap_capacity_kib(), 128);
+    assert_eq!(ui.get_sram_capacity_kib(), 440);
+    assert_eq!(ui.get_sram_static_kib(), 328);
+    assert_eq!(ui.get_stack_capacity_kib(), 112);
+    assert_eq!(ui.get_stack_used_kib(), 4);
+    assert_eq!(ui.get_task_load().row_data(0), Some(-1));
     assert_eq!(ui.get_load(), 8);
     assert_eq!(ui.get_uptime().as_str(), "00:00:00");
     assert_eq!(ui.get_temperature().as_str(), "46.2");
@@ -69,6 +78,7 @@ pub(crate) fn launch(view: &Ui<Demo>) {
         at_ms: 500,
         mhz: 100,
         cpu_percent: Some(75),
+        tasks: None,
         celsius: Some(60.0),
     };
     mailbox.try_send(Event::Sample(duplicate)).unwrap();
@@ -86,6 +96,7 @@ pub(crate) fn launch(view: &Ui<Demo>) {
         at_ms: 1_000,
         mhz: 100,
         cpu_percent: Some(96),
+        tasks: crate::TaskLoad::between([0; 5], [850_400, 45_600, 1_000, 10, 999], 1_000_000),
         celsius: Some(52.5),
     };
     mailbox.try_send(Event::Sample(next)).unwrap();
@@ -93,6 +104,8 @@ pub(crate) fn launch(view: &Ui<Demo>) {
     assert_eq!(update.delay_ms, 1000);
     assert_eq!(update.brightness, 60);
     assert_eq!(ui.get_load(), 96);
+    assert_eq!(ui.get_task_load().row_data(0), Some(850));
+    assert_eq!(ui.get_task_load().row_data(1), Some(46));
     assert_eq!(ui.get_mhz(), 100);
     assert_eq!(ui.get_uptime().as_str(), "00:00:01");
     assert_eq!(ui.get_temperature().as_str(), "52.5");
@@ -104,6 +117,24 @@ pub(crate) fn launch(view: &Ui<Demo>) {
 
     let mut frame = vec![0u16; 480 * 854];
     assert!(view.draw(&mut frame));
+    // The four 32px Han glyphs in the title must not collapse to blanks
+    // or a repeated missing-glyph box in the embedded software font.
+    let glyphs = core::array::from_fn::<_, 4, _>(|i| {
+        let left = 72 + i * 32;
+        frame
+            .as_chunks::<480>()
+            .0
+            .iter()
+            .skip(19)
+            .take(40)
+            .flat_map(|row| &row[left..left + 32])
+            .copied()
+            .collect::<Vec<_>>()
+    });
+    for (i, glyph) in glyphs.iter().enumerate() {
+        assert!(glyph.iter().any(|p| *p != frame[0]));
+        assert!(!glyphs[..i].contains(glyph), "missing Han glyph in title");
+    }
     assert!(!view.draw(&mut frame));
 
     // The brightness track spans x=168..378 for 5..100; drags past either end clamp.

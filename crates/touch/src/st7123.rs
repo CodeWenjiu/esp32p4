@@ -1,7 +1,7 @@
 //! Read-only ST7123 touch reports (also used by the ST7102 TDDI).
 //! Register layout: Sitronix ST7123 TDDI Interface Protocol v01.11, §§6.6–6.7.
 
-use crate::{Controller, Report};
+use crate::{Contacts, Controller, Point, Report};
 use embedded_hal_async::i2c::I2c;
 
 const ADDRESS: u8 = 0x55;
@@ -77,21 +77,32 @@ impl<I: I2c> Controller for St7123<I> {
         self.read_register(COORDINATES, records.as_flattened_mut())
             .await?;
         self.slots = Some(slots);
-        let mut report = Report::Released;
+        let mut points = [Point::new(0, 0, 0); MAX_SLOTS];
+        let mut count = 0;
         for (slot, &[xh, xl, yh, yl, ..]) in records.iter().enumerate() {
             if xh & 0x80 == 0 {
                 continue;
             }
-            if report != Report::Released {
-                return Ok(Report::Multiple);
-            }
-            report = Report::Single {
-                id: slot as u8,
-                x: u16::from_be_bytes([xh & 0x3f, xl]),
-                y: u16::from_be_bytes([yh & 0x3f, yl]),
-            };
+
+            points[count] = Point::new(
+                slot as u8,
+                u16::from_be_bytes([xh & 0x3f, xl]),
+                u16::from_be_bytes([yh & 0x3f, yl]),
+            );
+            count += 1;
         }
-        Ok(report)
+        let contacts = &points[..count];
+        match contacts {
+            [] => Ok(Report::Released),
+            [point] => Ok(Report::Single {
+                id: point.id,
+                x: point.x,
+                y: point.y,
+            }),
+            _ => Ok(Contacts::new(contacts)
+                .map(Report::Contacts)
+                .unwrap_or(Report::Multiple)),
+        }
     }
 }
 

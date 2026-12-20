@@ -228,8 +228,13 @@ fn edit_patterns_and_transport_by_touch() {
         mock.copies, mock.fills, mock.offloaded, mock.blends, cache.corner_hits, cache.glyph_hits
     );
 
-    let down = |x, y| view.handle_touch(Report::Single { id: 0, x, y });
-    let up = || view.handle_touch(Report::Released);
+    let input = core::cell::RefCell::new(input::Input::default());
+    let down = |x, y| {
+        input
+            .borrow_mut()
+            .handle(&view, Report::Single { id: 0, x, y })
+    };
+    let up = || input.borrow_mut().handle(&view, Report::Released);
     let tap = |x, y| {
         down(x, y);
         up();
@@ -267,19 +272,26 @@ fn edit_patterns_and_transport_by_touch() {
             y: 785,
         }),
         Some(Report::Multiple),
+        Some(Report::Contacts(
+            touch::Contacts::new(&[
+                touch::Point::new(0, 118, 785),
+                touch::Point::new(4, 150, 461),
+            ])
+            .unwrap(),
+        )),
         None,
     ] {
         down(118, 785);
         view.handle_touch(Report::Unchanged);
         assert!(view.is_touch_active());
         match interruption {
-            Some(report) => view.handle_touch(report),
-            None => view.cancel_touch(),
+            Some(report) => input.borrow_mut().handle(&view, report),
+            None => input.borrow_mut().cancel(&view),
         }
         up();
         assert!(ui.get_playing(), "{interruption:?}");
     }
-    view.handle_touch(Report::Multiple);
+    input.borrow_mut().handle(&view, Report::Multiple);
     down(118, 785);
     assert!(!view.is_touch_active());
     up();
@@ -329,8 +341,56 @@ fn edit_patterns_and_transport_by_touch() {
     tap(118, 785);
     assert!(ui.get_playing());
     assert!(draw_scene(&mut cache, &mut mock).is_some());
+    multi_track(&view);
     bpm_drag(&view);
     home::tests::return_and_resume(&view);
+}
+
+fn multi_track(view: &Ui<Demo>) {
+    use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+    use touch::{Contacts, Point};
+    let ui = &view.component;
+    let pads = ui.get_pads();
+    let mailbox: Mailbox<NoopRawMutex> = Mailbox::new();
+    let mut contact = Contact::new((480, 854));
+    let mut input = input::Input::default();
+    let mut send = |report| mailbox.try_send(contact.update(report).unwrap()).unwrap();
+    ui.invoke_reset_bank(0, false);
+    // The first finger starts alone. Reorder slots, cross vertically, then
+    // lift one finger and continue the surviving stroke without a second tap.
+    send(Report::Single {
+        id: 7,
+        x: 110,
+        y: 461,
+    });
+    send(Report::Contacts(
+        Contacts::new(&[Point::new(7, 110, 461), Point::new(3, 440, 520)]).unwrap(),
+    ));
+    send(Report::Contacts(
+        Contacts::new(&[Point::new(3, 210, 460), Point::new(7, 300, 520)]).unwrap(),
+    ));
+    send(Report::Single {
+        id: 7,
+        x: 440,
+        y: 460,
+    });
+    events::dispatch(&mailbox, view, &mut input);
+    assert!(input.is_drawing());
+    assert!((0..8).all(|i| pads.row_data(i) == Some(true)));
+    assert!((8..16).all(|i| pads.row_data(i) == Some(i >= 10)));
+    assert!((16..32).all(|i| pads.row_data(i) == Some(false)));
+    // Cancelling cannot transfer a remaining finger to a different control.
+    mailbox.try_send(Event::Cancel).unwrap();
+    send(Report::Single {
+        id: 7,
+        x: 118,
+        y: 785,
+    });
+    send(Report::Released);
+    events::dispatch(&mailbox, view, &mut input);
+    assert!(ui.get_playing());
+    assert!(!input.is_drawing());
+    assert!(!view.is_touch_active());
 }
 
 fn bpm_drag(view: &Ui<Demo>) {

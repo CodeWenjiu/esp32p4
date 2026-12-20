@@ -8,14 +8,14 @@ use crate::{
 use core::ops::Range;
 use embassy_futures::select::{Either, select};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
+use embedded_hal_async::delay::DelayNs;
 use esp_hal::{
-    Async, Blocking,
+    Blocking,
     dma::aligned::{DmaAlignedMut, DmaAlignedRef, InternalMemory},
     interrupt::bind_handler,
     peripherals::{DMA2D, DMA2D_RX_CH0, DMA2D_TX_CH0, DMA2D_TX_CH1, Interrupt, PPA},
     ppa::srm::Srm,
     time::Instant,
-    timer::OneShotTimer,
 };
 use ram_hot::ram_hot;
 
@@ -147,7 +147,7 @@ impl<'a> Ppa<'a> {
         source: &'static mut [u16],
         x: Range<usize>,
         y: Range<usize>,
-        timer: &mut OneShotTimer<'_, Async>,
+        timer: &mut impl DelayNs,
     ) -> (Self, Frame, &'static mut [u16], Result<(), PpaError>) {
         let result = self.copy_window(frame.pixels(), source, x, y, timer).await;
         (self, frame, source, result)
@@ -159,7 +159,7 @@ impl<'a> Ppa<'a> {
         source: &[u16],
         x: Range<usize>,
         y: Range<usize>,
-        timer: &mut OneShotTimer<'_, Async>,
+        timer: &mut impl DelayNs,
     ) -> Result<(), PpaError> {
         if let Some(err) = self.copy_error {
             return Err(err);
@@ -672,7 +672,7 @@ impl Active<'_> {
         }
     }
 
-    async fn wait_irq(&self, timer: &mut OneShotTimer<'_, Async>) -> Result<(), PpaError> {
+    async fn wait_irq(&self, timer: &mut impl DelayNs) -> Result<(), PpaError> {
         // Raw bits latch even before enabling the source. Signal also retains a
         // wake that arrives before the first poll. Never enable TX normal EOF.
         let dma = DMA2D::regs();
@@ -683,7 +683,7 @@ impl Active<'_> {
             dma.out_int_ena_ch(BG)
                 .write(|w| unsafe { w.bits(TX_ERRORS) });
         });
-        match select(COPY_DONE.wait(), timer.delay_millis_async(20)).await {
+        match select(COPY_DONE.wait(), timer.delay_ms(20)).await {
             Either::First(()) if self.status()? => Ok(()),
             _ => Err(PpaError::Timeout),
         }

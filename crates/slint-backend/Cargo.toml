@@ -15,4 +15,5 @@ touch.workspace = true
 [target.'cfg(target_os = "none")'.dependencies]
 defmt.workspace = true
 embassy-futures = "0.1"
+embedded-hal-async = "1"
 esp-hal = { workspace = true, features = ["defmt", "unstable"] }

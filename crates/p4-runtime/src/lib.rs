@@ -2,7 +2,13 @@
 //! pender. Do not enable another executor platform or start the second core.
 #![no_std]
 
+mod alarm;
 mod executor;
+mod metrics;
+
+pub use alarm::start_time;
+pub use embassy_time as time;
+pub use metrics::{TaskTime, stack_usage};
 
 use embassy_executor::Spawner;
 use esp_hal::{
@@ -24,7 +30,7 @@ pub type OneShot = OneShotTimer<'static, Async>;
 pub struct Timers {
     pub timer0: Timer<'static>,
     pub timer1: Timer<'static>,
-    timg1: TIMG1<'static>,
+    pub timg1: TIMG1<'static>,
 }
 
 impl Timers {

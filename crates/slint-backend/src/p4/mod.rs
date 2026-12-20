@@ -5,17 +5,18 @@ use crate::{RenderCache, Scene, Ui, scene::Prepared};
 use core::time::Duration;
 use display::p4::{Error, Graphics, Panel, Ppa};
 use embassy_futures::{select::select, yield_now};
-use esp_hal::{Async, time::Instant, timer::OneShotTimer};
+use embedded_hal_async::delay::DelayNs;
+use esp_hal::time::Instant;
 use metrics::{Raster, Timings};
 use slint::{ComponentHandle, PhysicalSize, platform};
 
 /// PPA scratch and raster caches, excluding the optional RGB565 canvas.
 pub const RASTER_BYTES: usize = Ppa::SCRATCH_BYTES + RenderCache::BYTES;
 
-pub struct Resources<'a> {
+pub struct Resources<D> {
     pub panel: Panel,
     pub graphics: Graphics,
-    pub timer: OneShotTimer<'a, Async>,
+    pub timer: D,
     /// Supply 128-byte aligned storage for `RASTER_BYTES` plus two bytes per pixel.
     /// Shorter storage disables the canvas first, then the caches and BLEND.
     pub workspace: &'static mut [u8],
@@ -32,7 +33,7 @@ pub use crate::{Stats, Update};
 /// continuous scanout. Use `|| ()` when clocks are fixed.
 /// Only `tick` receives the window; producers never need to share Slint handles.
 pub async fn run<C: ComponentHandle, F: Future<Output = ()>, G: Future, L>(
-    resources: Resources<'_>,
+    resources: Resources<impl DelayNs>,
     create: fn() -> Result<C, slint::PlatformError>,
     on_ready: impl FnOnce(),
     wait_for_event: impl Fn() -> F,
@@ -152,6 +153,6 @@ pub async fn run<C: ComponentHandle, F: Future<Output = ()>, G: Future, L>(
         };
         let now = Instant::now().duration_since_epoch().as_millis();
         let wait_ms = view.wait_ms((now_ms + u64::from(delay)).saturating_sub(now));
-        select(wait_for_event(), timer.delay_millis_async(wait_ms)).await;
+        select(wait_for_event(), timer.delay_ms(wait_ms)).await;
     }
 }

@@ -8,9 +8,10 @@ extern crate alloc;
 
 mod events;
 mod home;
+mod input;
 
 use embassy_sync::blocking_mutex::raw::RawMutex;
-pub use events::{Contact, Event, Mailbox, Sample};
+pub use events::{Contact, Event, Mailbox, Sample, TaskLoad};
 use slint::{Model, VecModel};
 use slint_backend::{Ui, Update};
 
@@ -19,6 +20,10 @@ slint::include_modules!();
 /// System-wide memory values supplied by the firmware that owns allocation.
 #[derive(Clone, Copy)]
 pub struct SystemMemory {
+    /// Linker-visible SRAM, excluding cache and ROM reservations.
+    pub sram_capacity_bytes: usize,
+    /// Sampled stack usage and reservation, in bytes. The stack grows down.
+    pub stack_usage: fn() -> (usize, usize),
     /// Current usage of the global application heap, including all its clients.
     pub heap_used_bytes: fn() -> usize,
     pub heap_capacity_bytes: usize,
@@ -40,6 +45,7 @@ pub struct App {
     startup: Option<(&'static str, u8)>,
     memory: SystemMemory,
     home: home::Home,
+    input: input::Input,
     clock: Clock,
     latest: Sample,
 }
@@ -50,9 +56,14 @@ impl App {
             startup: Some((config.chip, config.core_id)),
             memory: config.memory,
             home: home::Home::default(),
+            input: input::Input::default(),
             clock: Clock::default(),
             latest: initial,
         }
+    }
+
+    pub fn is_drawing(&self) -> bool {
+        self.input.is_drawing()
     }
 
     /// Drain ordered input before deciding which page and frame to present.
@@ -70,7 +81,7 @@ impl App {
             ui.set_psram_reserved_kib(self.memory.psram_reserved_bytes.div_ceil(1024) as i32);
             ui.set_psram_capacity_mib((self.memory.psram_capacity_bytes / (1024 * 1024)) as i32);
         }
-        if let Some(sample) = events::dispatch(mailbox, view) {
+        if let Some(sample) = events::dispatch(mailbox, view, &mut self.input) {
             self.latest = sample;
         }
         if self
@@ -79,7 +90,19 @@ impl App {
         {
             ui.set_mhz(self.latest.mhz as i32);
             ui.set_temperature(home::temperature(self.latest.celsius));
+            let (stack, capacity) = (self.memory.stack_usage)();
+            let sram = self.memory.sram_capacity_bytes;
+            ui.set_sram_capacity_kib(sram.div_ceil(1024) as i32);
+            ui.set_sram_static_kib(sram.saturating_sub(capacity).div_ceil(1024) as i32);
+            ui.set_stack_used_kib(stack.div_ceil(1024) as i32);
+            ui.set_stack_capacity_kib(capacity.div_ceil(1024) as i32);
             ui.set_heap_used_kib((self.memory.heap_used_bytes)().div_ceil(1024) as i32);
+            ui.set_task_load(
+                self.latest
+                    .tasks
+                    .map_or([-1; 5], |t| t.0.map(i32::from))
+                    .into(),
+            );
         }
         Update {
             delay_ms: self.clock.tick(ui, now_ms),
@@ -107,13 +130,7 @@ pub fn create() -> Result<Demo, slint::PlatformError> {
     ui.set_current_columns(VecModel::from_slice(&core::array::from_fn::<_, 8, _>(
         |i| i == 0,
     )));
-    let drawing = pads.clone();
-    ui.on_paint(move |start, end, value| {
-        // Interpolate skipped cells when the finger moves faster than polling.
-        for index in start.min(end)..=start.max(end) {
-            drawing.set_row_data(index as usize, value);
-        }
-    });
+
     ui.on_reset_bank(move |bank, restore| {
         let start = bank as usize * 32;
         for index in start..start + 32 {

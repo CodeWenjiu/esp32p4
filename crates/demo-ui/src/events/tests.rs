@@ -30,6 +30,16 @@ fn drained(events: &[Event]) -> Vec<Event> {
 }
 
 #[test]
+fn poll_metrics_handle_wrapping_counters_and_invalid_intervals() {
+    assert_eq!(TaskLoad::between([0; 5], [0; 5], 0), None);
+    assert_eq!(TaskLoad::between([0; 5], [0; 5], 1 << 32), None);
+    assert_eq!(
+        TaskLoad::between([u32::MAX - 19; 5], [80, 0, 1, 980, 2000], 1000),
+        Some(TaskLoad([100, 20, 21, 1000, 1000]))
+    );
+}
+
+#[test]
 fn contact_filters_unchanged_and_duplicate_reports() {
     let mut contact = Contact::new(SIZE);
     assert!(!contact.active());
@@ -145,6 +155,7 @@ fn drain_keeps_motion_apart_across_barriers() {
         at_ms: 1000,
         mhz: 200,
         cpu_percent: Some(50),
+        tasks: None,
         celsius: None,
     });
     for barrier in barriers.into_iter().chain([sample]) {

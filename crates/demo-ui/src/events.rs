@@ -4,11 +4,28 @@ use touch::Report;
 
 pub type Mailbox<M> = Channel<M, Event, 16>;
 
+/// Poll time per thousand wall-clock units, in UI, touch, alarm, button, monitor order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaskLoad(pub(super) [u16; 5]);
+
+impl TaskLoad {
+    pub fn between(previous: [u32; 5], current: [u32; 5], elapsed_us: u64) -> Option<Self> {
+        if elapsed_us == 0 || elapsed_us > u64::from(u32::MAX) {
+            return None;
+        }
+        Some(Self(core::array::from_fn(|i| {
+            let us = u64::from(current[i].wrapping_sub(previous[i])).min(elapsed_us);
+            ((us * 1000 + elapsed_us / 2) / elapsed_us) as u16
+        })))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sample {
     pub at_ms: u64,
     pub mhz: u32,
     pub cpu_percent: Option<u8>,
+    pub tasks: Option<TaskLoad>,
     pub celsius: Option<f32>,
 }
 
@@ -36,7 +53,7 @@ impl Contact {
     }
 
     pub fn active(&self) -> bool {
-        matches!(self.last, Report::Single { .. })
+        matches!(self.last, Report::Single { .. } | Report::Contacts(_))
     }
 
     /// An I/O failure is not a release. Keep the next real release observable
@@ -86,14 +103,15 @@ fn drain<M: RawMutex>(mailbox: &Mailbox<M>, mut deliver: impl FnMut(Event)) {
 pub(super) fn dispatch<M: RawMutex>(
     mailbox: &Mailbox<M>,
     view: &slint_backend::Ui<crate::Demo>,
+    input: &mut crate::input::Input,
 ) -> Option<Sample> {
     let ui = &view.component;
     let mut latest = None;
     drain(mailbox, |event| match event {
-        Event::Touch(report) | Event::Motion(report) => view.handle_touch(report),
-        Event::Cancel => view.cancel_touch(),
+        Event::Touch(report) | Event::Motion(report) => input.handle(view, report),
+        Event::Cancel => input.cancel(view),
         Event::Button => {
-            view.cancel_touch();
+            input.cancel(view);
             if ui.get_pulse_open() {
                 ui.set_playing(!ui.get_playing());
             } else {
