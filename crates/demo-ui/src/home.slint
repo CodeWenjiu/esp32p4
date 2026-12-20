@@ -1,0 +1,145 @@
+import { Pulse } from "beat.slint";
+import { Night } from "theme.slint";
+
+component Meter inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <float> fraction;
+    in property <color> accent;
+    width: 400px; height: 48px;
+    Text { x: 0px; y: 0px; text: root.label; font-size: 19px; color: Night.text; }
+    Text { x: 172px; y: 2px; width: 228px; horizontal-alignment: right;
+        text: root.value; font-size: 17px; color: Night.secondary; }
+    Rectangle { x: 0px; y: 35px; width: parent.width; height: 10px;
+        border-radius: 5px; background: Night.rail;
+        Rectangle { x: 0px; width: round(parent.width / 1px * clamp(root.fraction, 0, 1)) * 1px;
+            height: parent.height; border-radius: 5px; background: root.accent; }
+    }
+}
+
+export component Demo inherits Window {
+    width: 480px; height: 854px;
+    default-font-size: 16px;
+    background: Night.base;
+    in property <string> chip;
+    in property <int> core-id;
+    in property <int> mhz;
+    in property <[int]> history;
+    in property <int> load: -1;
+    in property <string> temperature;
+    in property <string> uptime;
+    in property <int> heap-used-kib;
+    in property <int> heap-capacity-kib;
+    in property <int> psram-reserved-kib;
+    in property <int> psram-capacity-mib;
+
+    in-out property <int> brightness: 60;
+    in-out property <bool> pulse-open: false;
+    in-out property <int> bpm <=> pulse.bpm;
+    in-out property <bool> playing <=> pulse.playing;
+    in-out property <int> bank <=> pulse.bank;
+    in property <int> step <=> pulse.step;
+    in property <float> phase <=> pulse.phase;
+    in property <[bool]> current-columns <=> pulse.current-columns;
+    in property <[bool]> pads <=> pulse.pads;
+    in-out property <[bool]> muted <=> pulse.muted;
+    callback paint <=> pulse.paint;
+    callback reset-bank <=> pulse.reset-bank;
+
+    pulse := Pulse {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        visible: root.pulse-open;
+        home => { root.pulse-open = false; }
+    }
+
+    if !root.pulse-open : Rectangle {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        Rectangle { x: 20px; y: 22px; width: 38px; height: 38px; border-radius: 11px; background: Night.control;
+            for i in 4 : Rectangle {
+                x: 9px + mod(i, 2) * 12px; y: 9px + floor(i / 2) * 12px;
+                width: 8px; height: 8px; border-radius: 2px;
+                background: Night.lanes[i];
+            }
+        }
+        Text { x: 72px; y: 19px; text: "System"; color: Night.text; font-size: 32px; }
+        Text { x: 260px; y: 30px; width: 198px; horizontal-alignment: right;
+            text: root.chip; letter-spacing: 2px; color: Night.secondary; }
+
+        Rectangle { x: 18px; y: 82px; width: 444px; height: 230px; border-radius: 22px; background: Night.panel;
+            Text { x: 22px; y: 18px; text: "CPU LOAD  /  CORE \{root.core-id}"; letter-spacing: 1px; color: Night.secondary; }
+            Text { x: 19px; y: 41px; text: root.load < 0 ? "--" : "\{root.load}%";
+                font-size: 50px; color: Night.text; }
+            Rectangle { x: 304px; y: 20px; width: 118px; height: 38px; border-radius: 12px; background: Night.blue-panel;
+                Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center;
+                    text: "\{root.mhz} MHz"; font-size: 18px; color: Night.blue; }
+            }
+            for sample[i] in root.history : Rectangle {
+                x: 20px + i * 17px; y: 181px - self.height; width: 13px;
+                height: 4px + round(0.72 * max(sample, 0)) * 1px;
+                background: sample < 0 ? Night.rail : i == root.history.length - 1 ? Night.mint : Night.blue;
+                border-radius: 2px;
+            }
+            Text { x: 20px; y: 193px; text: "24 s history"; color: Night.secondary; }
+            Text { x: 335px; y: 193px; width: 88px; horizontal-alignment: right; text: "Now"; color: Night.mint; }
+        }
+
+        Rectangle { x: 18px; y: 328px; width: 214px; height: 120px; border-radius: 20px; background: Night.rose-panel;
+            Text { x: 20px; y: 18px; text: "Die temp"; color: Night.rose; font-size: 18px; }
+            Rectangle { x: 178px; y: 17px; width: 8px; height: 21px; border-radius: 4px; background: Night.rose; }
+            Rectangle { x: 174px; y: 29px; width: 16px; height: 16px; border-radius: 8px; background: Night.rose; }
+            Text { x: 18px; y: 53px; text: "\{root.temperature} °C"; font-size: 34px; color: Night.text; }
+        }
+        Rectangle { x: 248px; y: 328px; width: 214px; height: 120px; border-radius: 20px; background: Night.mint-panel;
+            Text { x: 20px; y: 18px; text: "Uptime"; color: Night.mint; font-size: 18px; }
+            Rectangle { x: 174px; y: 23px; width: 13px; height: 13px; border-radius: 6px; background: Night.mint; }
+            Text { x: 18px; y: 54px; width: 180px; text: root.uptime; font-size: 31px; color: Night.text; }
+        }
+
+        Rectangle { x: 18px; y: 464px; width: 444px; height: 160px; border-radius: 20px; background: Night.panel;
+            Meter { x: 22px; y: 20px; label: "System heap"; accent: Night.blue;
+                value: "\{root.heap-used-kib} / \{root.heap-capacity-kib} KiB";
+                fraction: root.heap-used-kib / max(1, root.heap-capacity-kib); }
+            Meter { x: 22px; y: 91px; label: "PSRAM reserved"; accent: Night.violet;
+                value: "\{round(root.psram-reserved-kib * 10 / 1024) / 10} / \{root.psram-capacity-mib} MiB";
+                fraction: root.psram-reserved-kib / max(1, root.psram-capacity-mib * 1024); }
+        }
+
+        Rectangle { x: 18px; y: 640px; width: 444px; height: 64px; border-radius: 20px; background: Night.panel;
+            Text { x: 22px; height: parent.height; vertical-alignment: center;
+                text: "Brightness"; font-size: 19px; color: Night.text; }
+            Rectangle { x: 150px; y: 27px; width: 210px; height: 10px; border-radius: 5px; background: Night.rail;
+                fill := Rectangle { x: 0px; width: round(210 * (root.brightness - 5) / 95) * 1px;
+                    height: parent.height; border-radius: 5px; background: Night.amber; }
+                Rectangle { x: fill.width - 13px; y: -8px; width: 26px; height: 26px; border-radius: 13px;
+                    background: adjuster.pressed ? Night.text : Night.amber; }
+            }
+            Text { x: 372px; width: 50px; height: parent.height; vertical-alignment: center;
+                horizontal-alignment: right; text: "\{root.brightness}%"; font-size: 17px; color: Night.text; }
+            adjuster := TouchArea {
+                x: 128px; width: 254px; height: parent.height;
+                function adjust() {
+                    root.brightness = clamp(5 + round((self.mouse-x - 22px) / 210px * 95), 5, 100);
+                }
+                pointer-event(e) => { if (e.kind == PointerEventKind.down) { self.adjust(); } }
+                moved => { if (self.pressed) { self.adjust(); } }
+            }
+        }
+
+        Rectangle { x: 18px; y: 720px; width: 444px; height: 110px; border-radius: 22px;
+            background: launch.pressed ? Night.rail : Night.violet-panel;
+            Rectangle { x: 20px; y: 15px; width: 80px; height: 80px; border-radius: 19px; background: Night.base;
+                for i in 4 : Rectangle {
+                    x: 14px + i * 14px; y: 61px - self.height; width: 10px; height: 16px + i * 11px;
+                    background: Night.lanes[i]; border-radius: 5px;
+                }
+            }
+            Text { x: 123px; y: 19px; text: "Pulse / 08"; font-size: 31px; color: Night.text; }
+            Text { x: 124px; y: 64px; text: "Visual sequencer"; font-size: 18px; color: Night.secondary; }
+            Rectangle { x: 367px; y: 31px; width: 48px; height: 48px; border-radius: 24px; background: Night.base;
+                Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center;
+                    text: "→"; font-size: 28px; color: Night.violet; }
+            }
+            launch := TouchArea { clicked => { root.pulse-open = true; } }
+        }
+    }
+}

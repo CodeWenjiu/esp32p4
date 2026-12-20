@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(any(target_os = "none", test))]
+mod log_queue;
 #[cfg(target_os = "none")]
 pub mod smartarduino;
 
@@ -18,6 +20,7 @@ pub trait Model: Sized {
     type Console: Console;
     type Io: Io;
     type Network;
+    type Psram;
     type Display;
     type Touch;
     type Graphics;
@@ -36,6 +39,7 @@ pub struct Board<M: Model> {
     pub debug_rx: M::Console,
     pub io: M::Io,
     pub network: M::Network,
+    pub psram: M::Psram,
     pub display: M::Display,
     pub touch: M::Touch,
     pub graphics: M::Graphics,
@@ -50,12 +54,15 @@ impl<M: Model> Board<M> {
     }
 }
 
-/// Consume the panel wiring and its backing memory on first use.
+/// Consume the panel wiring and request only the storage needed for scanout.
 pub trait Display {
     type Panel;
     type Error: core::fmt::Debug;
 
-    fn into_panel(self) -> Result<Self::Panel, Self::Error>;
+    fn into_panel(
+        self,
+        reserve: impl FnOnce(usize) -> Option<&'static mut [u8]>,
+    ) -> Result<Self::Panel, Self::Error>;
 }
 
 /// Keep initialization separate so integrated controllers can share panel reset.

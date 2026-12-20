@@ -13,4 +13,5 @@ doctest = false
 board-core.workspace = true
 embassy-executor.workspace = true
 esp-hal = { workspace = true, features = ["unstable"] }
+riscv = "0.15"
 static_cell = "2"

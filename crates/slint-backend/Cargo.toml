@@ -8,12 +8,11 @@ publish.workspace = true
 bytemuck = { version = "1", default-features = false }
 display.workspace = true
 i-slint-renderer-software.workspace = true
+ram-hot.workspace = true
 slint.workspace = true
 touch.workspace = true
 
 [target.'cfg(target_os = "none")'.dependencies]
-board-core.workspace = true
 defmt.workspace = true
 embassy-futures = "0.1"
 esp-hal = { workspace = true, features = ["defmt", "unstable"] }
-riscv = "0.15"

@@ -10,6 +10,7 @@ use i_slint_renderer_software::{
     DrawRectangleArgs, DrawTextureArgs, PhysicalRegion, RenderingRotation, Rgb565Pixel,
     TargetPixel, TargetPixelBuffer, TexturePixelFormat,
 };
+use ram_hot::ram_hot;
 use slint::Brush;
 
 const MIN_WIDTH: usize = 32;
@@ -23,6 +24,7 @@ pub(super) struct Surface<'a, 'storage, A> {
 }
 
 impl<A: Accelerator> Surface<'_, '_, A> {
+    #[ram_hot]
     fn solid(&mut self, x: Range<usize>, y: Range<usize>, pixel: Rgb565Pixel) {
         // DMA2D RX writes whole words. Never round a dirty edge outwards.
         let aligned = x.start.next_multiple_of(2)..(x.end & !1);
@@ -70,6 +72,7 @@ impl<A: Accelerator> TargetPixelBuffer for Surface<'_, '_, A> {
         self.pixels.len() / self.stride
     }
 
+    #[ram_hot]
     fn fill_background(&mut self, brush: &Brush, region: &PhysicalRegion) -> bool {
         let Brush::SolidColor(color) = brush else {
             return false;
@@ -90,6 +93,7 @@ impl<A: Accelerator> TargetPixelBuffer for Surface<'_, '_, A> {
         true
     }
 
+    #[ram_hot]
     fn draw_rectangle(&mut self, rect: &DrawRectangleArgs, clip: &PhysicalRegion) -> bool {
         let Brush::SolidColor(color) = &rect.background else {
             return false;
@@ -175,6 +179,7 @@ impl<A: Accelerator> TargetPixelBuffer for Surface<'_, '_, A> {
         true
     }
 
+    #[ram_hot]
     fn draw_texture(&mut self, args: &DrawTextureArgs, clip: &PhysicalRegion) -> bool {
         let Some(color) = args.colorize else {
             return false;
@@ -224,6 +229,7 @@ impl<A: Accelerator> TargetPixelBuffer for Surface<'_, '_, A> {
 }
 
 // Use native 32-bit stores for pixel pairs without widening a dirty span.
+#[ram_hot]
 fn fill(row: &mut [Rgb565Pixel], pixel: Rgb565Pixel) {
     let (head, pairs, tail) = bytemuck::pod_align_to_mut::<_, u32>(row);
     head.fill(pixel);

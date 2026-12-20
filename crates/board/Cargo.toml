@@ -10,6 +10,7 @@ touch.workspace = true
 
 [target.'cfg(target_os = "none")'.dependencies]
 aligned = "0.4"
+critical-section = "1"
 display.workspace = true
 embassy-futures = "0.1"
 embedded-io = "0.7"

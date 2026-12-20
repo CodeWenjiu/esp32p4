@@ -2,7 +2,7 @@
 use super::WirelessParts;
 use display::{
     Profile,
-    p4::{Error, Panel, Pins},
+    p4::{Backlight, Error, Panel, Pins},
 };
 use esp_hal::{
     gpio::{Level, Output},
@@ -13,6 +13,7 @@ use esp_hal::{
 use touch::{Controller, st7123::St7123};
 
 pub struct Extras {
+    pub tsens: p::TSENS<'static>,
     pub camera: Camera,
     pub audio: Audio,
     pub sd_card: SdCardPins,
@@ -21,22 +22,25 @@ pub struct Extras {
 
 pub struct DsiDisplay {
     pub(super) profile: &'static Profile,
-    pub(super) psram: p::PSRAM<'static>,
     pub(super) dsi: p::MIPI_DSI<'static>,
     pub(super) vdma: p::VDMA_CH0<'static>,
     pub(super) reset: p::GPIO46<'static>,
     /// ST7102 integrates display and touch; keep TP reset released while streaming.
     pub(super) touch_reset: p::GPIO47<'static>,
     pub(super) backlight: p::GPIO24<'static>,
+    pub(super) ledc: p::LEDC<'static>,
 }
 
 impl crate::Display for DsiDisplay {
     type Panel = Panel;
     type Error = Error;
 
-    fn into_panel(self) -> Result<Self::Panel, Self::Error> {
+    fn into_panel(
+        self,
+        reserve: impl FnOnce(usize) -> Option<&'static mut [u8]>,
+    ) -> Result<Self::Panel, Self::Error> {
         let pins = Pins {
-            backlight: Output::new(self.backlight, Level::Low, Default::default()),
+            backlight: Backlight::new(self.ledc, self.backlight),
             // The TDDI touch controller shares the display's reset lifetime.
             enable: Some(Output::new(
                 self.touch_reset,
@@ -45,7 +49,7 @@ impl crate::Display for DsiDisplay {
             )),
             reset: Output::new(self.reset, Level::High, Default::default()),
         };
-        Panel::new(self.dsi, self.vdma, self.psram, pins, self.profile)
+        Panel::new(self.dsi, self.vdma, reserve, pins, self.profile)
     }
 }
 

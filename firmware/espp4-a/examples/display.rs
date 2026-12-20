@@ -5,13 +5,14 @@
 use board::{Board, Display, smartarduino::P4DevKit};
 use display::p4::{Error, Panel};
 use esp_hal::time::Instant;
-use firmware_common::runtime;
+use firmware_common::{psram::Psram, runtime};
 
 #[esp_hal::main]
 fn main() -> ! {
     let parts = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
     defmt::info!("LCD: starting PSRAM and DSI");
-    let mut panel = match parts.display.into_panel() {
+    let mut psram = Psram::new(parts.psram, Default::default());
+    let mut panel = match parts.display.into_panel(|bytes| psram.reserve(bytes)) {
         Ok(panel) => panel,
         Err(err) => {
             defmt::error!("LCD: setup failed: {}", defmt::Debug2Format(&err));
@@ -20,7 +21,7 @@ fn main() -> ! {
     };
     defmt::info!(
         "LCD: PSRAM {=usize} bytes, testing two RGB565 buffers",
-        panel.psram_bytes()
+        psram.capacity_bytes()
     );
     let start = Instant::now();
     if let Err(err) = panel.test_memory() {
@@ -54,7 +55,7 @@ async fn show(panel: Panel, timers: runtime::Timers) {
 async fn animate(panel: Panel, timers: runtime::Timers) -> Result<(), Error> {
     let (mut timer, mut pace) = timers.into_one_shots();
     let (width, height) = panel.size();
-    let mut display = panel.start(&mut timer).await?;
+    let mut display = panel.start(&mut timer, 100).await?;
     defmt::info!(
         "LCD: {}x{} RGB565, VSYNC observed, backlight on",
         width,
@@ -76,7 +77,7 @@ async fn animate(panel: Panel, timers: runtime::Timers) -> Result<(), Error> {
         for flip in 1..=60 {
             let mut frame = display.next_frame(&mut timer).await?;
             draw_cursor(frame.pixels(), width, height, x.min(2 * travel - x));
-            frame.commit();
+            display = frame.commit();
             x = (x + 4) % (2 * travel);
             pace.delay_millis_async(16).await;
 

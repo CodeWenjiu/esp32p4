@@ -48,8 +48,12 @@ struct DisplayA<'a> {
 impl Display for DisplayA<'_> {
     type Panel = &'static str;
     type Error = !;
-    fn into_panel(self) -> Result<Self::Panel, Self::Error> {
+    fn into_panel(
+        self,
+        reserve: impl FnOnce(usize) -> Option<&'static mut [u8]>,
+    ) -> Result<Self::Panel, Self::Error> {
         self.log.set(self.log.get() | 1);
+        let _ = reserve(0xc00);
         Ok(self.label)
     }
 }
@@ -60,8 +64,12 @@ struct DisplayB<'a> {
 impl Display for DisplayB<'_> {
     type Panel = &'static str;
     type Error = !;
-    fn into_panel(self) -> Result<Self::Panel, Self::Error> {
+    fn into_panel(
+        self,
+        reserve: impl FnOnce(usize) -> Option<&'static mut [u8]>,
+    ) -> Result<Self::Panel, Self::Error> {
         self.log.set(self.log.get() | 1);
+        let _ = reserve(0xc00);
         Ok(self.label)
     }
 }
@@ -118,6 +126,7 @@ impl<P, const N: usize, Net, D, T> Model for TestModel<P, N, Net, D, T> {
     type Extras = ();
     type Runtime = ();
     type Entropy = ();
+    type Psram = ();
     fn map(peripherals: Self) -> Board<Self> {
         Board {
             boot: TestButton,
@@ -131,6 +140,7 @@ impl<P, const N: usize, Net, D, T> Model for TestModel<P, N, Net, D, T> {
             extras: (),
             runtime: (),
             entropy: (),
+            psram: (),
         }
     }
 }
@@ -172,11 +182,21 @@ where
 {
     assert_eq!(log.get(), 0, "construction must not initialize");
     app(&mut board);
-    let panel = board.display.into_panel().expect("panel");
-    assert_eq!(log.get(), 1, "panel should initialize before touch");
+    let panel = board
+        .display
+        .into_panel(|_| {
+            log.set(log.get() | 4);
+            None
+        })
+        .expect("panel");
+    assert_eq!(
+        log.get(),
+        5,
+        "panel should initialize and reserve callback before touch"
+    );
     assert!(panel == expected_panel);
     let mut touch = board.touch.into_controller().expect("touch");
-    assert_eq!(log.get(), 3);
+    assert_eq!(log.get(), 7);
     let report = ready(touch.read()).expect("report");
     assert_eq!(report, expected_report);
     (board.network, board.io)

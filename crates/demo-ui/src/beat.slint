@@ -1,11 +1,12 @@
 // Pulse / 08 — a silent, editable eight-step visual sequencer.
+import { Night } from "theme.slint";
 component Key inherits Rectangle {
     in property <string> label;
-    in property <color> fill: #deddd6;
-    in property <color> ink: #191c26;
+    in property <color> fill: Night.control;
+    in property <color> ink: Night.text;
     in property <length> type-size: 20px;
     callback activate();
-    background: hit.pressed ? fill.darker(15%) : fill;
+    background: hit.pressed ? Night.rail : fill;
     border-radius: 15px;
     Text {
         width: parent.width; height: parent.height;
@@ -15,11 +16,10 @@ component Key inherits Rectangle {
     hit := TouchArea { clicked => { root.activate(); } }
 }
 
-export component Beat inherits Window {
-    width: 480px; height: 854px;
-    private property <color> paper: #f3f1ea;
-    background: paper;
-    default-font-size: 16px;
+export component Pulse inherits Rectangle {
+    callback home();
+    background: Night.base;
+
     in-out property <int> bpm: 120;
     in-out property <bool> playing: true;
     in-out property <int> bank: 0;
@@ -30,49 +30,50 @@ export component Beat inherits Window {
     in-out property <[bool]> muted;
     callback paint(int, int, bool);
     callback reset-bank(int, bool);
-    private property <[color]> colors: [#ff6947, #ffc54a, #44d6b2, #ac96ff];
-    private property <color> ink: #191c26;
+
     private property <int> base: bank * 32;
 
     for i in 4 : Rectangle {
         x: 20px + i * 9px; y: 46px - i * 7px;
         width: 7px; height: 10px + i * 7px;
-        background: root.colors[i]; border-radius: 3px;
+        background: Night.lanes[i]; border-radius: 3px;
     }
-    Text { x: 68px; y: 19px; text: "Pulse / 08"; color: root.ink; font-size: 32px; }
-    Text { x: 300px; y: 30px; width: 160px; horizontal-alignment: right;
-        text: "VISUAL LOOP"; letter-spacing: 2px; color: #5b5c60; }
+    Text { x: 68px; y: 19px; text: "Pulse / 08"; color: Night.text; font-size: 32px; }
+    Key { x: 340px; y: 12px; width: 122px; height: 54px;
+        label: "←  Home"; activate => { root.home(); } }
 
     // Keep the two changed columns together before the meter animation consumes
     // the software renderer's three damage rectangles. The active column clears
     // its own backdrop, including the gaps between pads.
     for current[column] in root.current-columns : Rectangle {
         x: 94px + column * 46px; y: 391px; width: 46px; height: 278px;
-        background: current ? root.paper : transparent;
+        background: current ? Night.base : transparent;
         Rectangle {
             x: 0px; y: 0px; width: 46px; height: 34px;
             border-radius: 12px;
-            background: current ? root.ink : transparent;
+            background: current ? Night.blue : transparent;
             Text { width: parent.width; height: parent.height;
                 horizontal-alignment: center; vertical-alignment: center;
-                text: "\{column + 1}"; color: current ? #fffdf7 : #636469; }
+                text: "\{column + 1}"; color: current ? Night.base : Night.secondary; }
         }
         for lane in 4 : Rectangle {
             property <bool> lit: root.pads[root.base + lane * 8 + column];
             x: 3px; y: lane * 60px + 46px;
             width: 40px; height: 52px; border-radius: 10px;
-            background: lit ? (root.muted[lane] ? #a6a6a4 : root.colors[lane]) : (current ? #475065 : root.ink);
+            background: lit && !root.muted[lane] ? (current ? Night.lanes[lane] : Night.lane-panels[lane])
+                        : lit ? Night.rail : current ? Night.blue-panel : Night.panel;
             Rectangle {
                 width: 18px; height: 5px; border-radius: 2px;
-                background: current ? #ffffff : parent.lit ? root.ink : #3c4151;
+                background: parent.lit && !root.muted[lane] ? (current ? Night.base : Night.lanes[lane])
+                            : current ? Night.blue : parent.lit ? Night.secondary : Night.rail;
             }
         }
     }
     Rectangle {
         x: 18px; y: 80px; width: 444px; height: 152px;
-        background: root.ink; border-radius: 22px;
-        Text { x: 20px; y: 18px; text: "TEMPO / BPM"; color: #b7bac5; letter-spacing: 1px; }
-        Text { x: 16px; y: 40px; text: "\{root.bpm}"; font-size: 60px; color: #fffdf7; }
+        background: Night.panel; border-radius: 22px;
+        Text { x: 20px; y: 18px; text: "TEMPO / BPM"; color: Night.secondary; letter-spacing: 1px; }
+        Text { x: 16px; y: 40px; text: "\{root.bpm}"; font-size: 60px; color: Night.text; }
 
         // Four banks of meters. A hit lights its lane, then decays over one step.
         for i in 16 : Rectangle {
@@ -83,14 +84,14 @@ export component Beat inherits Window {
             x: 170px + 16px * i; y: 105px - self.height;
             // Integer caps stay on the cached RGB565 path even at rest.
             width: 11px; height: 10px + round(peak * strength / 1px) * 1px;
-            background: root.muted[lane] ? #444653 : root.colors[lane];
+            background: root.muted[lane] ? Night.rail : Night.lanes[lane];
             border-radius: 5px;
         }
         // The step indicators share the meters' damage rectangle. Keep the
         // large, usually static tempo digits completely outside it.
         for i in 8 : Rectangle {
             x: 170px + i * 32px; y: 124px; width: 27px; height: 8px;
-            background: i == root.step ? #fffdf7 : i < root.step ? #818796 : #3c4151;
+            background: i == root.step ? Night.mint : i < root.step ? Night.blue : Night.rail;
             border-radius: 3px;
         }
     }
@@ -100,12 +101,12 @@ export component Beat inherits Window {
     Rectangle {
         x: 90px; y: 244px; width: 300px; height: 60px;
         property <length> pos: 18px + (root.bpm - 60) * 264px / 120;
-        Rectangle { x: 18px; y: 26px; width: 264px; height: 8px; border-radius: 4px; background: #d0d0ca; }
-        Rectangle { x: 18px; y: 26px; width: parent.pos - 18px; height: 8px; background: root.ink; }
+        Rectangle { x: 18px; y: 26px; width: 264px; height: 8px; border-radius: 4px; background: Night.rail; }
+        Rectangle { x: 18px; y: 26px; width: parent.pos - 18px; height: 8px; background: Night.blue; }
         Rectangle {
             x: parent.pos - 17px; y: 13px; width: 34px; height: 34px;
-            border-radius: 17px; background: root.ink;
-            Rectangle { width: 14px; height: 14px; border-radius: 7px; background: slider.pressed ? #ffffff : #ff6947; }
+            border-radius: 17px; background: Night.blue;
+            Rectangle { width: 14px; height: 14px; border-radius: 7px; background: slider.pressed ? Night.text : Night.base; }
         }
         slider := TouchArea {
             function adjust() {
@@ -120,17 +121,18 @@ export component Beat inherits Window {
 
     for name[i] in ["Metro", "Disco", "Orbit"] : Key {
         x: 18px + 150px * i; y: 322px; width: 144px; height: 54px;
-        label: name; fill: root.bank == i ? root.ink : #deddd6;
-        ink: root.bank == i ? #fffdf7 : root.ink;
+        label: name; fill: root.bank == i ? Night.blue-panel : Night.panel;
+        ink: root.bank == i ? Night.blue : Night.secondary;
         activate => { root.bank = i; }
     }
 
-    Text { x: 26px; y: 400px; text: "MUTE"; color: #636469; }
+    Text { x: 26px; y: 400px; text: "MUTE"; color: Night.secondary; }
 
     for name[i] in ["Kick", "Clap", "Hat", "Bass"] : Key {
         x: 18px; y: 437px + i * 60px; width: 72px; height: 52px;
         label: root.muted[i] ? "Off" : name; type-size: 16px;
-        fill: root.muted[i] ? #deddd6 : root.colors[i];
+        fill: root.muted[i] ? Night.panel : Night.lane-panels[i];
+        ink: root.muted[i] ? Night.secondary : Night.lanes[i];
         activate => { root.muted[i] = !root.muted[i]; }
     }
     Rectangle {
@@ -159,12 +161,13 @@ export component Beat inherits Window {
     }
     Text {
         x: 18px; y: 690px; width: 444px; horizontal-alignment: center;
-        text: "Tap a track to mute   /   Drag across pads to draw"; color: #5b5c60;
+        text: "Tap a track to mute   /   Drag across pads to draw"; color: Night.secondary;
     }
 
     Key { x: 18px; y: 738px; width: 204px; height: 90px;
         label: root.playing ? "Pause" : "Play"; type-size: 24px;
-        fill: root.playing ? #ff6947 : #44d6b2;
+        fill: root.playing ? Night.rose-panel : Night.mint-panel;
+        ink: root.playing ? Night.rose : Night.mint;
         activate => { root.playing = !root.playing; } }
     Key { x: 232px; y: 738px; width: 110px; height: 90px;
         label: "Clear"; activate => { root.reset-bank(root.bank, false); } }

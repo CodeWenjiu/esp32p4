@@ -12,6 +12,7 @@ publish = false
 board = { path = "crates/board" }
 board-core = { path = "crates/board-core" }
 defmt = "1"
+demo-ui = { path = "crates/demo-ui" }
 display = { path = "crates/display" }
 embassy-executor = "0.10"
 esp-hal = { version = "1.3", features = ["esp32p4"] }
@@ -19,6 +20,7 @@ firmware-common = { path = "crates/firmware-common" }
 # The experimental RGB565 hooks must match Slint's software renderer.
 i-slint-renderer-software = { version = "=1.19.1", default-features = false, features = ["experimental"] }
 network = { path = "crates/network" }
+ram-hot = { path = "crates/ram-hot" }
 slint = { version = "=1.19.1", default-features = false, features = ["compat-1-18", "unsafe-single-threaded", "libm", "renderer-software"] }
 slint-backend = { path = "crates/slint-backend" }
 touch = { path = "crates/touch" }

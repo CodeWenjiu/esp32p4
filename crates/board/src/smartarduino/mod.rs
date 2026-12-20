@@ -7,10 +7,13 @@ use crate::{
     Board, Header, Model,
     p4::{DebugRx, Entropy, GpioButton, GpioLed, RuntimeParts},
 };
+pub use console::dropped_frames as dropped_log_frames;
 use display::{p4::Graphics, st7102::PORTRAIT_480X854};
 use esp_hal::{
     gpio::{AnyPin, Input, InputConfig, Level, Pull},
-    peripherals::{GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO54, Peripherals, SDHOST},
+    peripherals::{
+        GPIO14, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO54, PSRAM, Peripherals, SDHOST,
+    },
 };
 pub use onboard::{Audio, Camera, Extras, SdCardPins};
 use onboard::{DsiDisplay, St7123Touch};
@@ -24,6 +27,7 @@ impl Model for P4DevKit {
     type Console = DebugRx;
     type Io = Header<AnyPin<'static>, 12>;
     type Network = WirelessParts;
+    type Psram = PSRAM<'static>;
     type Display = DsiDisplay;
     type Touch = St7123Touch;
     type Graphics = Graphics;
@@ -41,8 +45,8 @@ impl Model for P4DevKit {
             led: None,
             debug_rx,
             runtime: RuntimeParts {
-                from_cpu_intr2: p.FROM_CPU_INTR2,
                 timg0: p.TIMG0,
+                timg1: p.TIMG1,
             },
             entropy: Entropy::new(p.RNG, p.ADC1),
             // Logical order is part of the BSP API. See docs/board.md for JP2 positions.
@@ -72,14 +76,15 @@ impl Model for P4DevKit {
                     _reset: p.GPIO54,
                 },
             },
+            psram: p.PSRAM,
             display: DsiDisplay {
                 profile: &PORTRAIT_480X854,
-                psram: p.PSRAM,
                 dsi: p.MIPI_DSI,
                 vdma: p.VDMA_CH0,
                 reset: p.GPIO46,
                 touch_reset: p.GPIO47,
                 backlight: p.GPIO24,
+                ledc: p.LEDC,
             },
             graphics: Graphics {
                 ppa: p.PPA,
@@ -94,6 +99,7 @@ impl Model for P4DevKit {
                 _interrupt: p.GPIO50,
             },
             extras: Extras {
+                tsens: p.TSENS,
                 camera: Camera {
                     i2c: p.LP_I2C0,
                     sda: p.GPIO9,

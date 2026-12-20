@@ -1,18 +1,23 @@
 //! P4 BLEND engine and DMA2D window copies. See Espressif esp_driver_ppa/src/ppa_{fill,blend}.c,
 //! esp_driver_dma/src/async_color_convert_dma2d.c and esp_hal_dma/dma2d_hal.c.
-use super::Panel;
+use super::{Frame, Panel};
 use crate::{
     Accelerator, Mask,
     layout::{self, Layout, Tile},
 };
 use core::ops::Range;
+use embassy_futures::select::{Either, select};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 use esp_hal::{
-    Blocking,
+    Async, Blocking,
     dma::aligned::{DmaAlignedMut, DmaAlignedRef, InternalMemory},
-    peripherals::{DMA2D, DMA2D_RX_CH0, DMA2D_TX_CH0, DMA2D_TX_CH1, PPA},
+    interrupt::bind_handler,
+    peripherals::{DMA2D, DMA2D_RX_CH0, DMA2D_TX_CH0, DMA2D_TX_CH1, Interrupt, PPA},
     ppa::srm::Srm,
     time::Instant,
+    timer::OneShotTimer,
 };
+use ram_hot::ram_hot;
 
 const RX: usize = 0;
 const BG: usize = 0;
@@ -24,6 +29,22 @@ const TX_EVENTS: u32 = 0x1fff;
 // DONE and SUC_EOF (and TOTAL_EOF for TX) are the only normal events.
 const RX_ERRORS: u32 = RX_EVENTS & !0b11;
 const TX_ERRORS: u32 = TX_EVENTS & !0b1011;
+
+// Only the singleton RX0/TX0 pair uses this doorbell. Keep the raw status
+// latched for the owner to inspect; masking the sources deasserts the IRQ.
+static COPY_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+// Expand before esp-hal checks its interrupt attribute allowlist.
+#[ram_hot]
+#[esp_hal::handler]
+fn copy_done() {
+    let dma = DMA2D::regs();
+    if dma.in_int_st_ch(RX).read().bits() != 0 || dma.out_int_st_ch(BG).read().bits() != 0 {
+        dma.in_int_ena_ch(RX).reset();
+        dma.out_int_ena_ch(BG).reset();
+        COPY_DONE.signal(());
+    }
+}
 
 fn dma_fence() {
     // SAFETY: only a barrier, ordering cacheable RAM and MMIO in both directions.
@@ -101,6 +122,10 @@ impl<'a> Ppa<'a> {
         }
         ppa.blend_error = ppa.probe_blend(pixels).err();
         ppa.copy_error = ppa.probe_copy(source, pixels).err();
+        if ppa.copy_error.is_none() {
+            bind_handler(Interrupt::DMA2D_IN_CH0, copy_done);
+            bind_handler(Interrupt::DMA2D_OUT_CH0, copy_done);
+        }
         source[..n].fill(0);
         pixels[..n].fill(0);
         Ok(ppa)
@@ -112,6 +137,53 @@ impl<'a> Ppa<'a> {
 
     pub fn copy_error(&self) -> Option<PpaError> {
         self.copy_error
+    }
+
+    /// Move all three owners into the future: forgetting it can leak the
+    /// resources but cannot make a DMA range or either channel reusable.
+    pub async fn copy_to_frame(
+        mut self,
+        mut frame: Frame,
+        source: &'static mut [u16],
+        x: Range<usize>,
+        y: Range<usize>,
+        timer: &mut OneShotTimer<'_, Async>,
+    ) -> (Self, Frame, &'static mut [u16], Result<(), PpaError>) {
+        let result = self.copy_window(frame.pixels(), source, x, y, timer).await;
+        (self, frame, source, result)
+    }
+
+    async fn copy_window(
+        &mut self,
+        frame: &mut [u16],
+        source: &[u16],
+        x: Range<usize>,
+        y: Range<usize>,
+        timer: &mut OneShotTimer<'_, Async>,
+    ) -> Result<(), PpaError> {
+        if let Some(err) = self.copy_error {
+            return Err(err);
+        }
+        let window = CopyWindow::new(self.layout, frame, source, &x, &y)?;
+        let mut descriptors = Descriptors::new();
+        COPY_DONE.reset();
+        // SAFETY: the outer future owns both pixel ranges. The descriptor
+        // storage is pinned across the wait; Active drains before either drops.
+        let transfer = unsafe {
+            self.engine.start(
+                &mut descriptors,
+                window.output,
+                x.len(),
+                y.len(),
+                Operation::Copy(window.input),
+            )
+        };
+        let result = transfer.wait_irq(timer).await;
+        drop(transfer);
+        if let Err(err) = result {
+            self.copy_error = Some(err);
+        }
+        result
     }
 
     fn probe_copy(&mut self, source: &mut [u16], frame: &mut [u16]) -> Result<(), PpaError> {
@@ -180,6 +252,7 @@ impl<'a> Ppa<'a> {
 impl Accelerator for Ppa<'_> {
     type Error = PpaError;
 
+    #[ram_hot]
     fn fill(
         &mut self,
         frame: &mut [u16],
@@ -213,6 +286,7 @@ impl Accelerator for Ppa<'_> {
         result
     }
 
+    #[ram_hot]
     fn copy(
         &mut self,
         frame: &mut [u16],
@@ -223,44 +297,24 @@ impl Accelerator for Ppa<'_> {
         if let Some(err) = self.copy_error {
             return Err(err);
         }
-        if source.len() != frame.len()
-            || !self.layout.contains(frame.len(), &x, &y)
-            || (x.start | x.end) & 1 != 0
-        {
-            return Err(PpaError::Bounds);
-        }
-        let rows = self.layout.band(&y);
-        let stride = self.layout.width;
-        let pixels = rows.start * stride..rows.end * stride;
-        let src = DmaAlignedRef::new(&source[pixels.clone()]).map_err(|_| PpaError::Unsupported)?;
-        let mut dst = DmaAlignedMut::new(&mut frame[pixels]).map_err(|_| PpaError::Unsupported)?;
-        src.writeback();
-        dst.writeback();
-        let window = |address| {
-            descriptor(
-                address,
-                stride,
-                rows.len(),
-                x.start,
-                y.start - rows.start,
-                3,
-            )
-        };
-        let input = window(src.as_ptr() as u32);
-        let output = window(dst.as_mut_ptr() as u32);
+        let window = CopyWindow::new(self.layout, frame, source, &x, &y)?;
         // SAFETY: identical checked windows, disjoint DMA-aligned source and
         // destination. Both borrows survive the synchronous TX0/RX0 drain.
         let result = unsafe {
-            self.engine
-                .run(output, x.len(), y.len(), Operation::Copy(input))
+            self.engine.run(
+                window.output,
+                x.len(),
+                y.len(),
+                Operation::Copy(window.input),
+            )
         };
-        dst.invalidate();
         if let Err(err) = result {
             self.copy_error = Some(err);
         }
         result
     }
 
+    #[ram_hot]
     fn blend(
         &mut self,
         frame: &mut [u16],
@@ -311,6 +365,84 @@ struct Engine {
 
 type Descriptor = [u32; 6];
 
+struct CopyWindow<'a> {
+    _src: DmaAlignedRef<'a, [u16]>,
+    dst: DmaAlignedMut<'a, [u16]>,
+    input: Descriptor,
+    output: Descriptor,
+}
+
+impl<'a> CopyWindow<'a> {
+    #[ram_hot]
+    fn new(
+        layout: Layout,
+        frame: &'a mut [u16],
+        source: &'a [u16],
+        x: &Range<usize>,
+        y: &Range<usize>,
+    ) -> Result<Self, PpaError> {
+        if source.len() != frame.len()
+            || !layout.contains(frame.len(), x, y)
+            || (x.start | x.end) & 1 != 0
+        {
+            return Err(PpaError::Bounds);
+        }
+        let rows = layout.band(y);
+        let stride = layout.width;
+        let pixels = rows.start * stride..rows.end * stride;
+        let src = DmaAlignedRef::new(&source[pixels.clone()]).map_err(|_| PpaError::Unsupported)?;
+        let mut dst = DmaAlignedMut::new(&mut frame[pixels]).map_err(|_| PpaError::Unsupported)?;
+        src.writeback();
+        dst.writeback();
+        let window = |address| {
+            descriptor(
+                address,
+                stride,
+                rows.len(),
+                x.start,
+                y.start - rows.start,
+                3,
+            )
+        };
+        let input = window(src.as_ptr() as u32);
+        let output = window(dst.as_mut_ptr() as u32);
+        Ok(Self {
+            _src: src,
+            dst,
+            input,
+            output,
+        })
+    }
+}
+
+impl Drop for CopyWindow<'_> {
+    #[ram_hot]
+    fn drop(&mut self) {
+        self.dst.invalidate();
+    }
+}
+
+struct Descriptors {
+    rx: InternalMemory<Descriptor>,
+    inputs: InternalMemory<[Descriptor; 2]>,
+}
+
+impl Descriptors {
+    fn new() -> Self {
+        Self {
+            rx: InternalMemory::new([0; 6]),
+            inputs: InternalMemory::new([[0; 6]; 2]),
+        }
+    }
+}
+
+struct Active<'a> {
+    engine: &'a mut Engine,
+    rx: DmaAlignedMut<'a, Descriptor>,
+    inputs: DmaAlignedMut<'a, [Descriptor; 2]>,
+    tx: &'static [usize],
+}
+
 // DMA2D single block, null successor. pbyte encodes 16-bit as 3 and 8-bit as 1.
 fn descriptor(
     address: u32,
@@ -339,13 +471,31 @@ enum Operation {
 impl Engine {
     // SAFETY: addresses and geometry must refer to clean, live DMA ranges.
     // RX is exclusive until completion; only in-place BLEND may alias TX0.
+    #[ram_hot]
     unsafe fn run(
         &mut self,
-        mut output: Descriptor,
+        output: Descriptor,
         width: usize,
         height: usize,
         op: Operation,
     ) -> Result<(), PpaError> {
+        let mut storage = Descriptors::new();
+        // SAFETY: same bounds as run; the guard drains before the stack unwinds.
+        let transfer = unsafe { self.start(&mut storage, output, width, height, op) };
+        transfer.wait()
+    }
+
+    // SAFETY: pixel ranges must remain exclusively reserved for the transfer
+    // until Active is dropped. No user code runs between starting RX and arming the guard.
+    #[ram_hot]
+    unsafe fn start<'a>(
+        &'a mut self,
+        storage: &'a mut Descriptors,
+        mut output: Descriptor,
+        width: usize,
+        height: usize,
+        op: Operation,
+    ) -> Active<'a> {
         let ppa = PPA::regs();
         let dma = DMA2D::regs();
         let copy = matches!(op, Operation::Copy(_));
@@ -356,8 +506,10 @@ impl Engine {
         };
         // 2D, last descriptor, DMA owner. All descriptors have the same block size.
         output[0] = (7 << 29) | ((width as u32) << 14) | height as u32;
-        let mut rx = InternalMemory::new(output);
-        let mut inputs = InternalMemory::new(match op {
+        let mut rx = storage.rx.get_mut();
+        let mut inputs = storage.inputs.get_mut();
+        *rx = output;
+        *inputs = match op {
             Operation::Fill(_) => [[0; 6]; 2],
             Operation::Copy(mut source) => {
                 source[0] = output[0];
@@ -367,9 +519,7 @@ impl Engine {
                 alpha[0] = output[0];
                 [output, alpha]
             }
-        });
-        let mut rx = rx.get_mut();
-        let mut inputs = inputs.get_mut();
+        };
         rx.writeback();
         if !tx.is_empty() {
             inputs.writeback();
@@ -482,38 +632,38 @@ impl Engine {
             });
             ppa.blend_trans_mode().modify(|_, w| w.update().set_bit());
         }
-        let result = self.wait(tx);
-        // Never give a frame or stack descriptor back to the CPU while an AXI
-        // master can still access it, including after a transfer timeout.
-        if self.stop(tx).is_err() {
-            esp_hal::system::software_reset();
+        Active {
+            engine: self,
+            rx,
+            inputs,
+            tx,
         }
-        dma_fence();
-        rx.invalidate();
-        if !tx.is_empty() {
-            inputs.invalidate();
+    }
+}
+
+impl Active<'_> {
+    fn status(&self) -> Result<bool, PpaError> {
+        let dma = DMA2D::regs();
+        let status = dma.in_int_raw_ch(RX).read();
+        if status.bits() & RX_ERRORS != 0 {
+            return Err(PpaError::Rx(status.bits()));
         }
-        result
+        for &ch in self.tx {
+            let flags = dma.out_int_raw_ch(ch).read().bits();
+            if flags & TX_ERRORS != 0 {
+                return Err(PpaError::Tx(ch, flags));
+            }
+        }
+        if PPA::regs().int_raw().read().blend_param_cfg_err().bit() {
+            return Err(PpaError::Parameter);
+        }
+        Ok(status.in_suc_eof_ch_int_raw().bit())
     }
 
-    fn wait(&self, tx: &[usize]) -> Result<(), PpaError> {
-        let dma = DMA2D::regs();
+    fn wait(&self) -> Result<(), PpaError> {
         let start = Instant::now();
         loop {
-            let status = dma.in_int_raw_ch(RX).read();
-            if status.bits() & RX_ERRORS != 0 {
-                return Err(PpaError::Rx(status.bits()));
-            }
-            for &ch in tx {
-                let flags = dma.out_int_raw_ch(ch).read().bits();
-                if flags & TX_ERRORS != 0 {
-                    return Err(PpaError::Tx(ch, flags));
-                }
-            }
-            if PPA::regs().int_raw().read().blend_param_cfg_err().bit() {
-                return Err(PpaError::Parameter);
-            }
-            if status.in_suc_eof_ch_int_raw().bit() {
+            if self.status()? {
                 return Ok(());
             }
             if start.elapsed().as_micros() >= 20_000 {
@@ -522,6 +672,45 @@ impl Engine {
         }
     }
 
+    async fn wait_irq(&self, timer: &mut OneShotTimer<'_, Async>) -> Result<(), PpaError> {
+        // Raw bits latch even before enabling the source. Signal also retains a
+        // wake that arrives before the first poll. Never enable TX normal EOF.
+        let dma = DMA2D::regs();
+        critical_section::with(|_| {
+            // SAFETY: only the documented RX0 EOF/errors and TX0 errors.
+            dma.in_int_ena_ch(RX)
+                .write(|w| unsafe { w.bits(RX_ERRORS | 2) });
+            dma.out_int_ena_ch(BG)
+                .write(|w| unsafe { w.bits(TX_ERRORS) });
+        });
+        match select(COPY_DONE.wait(), timer.delay_millis_async(20)).await {
+            Either::First(()) if self.status()? => Ok(()),
+            _ => Err(PpaError::Timeout),
+        }
+    }
+}
+
+impl Drop for Active<'_> {
+    #[ram_hot]
+    fn drop(&mut self) {
+        // Even on cancellation, drain AXI before descriptors or pixels can
+        // be reused. A stuck bus cannot safely return control to the caller.
+        let dma = DMA2D::regs();
+        dma.in_int_ena_ch(RX).reset();
+        dma.out_int_ena_ch(BG).reset();
+        if self.engine.stop(self.tx).is_err() {
+            esp_hal::system::software_reset();
+        }
+        dma_fence();
+        self.rx.invalidate();
+        if !self.tx.is_empty() {
+            self.inputs.invalidate();
+        }
+    }
+}
+
+impl Engine {
+    #[ram_hot]
     fn stop(&mut self, tx: &[usize]) -> Result<(), PpaError> {
         let dma = DMA2D::regs();
         for &ch in tx {

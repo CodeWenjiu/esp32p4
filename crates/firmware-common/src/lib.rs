@@ -1,16 +1,22 @@
 //! Shared runtime and BOOT button monitor for the firmware and board examples.
 #![no_std]
 
-use board_core::Button;
-use core::{hint::spin_loop, panic::PanicInfo};
-use esp_hal::time::{Duration, Instant};
+#[cfg(target_os = "none")]
+use core::hint::spin_loop;
 
+pub mod frequency;
+pub mod psram;
+#[cfg(target_os = "none")]
 pub use p4_runtime as runtime;
+#[cfg(target_os = "none")]
 pub mod wifi;
 
+#[cfg(target_os = "none")]
 esp_bootloader_esp_idf::esp_app_desc!();
 
-pub fn monitor_boot(boot: impl Button) -> ! {
+#[cfg(target_os = "none")]
+pub fn monitor_boot(boot: impl board_core::Button) -> ! {
+    use esp_hal::time::{Duration, Instant};
     defmt::info!("ESP32-P4 ready. Press BOOT to test the button.");
 
     let mut pressed = boot.is_pressed();
@@ -27,8 +33,10 @@ pub fn monitor_boot(boot: impl Button) -> ! {
     }
 }
 
+#[cfg(target_os = "none")]
 #[panic_handler]
-fn panic(info: &PanicInfo<'_>) -> ! {
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    board_core::p4::set_buffered_logging(false);
     defmt::error!("{}", defmt::Display2Format(info));
     defmt::flush();
     loop {

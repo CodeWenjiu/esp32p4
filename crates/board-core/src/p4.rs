@@ -1,16 +1,29 @@
 //! ESP32-P4 implementations shared across pin maps.
 use crate::{Button, Console, Led};
+use core::sync::atomic::{AtomicBool, Ordering};
 use esp_hal::{
     Blocking,
     gpio::{Input, Level, Output, OutputPin},
-    peripherals::{ADC1, FROM_CPU_INTR2, RNG, TIMG0},
+    peripherals::{ADC1, RNG, TIMG0, TIMG1},
     rng::{Trng, TrngError, TrngSource},
     uart::{RxError, UartRx},
 };
 
+// Diagnostic images and panic reports need synchronous delivery, even with
+// interrupts masked. Only opt into buffering when the application can service TX.
+static BUFFER_LOGS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_buffered_logging(enabled: bool) {
+    BUFFER_LOGS.store(enabled, Ordering::Relaxed);
+}
+
+pub fn is_buffered_logging() -> bool {
+    BUFFER_LOGS.load(Ordering::Relaxed)
+}
+
 pub struct RuntimeParts {
-    pub from_cpu_intr2: FROM_CPU_INTR2<'static>,
     pub timg0: TIMG0<'static>,
+    pub timg1: TIMG1<'static>,
 }
 
 pub struct Entropy {

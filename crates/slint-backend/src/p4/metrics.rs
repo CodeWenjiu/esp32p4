@@ -1,11 +1,11 @@
 use core::ops::Range;
 use display::{
     Accelerator, Mask,
-    p4::{Ppa, PpaError},
+    p4::{Frame, Ppa, PpaError},
 };
-use esp_hal::time::Instant;
+use esp_hal::{Async, time::Instant, timer::OneShotTimer};
 
-use crate::RenderCache;
+use crate::{RenderCache, scene::Windows};
 
 const SAMPLE_FRAMES: u64 = 120;
 
@@ -23,8 +23,7 @@ pub(super) struct Timings {
     report: Option<Report>,
 }
 
-// esp-log flushes the blocking 115200-baud UART after each line. Snapshot one
-// window, then send at most one line per iteration, including idle iterations.
+// Spread the snapshot across iterations to avoid bursts on a bounded log sink.
 struct Report {
     line: u8,
     rate: u64,
@@ -136,8 +135,9 @@ impl Timings {
             ),
             _ => {
                 defmt::info!(
-                    "UI: DMA2D {} copies, {} pixels, {} us total; ready gap >25 ms {}, peak {} us",
+                    "UI: DMA2D {} copies ({} IRQ), {} pixels, {} us total; ready gap >25 ms {}, peak {} us",
                     ops.copies,
+                    ops.irq_copies,
                     ops.copy_pixels,
                     ops.copy_us,
                     report.long_gaps,
@@ -160,6 +160,7 @@ struct Operations {
     blends: u32,
     blend_us: u64,
     copies: u32,
+    irq_copies: u32,
     copy_pixels: u32,
     copy_us: u64,
     fills: u32,
@@ -191,6 +192,73 @@ impl<'a> Raster<'a> {
             engine,
             ..Self::default()
         }
+    }
+
+    /// Avoid interrupt and scheduler overhead for short copies. For long ones
+    /// transfer the actual owners, not temporary borrows of DMA memory.
+    pub(super) async fn present(
+        &mut self,
+        mut frame: Frame,
+        canvas: &mut &'static mut [u16],
+        windows: &Windows,
+        timer: &mut OneShotTimer<'_, Async>,
+    ) -> Frame {
+        const IRQ_PIXELS: usize = 8192;
+        for &window in windows.as_slice() {
+            let area = window.area();
+            if area >= IRQ_PIXELS
+                && window.right.is_multiple_of(2)
+                && self
+                    .engine
+                    .as_ref()
+                    .is_some_and(|e| e.copy_error().is_none())
+                && let Some(engine) = self.engine.take()
+            {
+                let start = Instant::now();
+                let (engine, returned, pixels, result) = engine
+                    .copy_to_frame(
+                        frame,
+                        core::mem::take(canvas),
+                        window.left..window.right,
+                        window.top..window.bottom,
+                        timer,
+                    )
+                    .await;
+                frame = returned;
+                *canvas = pixels;
+                self.engine = Some(engine);
+                if self.record_copy(start, area, result).is_ok() {
+                    self.ops.irq_copies += 1;
+                } else {
+                    window.copy_cpu(frame.pixels(), canvas, windows.stride);
+                }
+            } else {
+                window.copy(frame.pixels(), canvas, windows.stride, self);
+            }
+        }
+        frame
+    }
+
+    fn record_copy(
+        &mut self,
+        start: Instant,
+        area: usize,
+        result: Result<(), PpaError>,
+    ) -> Result<(), PpaError> {
+        if let Err(err) = result {
+            if self
+                .engine
+                .as_ref()
+                .is_some_and(|e| e.copy_error().is_some())
+            {
+                defmt::warn!("UI: disabling DMA2D copy: {}", defmt::Debug2Format(&err));
+            }
+            return Err(err);
+        }
+        self.ops.copy_us += start.elapsed().as_micros();
+        self.ops.copies += 1;
+        self.ops.copy_pixels += area as u32;
+        Ok(())
     }
 
     pub(super) fn log_first(&mut self) {
@@ -244,16 +312,8 @@ impl Accelerator for Raster<'_> {
         }
         let area = x.len() * y.len();
         let start = Instant::now();
-        if let Err(err) = engine.copy(pixels, source, x, y) {
-            if engine.copy_error().is_some() {
-                defmt::warn!("UI: disabling DMA2D copy: {}", defmt::Debug2Format(&err));
-            }
-            return Err(err);
-        }
-        self.ops.copy_us += start.elapsed().as_micros();
-        self.ops.copies += 1;
-        self.ops.copy_pixels += area as u32;
-        Ok(())
+        let result = engine.copy(pixels, source, x, y);
+        self.record_copy(start, area, result)
     }
 
     fn blend(

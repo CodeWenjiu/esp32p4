@@ -1,0 +1,166 @@
+//! System monitor and Pulse / 08, a silent visual sequencer.
+//!
+//! Pass [`create`] to the Slint backend and call [`App::tick`] from its sole
+//! foreground UI task. Producers send input and telemetry through [`Mailbox`].
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+mod events;
+mod home;
+
+use embassy_sync::blocking_mutex::raw::RawMutex;
+pub use events::{Contact, Event, Mailbox, Sample};
+use slint::{Model, VecModel};
+use slint_backend::{Ui, Update};
+
+slint::include_modules!();
+
+/// System-wide memory values supplied by the firmware that owns allocation.
+#[derive(Clone, Copy)]
+pub struct SystemMemory {
+    /// Current usage of the global application heap, including all its clients.
+    pub heap_used_bytes: fn() -> usize,
+    pub heap_capacity_bytes: usize,
+    /// Physical capacity, including space the HAL has already claimed.
+    pub psram_capacity_bytes: usize,
+    /// Final boot reservations across all clients, not a dynamic allocation count.
+    pub psram_reserved_bytes: usize,
+}
+
+/// Board-provided information for the System page.
+pub struct Config {
+    pub chip: &'static str,
+    pub core_id: u8,
+    /// System-wide memory counters supplied by the firmware.
+    pub memory: SystemMemory,
+}
+
+pub struct App {
+    startup: Option<(&'static str, u8)>,
+    memory: SystemMemory,
+    home: home::Home,
+    clock: Clock,
+    latest: Sample,
+}
+
+impl App {
+    pub fn new(config: Config, initial: Sample) -> Self {
+        Self {
+            startup: Some((config.chip, config.core_id)),
+            memory: config.memory,
+            home: home::Home::default(),
+            clock: Clock::default(),
+            latest: initial,
+        }
+    }
+
+    /// Drain ordered input before deciding which page and frame to present.
+    pub fn tick<M: RawMutex>(
+        &mut self,
+        mailbox: &Mailbox<M>,
+        view: &Ui<Demo>,
+        now_ms: u64,
+    ) -> Update {
+        let ui = &view.component;
+        if let Some((chip, core_id)) = self.startup.take() {
+            ui.set_chip(chip.into());
+            ui.set_core_id(core_id.into());
+            ui.set_heap_capacity_kib(self.memory.heap_capacity_bytes.div_ceil(1024) as i32);
+            ui.set_psram_reserved_kib(self.memory.psram_reserved_bytes.div_ceil(1024) as i32);
+            ui.set_psram_capacity_mib((self.memory.psram_capacity_bytes / (1024 * 1024)) as i32);
+        }
+        if let Some(sample) = events::dispatch(mailbox, view) {
+            self.latest = sample;
+        }
+        if self
+            .home
+            .update(ui, self.latest.at_ms, self.latest.cpu_percent)
+        {
+            ui.set_mhz(self.latest.mhz as i32);
+            ui.set_temperature(home::temperature(self.latest.celsius));
+            ui.set_heap_used_kib((self.memory.heap_used_bytes)().div_ceil(1024) as i32);
+        }
+        Update {
+            delay_ms: self.clock.tick(ui, now_ms),
+            brightness: ui.get_brightness() as u8,
+        }
+    }
+}
+
+// One byte per track, left to right from the most significant bit.
+const BANKS: [[u8; 4]; 3] = [
+    [0b10101010, 0b00100010, 0b01010101, 0b10010100],
+    [0b10011010, 0b00100011, 0b11101110, 0b01001001],
+    [0b10010010, 0b00001001, 0b10110101, 0b01001100],
+];
+
+fn preset(index: usize) -> bool {
+    BANKS[index / 32][index / 8 % 4] & (0x80 >> (index % 8)) != 0
+}
+
+pub fn create() -> Result<Demo, slint::PlatformError> {
+    let ui = Demo::new()?;
+    let pads = VecModel::from_slice(&core::array::from_fn::<_, 96, _>(preset));
+    ui.set_pads(pads.clone());
+    ui.set_muted([false; 4].into());
+    ui.set_current_columns(VecModel::from_slice(&core::array::from_fn::<_, 8, _>(
+        |i| i == 0,
+    )));
+    let drawing = pads.clone();
+    ui.on_paint(move |start, end, value| {
+        // Interpolate skipped cells when the finger moves faster than polling.
+        for index in start.min(end)..=start.max(end) {
+            drawing.set_row_data(index as usize, value);
+        }
+    });
+    ui.on_reset_bank(move |bank, restore| {
+        let start = bank as usize * 32;
+        for index in start..start + 32 {
+            pads.set_row_data(index, restore && preset(index));
+        }
+    });
+    Ok(ui)
+}
+
+#[derive(Default)]
+struct Clock {
+    last_ms: Option<u64>,
+    rate: u64,
+    phase: u64,
+}
+
+impl Clock {
+    // An eighth note takes 30,000 / BPM milliseconds. Preserve the fractional
+    // phase and charge elapsed time at the old rate, including across pauses.
+    fn advance(&mut self, now_ms: u64, bpm: i32, playing: bool) {
+        if let Some(last) = self.last_ms.replace(now_ms) {
+            self.phase = (self.phase + (now_ms - last) * self.rate) % (8 * 30_000);
+        }
+        self.rate = if playing { bpm as u64 } else { 0 };
+    }
+
+    fn tick(&mut self, ui: &Demo, now_ms: u64) -> u32 {
+        if !ui.get_pulse_open() {
+            // Keep the fractional step, but never charge time spent on Home.
+            self.last_ms = None;
+            return 1000;
+        }
+        self.advance(now_ms, ui.get_bpm(), ui.get_playing());
+        let step = (self.phase / 30_000) as i32;
+        let previous = ui.get_step();
+        if step != previous {
+            // Only dirty the two affected columns, not all 32 pads and eight labels.
+            let columns = ui.get_current_columns();
+            columns.set_row_data(previous as usize, false);
+            columns.set_row_data(step as usize, true);
+            ui.set_step(step);
+        }
+        ui.set_phase((self.phase % 30_000) as f32 / 30_000.0);
+        // Pace playback by VDMA rather than the touch polling interval.
+        if ui.get_playing() { 0 } else { 1000 }
+    }
+}
+
+#[cfg(test)]
+mod tests;

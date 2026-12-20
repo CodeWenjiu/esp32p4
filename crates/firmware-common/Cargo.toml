@@ -5,14 +5,13 @@ edition.workspace = true
 publish.workspace = true
 
 [lib]
-test = false
 bench = false
 doctest = false
 
-[dependencies]
+[target.'cfg(target_os = "none")'.dependencies]
 board-core.workspace = true
 defmt.workspace = true
 esp-bootloader-esp-idf = { version = "0.7", default-features = false, features = ["esp32p4"] }
-esp-hal.workspace = true
+esp-hal = { workspace = true, features = ["unstable"] }
 network.workspace = true
 p4-runtime = { path = "../p4-runtime" }

@@ -1,0 +1,17 @@
+[package]
+name = "demo-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+embassy-sync = "0.9"
+slint.workspace = true
+slint-backend.workspace = true
+touch.workspace = true
+
+[dev-dependencies]
+display.workspace = true
+
+[build-dependencies]
+slint-build = "1.19.1"

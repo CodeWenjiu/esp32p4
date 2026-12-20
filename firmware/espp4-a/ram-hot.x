@@ -1,0 +1,44 @@
+/* A .text.* input falls back to flash without this extension. No KEEP:
+   functions not reachable from this image should still be garbage-collected. */
+SECTIONS {
+  .ram_hot : ALIGN(4) {
+    __ram_hot_start = .;
+    *(.text.ram_hot .text.ram_hot.*)
+    . = ALIGN(4);
+    __ram_hot_end = .;
+  } > RWTEXT
+
+  /* Third-party code cannot be annotated in this workspace. Keep the
+     version-sensitive selectors and their SRAM cost separate. */
+  .ram_dependencies : ALIGN(4) {
+    __slint_dependency_start = .;
+    *(.text.*i_slint_core*partial_renderer* .text.*i_slint_core*item_rendering*)
+    *(.text.*i_slint_core*item_tree*visit* .text.*i_slint_core*item_tree*ItemRc*)
+    /* Keep text layout hot, but not the text editor, context menus or drop glue. */
+    *(.text.*i_slint_core*properties* .text.*i_slint_core*textlayout* .text.*i_slint_core*items*text_layout_info*)
+    /* Keep the large process_mouse_input dispatchers in flash. Reserve SRAM
+       for the in-flight DMA descriptors, UI task and UART queue instead. */
+    *(.text.*i_slint_core*dispatch_event* .text.*i_slint_core*mouse_event*)
+    *(.text.*i_slint_renderer_software*RenderToBuffer* .text.*i_slint_renderer_software*pixelfont*)
+    *(.text.*i_slint_renderer_software*PhysicalRegion* .text.*i_slint_renderer_software*region_line_ranges*)
+    /* At 200 MHz, keep repeated tree walks and temporary clip allocations in SRAM. */
+    *(.text.*i_slint_core*item_tree*item_geometry* .text.*get_item_ref* .text.*vtable*VRc*ItemTree*drop*)
+    *(.text.*i_slint_core*model*visit_instances* .text.*i_slint_core*model*ensure_children_instantiated*)
+    *(.text.*i_slint_core*TouchArea* .text.*i_slint_core*handle_mouse_grab* .text.*i_slint_core*resolved_font_request*)
+    *(.text.*i_slint_core*model*ensure_updated* .text.*i_slint_renderer_software*fonts*)
+    *(.text.*i_slint_renderer_software*draw_texture_line*Rgb565Pixel* .text.*from_target_texture*)
+    __slint_dependency_end = .;
+
+    *(.text.*linked_list_allocator* .text.*embedded_alloc* .text.*__rust_*alloc*)
+    *(.text.*esp_hal*critical_section* .text.*esp_sync*LockGuard*)
+
+    . = ALIGN(4);
+  } > RWTEXT
+}
+INSERT BEFORE .rwtext;
+/* Like `.rwtext`, this code may still refer to flash. */
+NOCROSSREFS_TO(.ram_hot .rwtext.checked)
+NOCROSSREFS_TO(.ram_dependencies .rwtext.checked)
+ASSERT(__ram_hot_end > __ram_hot_start, "No #[ram_hot] functions matched; check the linker script and target");
+ASSERT(__slint_dependency_end > __slint_dependency_start, "No Slint text matched: check the compiler and renderer section names");
+ASSERT(SIZEOF(.stack) >= 96K, "Hot SRAM placement leaves less than 96 KiB for the stack");

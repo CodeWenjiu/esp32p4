@@ -553,6 +553,7 @@ version = "0.1.0"
 dependencies = [
  "aligned",
  "board-core",
+ "critical-section",
  "display",
  "embassy-futures",
  "embedded-io 0.7.1",
@@ -1433,6 +1434,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "demo-ui"
+version = "0.1.0"
+dependencies = [
+ "display",
+ "embassy-sync 0.9.0",
+ "slint",
+ "slint-backend",
+ "slint-build",
+ "touch",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1539,8 +1552,11 @@ name = "display"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "critical-section",
  "embassy-futures",
+ "embassy-sync 0.9.0",
  "esp-hal",
+ "ram-hot",
 ]
 
 [[package]]
@@ -2438,30 +2454,20 @@ version = "0.1.0"
 dependencies = [
  "board",
  "defmt 1.2.0",
+ "demo-ui",
  "display",
  "embassy-executor",
- "esp-hal",
- "firmware-common",
- "network",
- "static_cell",
- "wireless",
- "zeroize",
-]
-
-[[package]]
-name = "firmware-espp4-a-ui"
-version = "0.1.0"
-dependencies = [
- "board",
- "defmt 1.2.0",
- "display",
+ "embassy-futures",
+ "embassy-sync 0.9.0",
  "embedded-alloc",
  "esp-hal",
  "firmware-common",
- "slint",
+ "network",
  "slint-backend",
- "slint-build",
+ "static_cell",
  "touch",
+ "wireless",
+ "zeroize",
 ]
 
 [[package]]
@@ -4760,6 +4766,7 @@ dependencies = [
  "board-core",
  "embassy-executor",
  "esp-hal",
+ "riscv",
  "static_cell",
 ]
 
@@ -5142,6 +5149,10 @@ name = "radium"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc33ff2d4973d518d823d61aa239014831e521c75da58e3df4840d3f47749d09"
+
+[[package]]
+name = "ram-hot"
+version = "0.1.0"
 
 [[package]]
 name = "rand_core"
@@ -5825,14 +5836,13 @@ dependencies = [
 name = "slint-backend"
 version = "0.1.0"
 dependencies = [
- "board-core",
  "bytemuck",
  "defmt 1.2.0",
  "display",
  "embassy-futures",
  "esp-hal",
  "i-slint-renderer-software",
- "riscv",
+ "ram-hot",
  "slint",
  "touch",
 ]

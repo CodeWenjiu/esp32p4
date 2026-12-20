@@ -1,7 +1,8 @@
-//! Bounded, content-checked raster caches. Storage is separate from the Slint heap.
+//! Bounded, content-checked raster caches. Storage is separate from the global application heap.
 use core::ops::Range;
 use display::{Accelerator, Mask};
 use i_slint_renderer_software::{Rgb565Pixel, TargetPixel};
+use ram_hot::ram_hot;
 use slint::Color;
 
 pub(super) const MAX_RADIUS: usize = 24;
@@ -59,6 +60,7 @@ impl<'a> RenderCache<'a> {
     }
 
     /// One coverage quadrant serves every position, size, colour and backdrop.
+    #[ram_hot]
     pub(super) fn corner(&mut self, radius: usize) -> Option<&[u8]> {
         if !(1..=MAX_RADIUS).contains(&radius) {
             return None;
@@ -76,6 +78,7 @@ impl<'a> RenderCache<'a> {
         Some(mask)
     }
 
+    #[ram_hot]
     pub(super) fn glyph(
         &mut self,
         frame: &mut [Rgb565Pixel],
@@ -147,6 +150,7 @@ impl<'a> RenderCache<'a> {
     }
 }
 
+// Both callers are SRAM hot paths. Inline the blend rather than calling it per pixel.
 #[inline]
 pub(super) fn cover(pixel: &mut Rgb565Pixel, [r, g, b]: [u8; 3], alpha: u8) {
     match alpha {
@@ -158,6 +162,7 @@ pub(super) fn cover(pixel: &mut Rgb565Pixel, [r, g, b]: [u8; 3], alpha: u8) {
 
 // Match Slint 1.19's tangent at the centre of each scanline (1/16 px
 // position, Q13 normal). Do the square root once per radius/row, not per pad.
+#[ram_hot]
 fn make_corner(mask: &mut [u8], radius: usize) {
     let r = radius as u32 * 16;
     for y in 0..radius {

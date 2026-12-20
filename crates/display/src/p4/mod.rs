@@ -1,5 +1,8 @@
 //! ESP32-P4 MIPI DSI scanout and independent DMA2D raster operations.
+mod backlight;
 mod ppa;
+
+pub use backlight::Backlight;
 
 use crate::{
     Profile,
@@ -16,8 +19,7 @@ use esp_hal::{
         self, DataLanes, MipiDsi,
         dpi::{ColorFormat, DpiClockSource, DpiConfig, DsiDpi, FrameTiming},
     },
-    peripherals::{MIPI_DSI, MIPI_DSI_BRIDGE, MIPI_DSI_HOST, PSRAM},
-    psram::Psram,
+    peripherals::{MIPI_DSI, MIPI_DSI_BRIDGE, MIPI_DSI_HOST},
     timer::OneShotTimer,
 };
 
@@ -45,8 +47,8 @@ fn dpi_config(profile: &Profile) -> DpiConfig {
 #[derive(Debug)]
 pub enum Error {
     InvalidProfile,
-    Psram {
-        available: usize,
+    FrameStorage {
+        required: usize,
     },
     Buffer(DmaBufError),
     Readback {
@@ -71,32 +73,24 @@ pub enum Error {
 pub struct Panel {
     bus: MipiDsi<'static>,
     pins: Pins,
-    memory: Psram,
     frames: &'static mut [u8],
     profile: &'static Profile,
     layout: Layout,
-    workspace_taken: bool,
 }
 
 /// The board sets initial levels. Keep any shared enable pin alive throughout scanout.
 pub struct Pins {
+    pub backlight: Backlight,
     pub reset: Output<'static>,
     pub enable: Option<Output<'static>>,
-    pub backlight: Output<'static>,
-}
-
-impl Drop for Pins {
-    fn drop(&mut self) {
-        self.backlight.set_low();
-    }
 }
 
 impl Panel {
-    /// Run the HAL's synchronous PSRAM and D-PHY setup before starting the executor.
+    /// Request a single 128-byte aligned pair of RGB565 frames before starting DMA.
     pub fn new(
         dsi: MIPI_DSI<'static>,
         vdma: impl mipi_dsi::VdmaDmaChannel + 'static,
-        psram: PSRAM<'static>,
+        reserve: impl FnOnce(usize) -> Option<&'static mut [u8]>,
         pins: Pins,
         profile: &'static Profile,
     ) -> Result<Self, Error> {
@@ -109,57 +103,26 @@ impl Panel {
         if !(1..=240).contains(&profile.pixel_clock_mhz) {
             return Err(Error::InvalidProfile);
         }
-        let bytes = 2 * layout.frame_bytes();
-        let memory = Psram::new(psram, Default::default());
-        let (base, available) = memory.raw_parts();
-        if base.is_null() || available < bytes || !base.addr().is_multiple_of(ALIGN) {
-            return Err(Error::Psram { available });
-        }
-        // SAFETY: the unique PSRAM token is consumed here and never exported. raw_parts
-        // excludes any HAL-reserved PSRAM. Initialize the checked range before forming
-        // references; only the DPI driver will access it after start consumes Panel.
-        let frames = unsafe {
-            base.write_bytes(0, bytes);
-            core::slice::from_raw_parts_mut(base, bytes)
-        };
+
         let config = mipi_dsi::Config::default()
             .with_num_data_lanes(lanes)
             .with_lane_bit_rate_mbps(profile.lane_mbps.into());
         let bus = MipiDsi::new(dsi, vdma, config).map_err(Error::Dsi)?;
+        let required = 2 * layout.frame_bytes();
+        let frames = reserve(required)
+            .filter(|buf| buf.len() == required && buf.as_ptr().addr().is_multiple_of(ALIGN))
+            .ok_or(Error::FrameStorage { required })?;
         Ok(Self {
             bus,
             pins,
-            memory,
             frames,
             profile,
             layout,
-            workspace_taken: false,
         })
     }
 
     pub fn size(&self) -> (usize, usize) {
         (self.layout.width, self.layout.height)
-    }
-
-    /// One optional, fixed-size reservation after the two DMA frames, never a heap.
-    pub fn take_workspace(&mut self, bytes: usize) -> Option<&'static mut [u8]> {
-        let (base, available) = self.memory.raw_parts();
-        let offset = self.frames.len();
-        if self.workspace_taken || bytes == 0 || bytes > available.checked_sub(offset)? {
-            return None;
-        }
-        self.workspace_taken = true;
-        // SAFETY: P4 PSRAM stays mapped for this boot. Its singleton is never
-        // released; this disjoint suffix is initialized and handed out only once.
-        Some(unsafe {
-            let ptr = base.add(offset);
-            ptr.write_bytes(0, bytes);
-            core::slice::from_raw_parts_mut(ptr, bytes)
-        })
-    }
-
-    pub fn psram_bytes(&self) -> usize {
-        self.memory.size()
     }
 
     /// Destructive test of the reserved frames only, including the boundary between them.
@@ -192,7 +155,12 @@ impl Panel {
         [bytemuck::cast_slice_mut(a), bytemuck::cast_slice_mut(b)]
     }
 
-    pub async fn start(mut self, timer: &mut OneShotTimer<'_, Async>) -> Result<Display, Error> {
+    /// Start scanout, then apply the initial backlight duty (0–100%) without a full-brightness flash.
+    pub async fn start(
+        mut self,
+        timer: &mut OneShotTimer<'_, Async>,
+        brightness: u8,
+    ) -> Result<Display, Error> {
         let [before, pulse, after] = self.profile.reset_ms;
         timer.delay_millis_async(before).await;
         self.pins.reset.set_low();
@@ -220,11 +188,10 @@ impl Panel {
         let mut display = Display {
             pins: self.pins,
             dpi,
-            _memory: self.memory,
         };
         display.wait_for_commit(timer).await?;
         display.wait_for_scan(timer).await?;
-        display.pins.backlight.set_high();
+        display.set_brightness(brightness);
         Ok(display)
     }
 }
@@ -233,7 +200,6 @@ impl Panel {
 pub struct Display {
     pins: Pins,
     dpi: DsiDpi<'static>,
-    _memory: Psram,
 }
 
 /// DSI status at sampling time. Set bits are not event counts.
@@ -246,6 +212,11 @@ pub struct ScanErrors {
 }
 
 impl Display {
+    /// Set the backlight duty in percent, saturating at 100. Zero blanks the panel.
+    pub fn set_brightness(&mut self, percent: u8) {
+        self.pins.backlight.set_brightness(percent);
+    }
+
     /// Sample latched faults without acknowledging the HAL's VSYNC interrupt.
     pub fn take_errors(&mut self) -> Option<ScanErrors> {
         let bridge = MIPI_DSI_BRIDGE::regs();
@@ -299,26 +270,28 @@ impl Display {
         }
     }
 
-    /// Wait for the previous flip before lending out the back buffer. Cancellation or
-    /// timeout never gives the caller access to a buffer that may still be scanned.
-    pub async fn next_frame(
-        &mut self,
-        timer: &mut OneShotTimer<'_, Async>,
-    ) -> Result<Frame<'_>, Error> {
+    /// Transfer ownership after the flip barrier. An in-flight DMA future must
+    /// not expose the back buffer again, even if the future is forgotten.
+    pub async fn next_frame(mut self, timer: &mut OneShotTimer<'_, Async>) -> Result<Frame, Error> {
         self.wait_for_commit(timer).await?;
-        Ok(Frame(&mut self.dpi))
+        Ok(Frame(self))
     }
 }
 
-pub struct Frame<'a>(&'a mut DsiDpi<'static>);
+pub struct Frame(Display);
 
-impl Frame<'_> {
+impl Frame {
     pub fn pixels(&mut self) -> &mut [u16] {
-        bytemuck::cast_slice_mut(self.0.framebuffer_mut())
+        bytemuck::cast_slice_mut(self.0.dpi.framebuffer_mut())
+    }
+
+    pub fn skip(self) -> Display {
+        self.0
     }
 
     /// Hand the completed frame to VDMA. The HAL writes the cache back to PSRAM.
-    pub fn commit(self) {
-        self.0.commit();
+    pub fn commit(mut self) -> Display {
+        self.0.dpi.commit();
+        self.0
     }
 }

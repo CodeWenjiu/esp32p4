@@ -36,7 +36,7 @@ async fn heartbeat(timer: Timer<'static>) {
     timer
         .start(Duration::from_secs(1))
         .expect("invalid heartbeat period");
-    defmt::info!("ASYNC: ready (SWI2 + WFI). Press BOOT to test GPIO wakeups.");
+    defmt::info!("ASYNC: ready (foreground + WFI). Press BOOT to test GPIO wakeups.");
     let mut count = 0u32;
     loop {
         timer.wait_async().await;
