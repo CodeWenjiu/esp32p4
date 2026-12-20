@@ -28,13 +28,16 @@ pub use crate::{Stats, Update};
 /// After `on_ready`, `render_permit` guards synchronous frame preparation and
 /// rasterization, not the wait for a back buffer or DMA. Use `|| ready(())`
 /// when there is no latency-sensitive work to finish before drawing.
+/// `lock_bus` keeps clocks stable across panel startup and DMA copies, not
+/// continuous scanout. Use `|| ()` when clocks are fixed.
 /// Only `tick` receives the window; producers never need to share Slint handles.
-pub async fn run<C: ComponentHandle, F: Future<Output = ()>, G: Future>(
+pub async fn run<C: ComponentHandle, F: Future<Output = ()>, G: Future, L>(
     resources: Resources<'_>,
     create: fn() -> Result<C, slint::PlatformError>,
     on_ready: impl FnOnce(),
     wait_for_event: impl Fn() -> F,
     render_permit: impl Fn() -> G,
+    lock_bus: impl Fn() -> L,
     mut tick: impl FnMut(&Ui<C>, u64, &Stats) -> Update,
 ) -> Result<(), Error> {
     let Resources {
@@ -74,7 +77,10 @@ pub async fn run<C: ComponentHandle, F: Future<Output = ()>, G: Future>(
     stats.draw_us = start.elapsed().as_micros() as i32;
     raster.log_first();
     cache.clear_counts();
-    let mut display = panel.start(&mut timer, initial.brightness).await?;
+    let mut display = {
+        let _bus = lock_bus();
+        panel.start(&mut timer, initial.brightness).await?
+    };
     defmt::info!("UI: Slint ready, first draw {=i32} us", stats.draw_us);
     on_ready();
     let mut last_second = Instant::now().duration_since_epoch().as_millis() / 1000;
@@ -107,6 +113,7 @@ pub async fn run<C: ComponentHandle, F: Future<Output = ()>, G: Future>(
             }
             Prepared::Idle => false,
             Prepared::Copy(windows) => {
+                let _bus = lock_bus();
                 frame = raster
                     .present(frame, &mut scene.pixels, &windows, &mut timer)
                     .await;

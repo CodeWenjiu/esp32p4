@@ -1,0 +1,137 @@
+use super::{Activity, Governor, Speed};
+use core::cell::RefCell;
+
+/// Exclusive clock writer, initially at [`Speed::BOOT`]. The activity timebase
+/// must not scale with the CPU clock. Neither method may re-enter the manager.
+pub trait Driver {
+    fn activity(&self) -> Activity;
+    fn apply(&mut self, target: Speed);
+}
+
+/// Share by reference between tasks on one foreground executor only. The
+/// shared handle is not `Send` or `Sync`; no borrow spans a yield.
+pub struct PowerManager<D> {
+    state: RefCell<State<D>>,
+}
+
+const SPEED_COUNT: usize = (Speed::MAX.0 - Speed::MIN.0 + 1) as usize;
+
+struct State<D> {
+    driver: D,
+    governor: Governor,
+    requests: [u16; SPEED_COUNT],
+    floor: Speed,
+    bus_locks: u16,
+}
+
+impl<D: Driver> PowerManager<D> {
+    pub fn new(driver: D) -> Self {
+        Self {
+            state: RefCell::new(State {
+                governor: Governor::new(driver.activity()),
+                driver,
+                requests: [0; SPEED_COUNT],
+                floor: Speed::MIN,
+                bus_locks: 0,
+            }),
+        }
+    }
+
+    pub fn activity(&self) -> Activity {
+        self.state.borrow().driver.activity()
+    }
+
+    /// Call between executor polls and on return from WFI, never from the ISR.
+    /// No dedicated timer is needed, even when tasks continually self-wake.
+    pub fn service(&self) {
+        let mut state = self.state.borrow_mut();
+        if state.bus_locks == 0 {
+            state.update();
+        }
+    }
+
+    /// Raise the clock synchronously unless a bus lock is active. In that case
+    /// the request is pending until the last lock drops (see [`CpuRequest::is_satisfied`]).
+    pub fn request_min_cpu(&self, floor: Speed) -> CpuRequest<'_, D> {
+        let mut request = CpuRequest {
+            power: self,
+            floor: Speed::MIN,
+        };
+        request.set_min(floor);
+        request
+    }
+
+    /// Freeze the current clock tree across a timing-sensitive transaction.
+    /// Acquire before starting I/O and keep until the transfer has drained.
+    pub fn lock_bus(&self) -> BusLock<'_, D> {
+        let mut state = self.state.borrow_mut();
+        state.bus_locks = state.bus_locks.checked_add(1).expect("too many bus locks");
+        BusLock(self)
+    }
+}
+
+impl<D: Driver> State<D> {
+    fn update(&mut self) {
+        if let Some(speed) = self.governor.update(self.driver.activity(), self.floor) {
+            self.driver.apply(speed);
+        }
+    }
+
+    // A raised floor must cover work in this very poll. Lowering a floor only
+    // restores the load policy; it must not downclock another busy task.
+    fn boost_if_needed(&mut self) {
+        if self.bus_locks == 0 && self.floor > self.governor.speed {
+            self.update();
+        }
+    }
+}
+
+#[must_use = "the minimum frequency is requested only while the guard is alive"]
+pub struct CpuRequest<'a, D: Driver> {
+    power: &'a PowerManager<D>,
+    floor: Speed,
+}
+
+impl<D: Driver> CpuRequest<'_, D> {
+    /// Replace this task's request without releasing any other task's floor.
+    pub fn set_min(&mut self, floor: Speed) {
+        if self.floor == floor {
+            return;
+        }
+        let mut state = self.power.state.borrow_mut();
+        let index = |speed: Speed| usize::from(speed.0 - Speed::MIN.0);
+        if floor != Speed::MIN {
+            let count = &mut state.requests[index(floor)];
+            *count = count.checked_add(1).expect("too many CPU requests");
+        }
+        if self.floor != Speed::MIN {
+            state.requests[index(self.floor)] -= 1;
+        }
+        self.floor = floor;
+        // Scan only when a request changes, not on every poll or wakeup.
+        let highest = state.requests.iter().rposition(|&n| n != 0).unwrap_or(0);
+        state.floor = Speed(Speed::MIN.0 + highest as u8);
+        state.boost_if_needed();
+    }
+
+    pub fn is_satisfied(&self) -> bool {
+        self.power.state.borrow().governor.speed >= self.floor
+    }
+}
+
+impl<D: Driver> Drop for CpuRequest<'_, D> {
+    fn drop(&mut self) {
+        self.set_min(Speed::MIN);
+    }
+}
+
+#[must_use = "keep the lock until bus-sensitive work has finished"]
+pub struct BusLock<'a, D: Driver>(&'a PowerManager<D>);
+
+impl<D: Driver> Drop for BusLock<'_, D> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.borrow_mut();
+        state.bus_locks -= 1;
+        state.boost_if_needed();
+    }
+}

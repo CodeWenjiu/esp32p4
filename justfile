@@ -1,7 +1,7 @@
 set positional-arguments
 
 tool := 'cargo run --quiet --release --locked -p p4 --target host-tuple --'
-host := '--locked --target host-tuple -p board -p board-core -p demo-ui -p display -p firmware-common -p network -p ram-hot -p slint-backend -p touch -p wireless -p p4'
+host := '--locked --target host-tuple -p board -p board-core -p demo-ui -p display -p firmware-common -p network -p power-management -p ram-hot -p slint-backend -p touch -p wireless -p p4'
 firmware := '--locked --workspace --exclude p4'
 
 [private]

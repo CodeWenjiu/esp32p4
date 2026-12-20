@@ -54,6 +54,7 @@ embassy-sync = "0.9"
 embedded-alloc = { version = "0.7", default-features = false, features = ["llff"] }
 esp-hal = { workspace = true, features = ["defmt", "unstable"] }
 firmware-common.workspace = true
+power-management.workspace = true
 slint-backend.workspace = true
 touch.workspace = true
 

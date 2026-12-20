@@ -4,7 +4,6 @@
 #[cfg(target_os = "none")]
 use core::hint::spin_loop;
 
-pub mod frequency;
 pub mod psram;
 #[cfg(target_os = "none")]
 pub use p4_runtime as runtime;

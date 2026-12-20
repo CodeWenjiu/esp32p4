@@ -2463,6 +2463,7 @@ dependencies = [
  "esp-hal",
  "firmware-common",
  "network",
+ "power-management",
  "slint-backend",
  "static_cell",
  "touch",
@@ -5058,6 +5059,15 @@ dependencies = [
  "serde_core",
  "writeable",
  "zerovec",
+]
+
+[[package]]
+name = "power-management"
+version = "0.1.0"
+dependencies = [
+ "defmt 1.2.0",
+ "esp-hal",
+ "static_cell",
 ]
 
 [[package]]

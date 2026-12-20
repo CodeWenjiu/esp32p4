@@ -16,7 +16,7 @@ use esp_hal::{
 
 use board_core::p4::RuntimeParts;
 
-pub use executor::idle_micros;
+pub use executor::{Step, idle_micros};
 
 pub type OneShot = OneShotTimer<'static, Async>;
 
@@ -45,7 +45,7 @@ impl Timers {
 /// Spawn tasks once, then poll them cooperatively on the boot hart after
 /// `init` returns. Complete blocking peripheral setup before entering the loop.
 pub fn run(parts: RuntimeParts, init: impl FnOnce(Spawner, Timers)) -> ! {
-    run_with_idle_hook(parts, init, || {})
+    run_with_hook(parts, init, |_| {})
 }
 
 /// Like [`run`], with a diagnostic hook after each return from WFI. This is
@@ -53,7 +53,21 @@ pub fn run(parts: RuntimeParts, init: impl FnOnce(Spawner, Timers)) -> ! {
 pub fn run_with_idle_hook(
     parts: RuntimeParts,
     init: impl FnOnce(Spawner, Timers),
-    on_idle_return: impl FnMut(),
+    mut on_idle_return: impl FnMut(),
+) -> ! {
+    run_with_hook(parts, init, |step| {
+        if step == Step::IdleReturn {
+            on_idle_return();
+        }
+    })
+}
+
+/// Service short, synchronous foreground work after every executor poll and
+/// after each WFI. The hook must not block, poll tasks or assume an idle bus.
+pub fn run_with_hook(
+    parts: RuntimeParts,
+    init: impl FnOnce(Spawner, Timers),
+    on_step: impl FnMut(Step),
 ) -> ! {
     let group = TimerGroup::new(parts.timg0);
     let timers = Timers {
@@ -61,5 +75,5 @@ pub fn run_with_idle_hook(
         timer1: group.timer1,
         timg1: parts.timg1,
     };
-    executor::run(|spawner| init(spawner, timers), on_idle_return)
+    executor::run(|spawner| init(spawner, timers), on_step)
 }

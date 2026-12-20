@@ -23,7 +23,14 @@ fn pend(_: *mut ()) {
     READY.store(true, Ordering::Release);
 }
 
-pub(super) fn run(init: impl FnOnce(Spawner), mut on_idle_return: impl FnMut()) -> ! {
+/// Foreground boundaries outside the executor poll and the masked WFI section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    PollComplete,
+    IdleReturn,
+}
+
+pub(super) fn run(init: impl FnOnce(Spawner), mut on_step: impl FnMut(Step)) -> ! {
     static EXECUTOR: StaticCell<raw::Executor> = StaticCell::new();
     let executor = EXECUTOR.init(raw::Executor::new(ptr::null_mut()));
     init(executor.spawner());
@@ -33,6 +40,8 @@ pub(super) fn run(init: impl FnOnce(Spawner), mut on_idle_return: impl FnMut()) 
             // SAFETY: the only poll site is this non-reentrant foreground loop
             // on the same hart that created the static executor.
             unsafe { executor.poll() };
+            // A runnable task may keep requeueing itself without ever entering WFI.
+            on_step(Step::PollComplete);
             continue;
         }
         // Mask MIE only: a pending enabled interrupt still wakes WFI. A P4
@@ -47,7 +56,7 @@ pub(super) fn run(init: impl FnOnce(Spawner), mut on_idle_return: impl FnMut()) 
             true
         });
         if slept {
-            on_idle_return();
+            on_step(Step::IdleReturn);
         }
     }
 }

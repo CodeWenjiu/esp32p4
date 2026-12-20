@@ -2,7 +2,7 @@
 //! clock writer. Peripherals must not use the HAL's integer-only CPU/bus rates
 //! for timing; use `cpu_mhz` for telemetry and independent clocks for I/O.
 use super::{
-    Speed,
+    Activity, Driver, PowerManager, Speed,
     plan::{Change, CpuDivider, transition},
 };
 use esp_hal::{
@@ -12,7 +12,9 @@ use esp_hal::{
     },
     peripherals::HP_SYS_CLKRST,
     psram::PsramTimingParams,
+    time::Instant,
 };
+use static_cell::StaticCell;
 
 // Keep MSPI below the minimum AXI rate (90 MHz) without retiming live PSRAM.
 pub const PSRAM_TIMING: PsramTimingParams = PsramTimingParams::MHZ_80;
@@ -37,8 +39,38 @@ pub fn cpu_mhz() -> u32 {
     divider().mhz()
 }
 
-/// Called by the sole foreground clock owner, before starting a new draw.
-pub fn apply(target: Speed) {
+pub type Power = PowerManager<P4>;
+
+pub struct P4 {
+    idle_micros: fn() -> u32,
+}
+
+impl Power {
+    /// Take once on the boot hart, after initializing with [`boot_clocks`].
+    pub fn take(idle_micros: fn() -> u32) -> Option<&'static Self> {
+        static POWER: StaticCell<Power> = StaticCell::new();
+        let power = POWER.try_init_with(|| {
+            assert_eq!(cpu_mhz(), Speed::BOOT.mhz());
+            Self::new(P4 { idle_micros })
+        })?;
+        Some(power)
+    }
+}
+
+impl Driver for P4 {
+    fn activity(&self) -> Activity {
+        Activity {
+            now_us: Instant::now().duration_since_epoch().as_micros(),
+            idle_us: (self.idle_micros)(),
+        }
+    }
+
+    fn apply(&mut self, target: Speed) {
+        apply(target);
+    }
+}
+
+fn apply(target: Speed) {
     let (old, mem, apb) = ClockTree::with(|tree| {
         let boot = boot_clocks();
         assert_eq!(tree.cpu_root_clk(), boot.cpu_root_clk);

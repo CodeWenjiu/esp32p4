@@ -5,15 +5,19 @@ use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex, signal::Signal};
 use embedded_alloc::LlffHeap;
-use esp_hal::{time::Instant, tsens::TemperatureSensor};
+use esp_hal::tsens::TemperatureSensor;
 use firmware_common::{
-    frequency::{Governor, busy_percent, p4 as dfs},
     psram::Psram,
     runtime::{self, OneShot},
+};
+use power_management::{
+    Activity, Speed,
+    p4::{self as dfs, Power},
 };
 use slint_backend::p4::{self, RASTER_BYTES, Resources};
 use touch::Controller;
 
+const PLAYBACK_FLOOR: Speed = Speed::from_mhz(200).unwrap();
 const HEAP_BYTES: usize = 128 * 1024;
 #[global_allocator]
 static HEAP: LlffHeap = LlffHeap::empty();
@@ -62,28 +66,33 @@ pub fn run() -> ! {
     );
     let sensor = TemperatureSensor::new(board.extras.tsens, Default::default()).ok();
     board::p4::set_buffered_logging(true);
-    runtime::run(board.runtime, |spawner, timers| {
-        let [timer, touch_timer, debounce, sample_timer] = timers.into_four_one_shots();
-        let resources = Resources {
-            panel,
-            graphics: board.graphics,
-            timer,
-            workspace,
-        };
-        spawner.spawn(button(board.boot, debounce).expect("BOOT task already spawned"));
-        spawner.spawn(
-            ui(
-                spawner,
-                resources,
-                memory,
-                board.touch,
-                touch_timer,
-                sensor,
-                sample_timer,
-            )
-            .expect("UI task already spawned"),
-        );
-    })
+    let power = Power::take(runtime::idle_micros).expect("power manager already taken");
+    runtime::run_with_hook(
+        board.runtime,
+        |spawner, timers| {
+            let [timer, touch_timer, debounce, sample_timer] = timers.into_four_one_shots();
+            let resources = Resources {
+                panel,
+                graphics: board.graphics,
+                timer,
+                workspace,
+            };
+            spawner.spawn(button(board.boot, debounce).expect("BOOT task already spawned"));
+            spawner.spawn(
+                ui(
+                    spawner,
+                    resources,
+                    memory,
+                    power,
+                    (board.touch, touch_timer),
+                    sensor,
+                    sample_timer,
+                )
+                .expect("UI task already spawned"),
+            );
+        },
+        |_| power.service(),
+    )
 }
 
 #[embassy_executor::task]
@@ -91,8 +100,8 @@ async fn ui(
     spawner: Spawner,
     resources: Resources<'static>,
     memory: SystemMemory,
-    touch: TouchParts,
-    touch_timer: OneShot,
+    power: &'static Power,
+    touch: (TouchParts, OneShot),
     mut sensor: Option<TemperatureSensor<'static>>,
     sample_timer: OneShot,
 ) {
@@ -102,9 +111,9 @@ async fn ui(
         core_id: 0,
         memory,
     };
-    let initial = sample(&mut sensor, Instant::now(), None);
-    let mut governor = Governor::new(initial.at_ms, runtime::idle_micros());
+    let initial = sample(&mut sensor, power.activity(), None);
     let mut app = App::new(config, initial);
+    let mut demand = power.request_min_cpu(Speed::MIN);
 
     let result = p4::run(
         resources,
@@ -112,26 +121,30 @@ async fn ui(
         || {
             // The TDDI reset is shared. Don't even construct the I2C controller
             // until the first scanout has completed successfully.
+            let (touch, touch_timer) = touch;
+            spawner.spawn(
+                touch_input(touch, touch_timer, size, power).expect("touch task already spawned"),
+            );
             spawner
-                .spawn(touch_input(touch, touch_timer, size).expect("touch task already spawned"));
-            spawner.spawn(monitor(sensor, sample_timer).expect("monitor task already spawned"));
+                .spawn(monitor(sensor, sample_timer, power).expect("monitor task already spawned"));
         },
         || EVENTS.ready_to_receive(),
         || RASTER_OR_TOUCH.lock(),
+        || power.lock_bus(),
         |view, now_ms, _| {
             let update = app.tick(&EVENTS, view, now_ms);
-            if let Some(speed) = governor.update(
-                now_ms,
-                runtime::idle_micros(),
-                view.is_touch_active(),
-                update.delay_ms == 0,
-            ) {
-                dfs::apply(speed);
-            }
+            demand.set_min(if view.is_touch_active() {
+                Speed::MAX
+            } else if update.delay_ms == 0 {
+                PLAYBACK_FLOOR
+            } else {
+                Speed::MIN
+            });
             update
         },
     )
     .await;
+    drop(demand);
     // A lost display also releases TP_RST. Stop I2C, but keep BOOT diagnostics
     // responsive without blocking the executor or leaving a full mailbox.
     STOP_TOUCH.signal(());
@@ -146,7 +159,12 @@ async fn ui(
 }
 
 #[embassy_executor::task]
-async fn touch_input(parts: TouchParts, mut timer: OneShot, size: (usize, usize)) {
+async fn touch_input(
+    parts: TouchParts,
+    mut timer: OneShot,
+    size: (usize, usize),
+    power: &'static Power,
+) {
     let mut controller = match parts.into_controller() {
         Ok(controller) => controller,
         Err(err) => {
@@ -163,6 +181,7 @@ async fn touch_input(parts: TouchParts, mut timer: OneShot, size: (usize, usize)
         loop {
             let result = {
                 let _permit = RASTER_OR_TOUCH.lock().await;
+                let _bus = power.lock_bus();
                 select(controller.read(), timer.delay_millis_async(25)).await
             };
             let event = match result {
@@ -225,11 +244,11 @@ async fn button(mut boot: <P4DevKit as Model>::Button, mut timer: OneShot) {
 
 fn sample(
     sensor: &mut Option<TemperatureSensor<'_>>,
-    now: Instant,
+    now: Activity,
     cpu_percent: Option<u8>,
 ) -> Sample {
     Sample {
-        at_ms: now.duration_since_epoch().as_millis(),
+        at_ms: now.now_us / 1000,
         mhz: dfs::cpu_mhz(),
         cpu_percent,
         celsius: sensor
@@ -241,27 +260,30 @@ fn sample(
 }
 
 #[embassy_executor::task]
-async fn monitor(mut sensor: Option<TemperatureSensor<'static>>, mut timer: OneShot) {
-    let mut last = Instant::now();
-    let mut idle = runtime::idle_micros();
+async fn monitor(
+    mut sensor: Option<TemperatureSensor<'static>>,
+    mut timer: OneShot,
+    power: &'static Power,
+) {
+    let mut last = power.activity();
     loop {
         // Anchor to uptime boundaries rather than accumulating render and logging latency.
-        let ms = Instant::now().duration_since_epoch().as_millis();
+        let ms = power.activity().now_us / 1000;
         timer.delay_millis_async(1000 - (ms % 1000) as u32).await;
-        let now = Instant::now();
-        let current_idle = runtime::idle_micros();
-        let percent = busy_percent((now - last).as_micros(), current_idle.wrapping_sub(idle));
-        idle = current_idle;
+        let now = power.activity();
+        let percent = now.busy_since(last);
         last = now;
-        let reading = sample(&mut sensor, now, Some(percent));
-        defmt::debug!(
-            "Home: CPU {}% at {} MHz, heap {} KiB, die {:?} C, UART drops {}",
-            percent,
-            reading.mhz,
-            HEAP.used().div_ceil(1024),
-            reading.celsius,
-            board::smartarduino::dropped_log_frames()
-        );
+        let reading = sample(&mut sensor, now, percent);
+        if let Some(percent) = percent {
+            defmt::debug!(
+                "Home: CPU {}% at {} MHz, heap {} KiB, die {:?} C, UART drops {}",
+                percent,
+                reading.mhz,
+                HEAP.used().div_ceil(1024),
+                reading.celsius,
+                board::smartarduino::dropped_log_frames()
+            );
+        }
         EVENTS.send(Event::Sample(reading)).await;
     }
 }
