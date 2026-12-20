@@ -143,6 +143,12 @@ impl<A: Accelerator> TargetPixelBuffer for Surface<'_, '_, A> {
                 let Some(mask) = self.cache.corner(r) else {
                     return false;
                 };
+                // A dirty strip between the left and right corners can be
+                // filled in one pass, including the top and bottom caps.
+                if x.start >= left + r && x.end <= right - r {
+                    self.solid(x, y, pixel);
+                    continue;
+                }
                 let cap_rows = (y.start..y.end.min(top + r)).chain(y.start.max(bottom - r)..y.end);
                 for row in cap_rows {
                     let offset = (row - top).min(bottom - row - 1) * r;

@@ -171,7 +171,7 @@ runtime::run(board.runtime, |spawner, timers| {
 
 `just check espp4-a ui --release` 只构建并检查本地 ELF，不打开串口。完成[安全前置](#安全前置确认版本备份和分区兼容)后，`just run espp4-a ui --release` 会烧录并监视。界面在 480×854 RGB565 原生竖屏上显示运行时间、UI 堆用量、PSRAM 容量、末次绘制耗时（含画布同步）和扫描异常；点击底部按钮或按一下 BOOT 都可在显示统计与内存信息之间切换。
 
-- `ui` 和 `beat` 选择 400 MHz CPU，其他固件保持 HAL 默认时钟。两个应用都通过 [`device::run`](firmware/espp4-a-ui/src/device.rs) 构造 `Board::<P4DevKit>`，在 `board.display.into_panel()` 后把 `|| board.touch.into_controller()` 作为延迟工厂传入，确保触控在 `panel.start` 之后初始化。Slint 1.19 使用 `unsafe-single-threaded` 和软件渲染器，只在启动 hart 的主线程运行。
+- `ui` 和 `beat` 显式选择 200 MHz CPU，其他固件保持 HAL 默认时钟，显示时序不变。两个应用都通过 [`device::run`](firmware/espp4-a-ui/src/device.rs) 构造 `Board::<P4DevKit>`，在 `board.display.into_panel()` 后把 `|| board.touch.into_controller()` 作为延迟工厂传入，确保触控在 `panel.start` 之后初始化。Slint 1.19 使用 `unsafe-single-threaded` 和软件渲染器，只在启动 hart 的主线程运行。
 - [`Scene`](crates/slint-backend/src/scene.rs) 用 `ReusedBuffer` 在独立画布上提前绘制。首帧写入两块扫描缓冲；此后等 VDMA 交还后缓冲，再从最新画布同步最近两帧的脏区，不访问扫描中的帧。无画布时退回 `SwappedBuffers` 直接绘制。
 - [`display`](crates/display/src/lib.rs) 用 PPA 填充纯色矩形、混合 A8 字形，用 DMA2D 复制 RGB565 窗口；失败时回退 CPU。[`RenderCache`](crates/slint-backend/src/cache.rs) 缓存圆角覆盖度和字形结果；圆角半径限整数 1–24，未裁切的小数坐标圆角按 Slint 1.19 边界取整后使用缓存。阈值及探测流程见[板级资源](docs/board.md#espp4-a-的-io-与共享资源)。
 - 首帧单独统计。之后每 120 次提交采样一次，记录平均 `wait`（等后缓冲）、`draw`（绘制与画布同步，不含等待）、`submit`（提交含缓存回写）和 `peak draw`，单位 µs。另报 FILL、BLEND、DMA2D 复制的调用次数、耗时及圆角/字形缓存命中数与查询数；计数清零不会清空缓存。窗口结果分多行，串口每轮事件循环至多发送一行（含空闲轮）。

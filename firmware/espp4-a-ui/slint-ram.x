@@ -8,6 +8,14 @@ SECTIONS {
     *(.text.*i_slint_core*process_mouse_input* .text.*i_slint_core*dispatch_event* .text.*i_slint_core*mouse_event*)
     *(.text.*i_slint_renderer_software*RenderToBuffer* .text.*i_slint_renderer_software*pixelfont*)
     *(.text.*i_slint_renderer_software*PhysicalRegion* .text.*i_slint_renderer_software*region_line_ranges*)
+    /* At 200 MHz, keep repeated tree walks and temporary clip allocations in SRAM. */
+    *(.text.*i_slint_core*item_tree*item_geometry* .text.*get_item_ref* .text.*vtable*VRc*ItemTree*drop*)
+    *(.text.*i_slint_core*model*visit_instances* .text.*i_slint_core*model*ensure_children_instantiated*)
+    *(.text.*i_slint_core*TouchArea* .text.*i_slint_core*handle_mouse_grab* .text.*i_slint_core*resolved_font_request*)
+    *(.text.*i_slint_core*model*ensure_updated* .text.*i_slint_renderer_software*fonts*)
+    *(.text.*i_slint_renderer_software*draw_texture_line*Rgb565Pixel* .text.*from_target_texture*)
+    *(.text.*linked_list_allocator* .text.*embedded_alloc* .text.*__rust_*alloc*)
+    *(.text.*esp_hal*critical_section* .text.*esp_sync*LockGuard*)
     __slint_backend_start = .;
     *(.text.*slint_backend*surface* .text.*slint_backend*RenderCache* .text.*slint_backend*scene*)
     __slint_backend_end = .;

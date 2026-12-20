@@ -17,7 +17,7 @@ pub fn run<C: ComponentHandle>(
     on_boot: fn(&C),
     tick: impl FnMut(&C, u64, &Stats) -> u32,
 ) -> ! {
-    let config = esp_hal::Config::default().with_cpu_clock(CpuClock::_400MHz);
+    let config = esp_hal::Config::default().with_cpu_clock(CpuClock::_200MHz);
     let board = Board::<P4DevKit>::new(esp_hal::init(config));
     // SAFETY: the macro reserves dedicated static SRAM. This is the only entry,
     // before the first allocation; neither PSRAM frame belongs to the heap.

@@ -22,11 +22,12 @@ pub enum Error<E> {
 
 pub struct St7123<I> {
     bus: I,
+    slots: Option<usize>,
 }
 
 impl<I: I2c> St7123<I> {
     pub fn new(bus: I) -> Self {
-        Self { bus }
+        Self { bus, slots: None }
     }
 
     async fn read_register(
@@ -45,27 +46,37 @@ impl<I: I2c> Controller for St7123<I> {
     type Error = Error<I::Error>;
 
     async fn read(&mut self) -> Result<Report, Self::Error> {
+        // MAX_TOUCHES is a read-only capability (§6.7), not the active count.
+        // Take it before awaiting so a cancelled or failed report invalidates it.
+        let cached = self.slots.take();
         let mut status = [0];
         self.read_register(ADVANCED_INFO, &mut status).await?;
         if status[0] & RESET_REQUEST != 0 {
             return Err(Error::ResetRequested);
         }
         if status[0] & WITH_COORD == 0 {
+            self.slots = cached;
             return Ok(Report::Unchanged);
         }
 
-        let mut count = [0];
-        self.read_register(MAX_TOUCHES, &mut count).await?;
-        let slots = usize::from(count[0]);
-        if !(1..=MAX_SLOTS).contains(&slots) {
-            return Err(Error::InvalidSlotCount(count[0]));
-        }
+        let slots = if let Some(slots) = cached {
+            slots
+        } else {
+            let mut count = [0];
+            self.read_register(MAX_TOUCHES, &mut count).await?;
+            let slots = usize::from(count[0]);
+            if !(1..=MAX_SLOTS).contains(&slots) {
+                return Err(Error::InvalidSlotCount(count[0]));
+            }
+            slots
+        };
         // Reading the last byte of the last supported slot acknowledges the
         // update, even when all slots are empty or we only need one pointer.
         let mut buffer = [[0; RECORD_SIZE]; MAX_SLOTS];
         let records = &mut buffer[..slots];
         self.read_register(COORDINATES, records.as_flattened_mut())
             .await?;
+        self.slots = Some(slots);
         let mut report = Report::Released;
         for (slot, &[xh, xl, yh, yl, ..]) in records.iter().enumerate() {
             if xh & 0x80 == 0 {
