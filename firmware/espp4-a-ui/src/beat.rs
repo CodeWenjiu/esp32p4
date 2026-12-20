@@ -1,8 +1,14 @@
 //! Pulse / 08: a visual sequencer, not an audio driver.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
-use firmware_espp4_a_ui::Beat;
+extern crate alloc;
+
+#[cfg(target_os = "none")]
+mod device;
+
 use slint::{Model, VecModel};
+
+slint::include_modules!();
 
 // One byte per track, left to right from the most significant bit.
 const BANKS: [[u8; 4]; 3] = [
@@ -233,10 +239,19 @@ mod tests {
         let mut storage = vec![0; RenderCache::BYTES];
         let mut cache = RenderCache::new(&mut storage);
         let mut mock = Mock::default();
+        let mut direct = Scene::new(&mut []);
         for (index, &expected) in reference.iter().enumerate() {
             clock.tick(ui, 2250 + (index as u64 + 1) * 250 / 8);
-            view.draw_accelerated(&mut front, &mut cache, &mut mock)
-                .unwrap();
+            if index == 0 {
+                direct
+                    .draw_first(&view, [&mut front, &mut back], &mut cache, &mut mock)
+                    .unwrap();
+                assert!(back == initial);
+            } else {
+                direct
+                    .draw(&view, &mut front, &mut cache, &mut mock)
+                    .unwrap();
+            }
             assert_eq!(frame_hash(&front), expected, "animation frame {index}");
             core::mem::swap(&mut front, &mut back);
         }
@@ -321,6 +336,41 @@ mod tests {
             drawn
         };
 
+        // Interrupting a press must not click Play at its last valid position.
+        for interruption in [
+            Some(Report::Single {
+                id: 0,
+                x: 118,
+                y: 700,
+            }),
+            Some(Report::Single {
+                id: 1,
+                x: 118,
+                y: 785,
+            }),
+            Some(Report::Single {
+                id: 0,
+                x: 480,
+                y: 785,
+            }),
+            Some(Report::Multiple),
+            None,
+        ] {
+            down(118, 785);
+            view.handle_touch(Report::Unchanged);
+            assert!(view.is_touch_active());
+            match interruption {
+                Some(report) => view.handle_touch(report),
+                None => view.cancel_touch(),
+            }
+            up();
+            assert!(ui.get_playing(), "{interruption:?}");
+        }
+        view.handle_touch(Report::Multiple);
+        down(118, 785);
+        assert!(!view.is_touch_active());
+        up();
+        assert!(ui.get_playing());
         tap(118, 785);
         assert!(!ui.get_playing());
         assert!(draw_scene(&mut cache, &mut mock).is_some());
@@ -479,7 +529,7 @@ mod tests {
 #[esp_hal::main]
 fn main() -> ! {
     let mut clock = Clock::default();
-    firmware_espp4_a_ui::device::run(
+    device::run(
         create,
         |ui| ui.set_playing(!ui.get_playing()),
         move |ui, now_ms, _| clock.tick(ui, now_ms),

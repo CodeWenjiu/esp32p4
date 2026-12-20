@@ -1,4 +1,4 @@
-//! ESPP4-A startup and memory policy shared by the two UI applications.
+//! ESPP4-A startup and memory policy for the Slint demo.
 use board::{Board, Display, Touch, smartarduino::P4DevKit};
 use embedded_alloc::LlffHeap;
 use esp_hal::{

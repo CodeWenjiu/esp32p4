@@ -1,8 +1,8 @@
 # ESP32-P4 板级资源
 
-当前有一个实板实现 [`board::smartarduino::P4DevKit`](../crates/board/src/smartarduino/mod.rs)，通过 `Model::map` 组合板级资源，由[固件入口](../firmware/espp4-a/src/main.rs)以 `Board::<P4DevKit>::new` 直接构造；第二块板的接线和 ESP32-C6 固件协议尚待确认。固件包只依赖对应硬件所需的 BSP 与共享库：通用能力接口与 P4 公共驱动在 [`board-core`](../crates/board-core/src/lib.rs)，仅需能力的库依赖 `board-core`；[`board`](../crates/board/src/lib.rs) 重导出这些接口与 `p4` 并定义 `Model`、`Board<M>`、`Display`、`Touch`。
+当前有一个实板实现 [`board::smartarduino::P4DevKit`](../crates/board/src/smartarduino/mod.rs)，通过 `Model::map` 组合板级资源，由[默认包](../firmware/espp4-a-ui/Cargo.toml)的 `firmware/espp4-a-ui/src/device.rs` 以 `Board::<P4DevKit>::new` 直接构造，硬件示例在[示例包](../firmware/espp4-a/Cargo.toml)；第二块板的接线和 ESP32-C6 固件协议尚待确认。固件包只依赖对应硬件所需的 BSP 与共享库：通用能力接口与 P4 公共驱动在 [`board-core`](../crates/board-core/src/lib.rs)，仅需能力的库依赖 `board-core`；[`board`](../crates/board/src/lib.rs) 重导出这些接口与 `p4` 并定义 `Model`、`Board<M>`、`Display`、`Touch`。
 
-`just boards` 从 Cargo 元数据列出可选板型、描述和贡献包。`just build espp4-a` 构建默认程序，`just check espp4-a wifi` 构建并检查无线示例，不打开串口。`just flash espp4-a wifi` 会更新应用：板名选择镜像，串口自动选择并校验[本机设备绑定](../README.md#物理设备与本机绑定)，无法自动选择时用 `--port` 或 `ESPFLASH_PORT` 指定；烧录前须[确认版本并备份](../README.md#安全前置确认版本备份和分区兼容)。
+`just boards` 从 Cargo 元数据列出可选板型、描述和贡献包。`just build espp4-a` 构建默认应用 `beat`，`just check espp4-a wifi` 构建并检查无线示例，不打开串口。`just flash espp4-a wifi` 会更新应用：板名选择镜像，串口自动选择并校验[本机设备绑定](../README.md#物理设备与本机绑定)，无法自动选择时用 `--port` 或 `ESPFLASH_PORT` 指定；烧录前须[确认版本并备份](../README.md#安全前置确认版本备份和分区兼容)。
 
 ## 板型与应用声明
 
@@ -51,7 +51,7 @@ aliases = { wifi = "example:placeholder-b-boot" }
 
 ## 取用资源
 
-入口只调用一次 `esp_hal::init`，把外设交给 `Board::<M>::new(peripherals)`。板型 `M` 在编译期确定，`M::map` 分配资源，各字段可直接移交给不同任务。默认使用 `Default::default()`；Slint 应用显式选择 200 MHz CPU 时钟，其他固件保持默认，显示时序不变。固件元数据中的 `espp4-a` 只用于选择镜像和绑定设备，不会在运行时切换接线。
+入口只调用一次 `esp_hal::init`，把外设交给 `Board::<M>::new(peripherals)`。板型 `M` 在编译期确定，`M::map` 分配资源，各字段可直接移交给不同任务。未显式配置时使用 `Default::default()`；默认应用 `beat` 在 [`firmware/espp4-a-ui/src/device.rs`](../firmware/espp4-a-ui/src/device.rs) 显式选择 200 MHz CPU 时钟，其他固件保持 HAL 默认时钟，显示时序不变。固件元数据中的 `espp4-a` 只用于选择镜像和绑定设备，不会在运行时切换接线。
 
 只用按键的函数接收 `impl Button` 即可。需要具体参数类型的 Embassy 任务可用 `<P4DevKit as Model>::Button`，不用写出 GPIO 实现。显示和触控分别导入 `board::{Display, Touch}` 后使用 `board.display.into_panel()` 和 `board.touch.into_controller()`；本板共用复位，后者应交给 Slint 作为延迟构造函数 `|| board.touch.into_controller()`。
 
