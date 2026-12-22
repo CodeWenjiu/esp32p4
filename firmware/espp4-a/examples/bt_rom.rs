@@ -8,15 +8,15 @@ use p4_wifi::sdio::WirelessHost;
 
 #[esp_hal::main]
 fn main() -> ! {
-    let parts = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
-    let host = match WirelessHost::new(parts.network) {
+    let Board { soc, devices } = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
+    let host = match WirelessHost::new(devices.network) {
         Ok(host) => host,
         Err(err) => {
             defmt::error!("BT ROM: SDHOST setup: {}", defmt::Debug2Format(&err));
-            firmware_common::monitor_boot(parts.boot)
+            firmware_common::monitor_boot(devices.boot)
         }
     };
-    runtime::run(parts.soc.runtime, |spawner, timers| {
+    runtime::run(soc.runtime, |spawner, timers| {
         spawner.spawn(recheck(host, timers).expect("recheck already spawned"));
     })
 }

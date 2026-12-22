@@ -19,7 +19,7 @@ just p4 combo-check DIR      # 离线解析本地 SiFli af8bdb4a U02C 八个 .h 
 
 `just` 列出工程任务，`just p4` 列出板型、镜像和设备子命令，`just p4 net --help` 查看具体参数。**`just build` 和 `just check` 只面向整个工程**；单板操作用 `just p4 build espp4-a`、`just p4 check espp4-a wifi`。新增主机子命令只需修改 `tools/p4`，无需添加 recipe。
 
-板型由工作区成员的 `package.metadata.board` 声明，和 Cargo 默认构建成员无关；[一个板型可用多个包，一个包也能为多块板提供目标](docs/board.md#板型与应用声明)。板型 `espp4-a` 的默认且唯一 bin 是 `firmware/espp4-a/src/main.rs`（`bin:espp4-a-beat`；`firmware`、`beat`、`ui` 均选中它）；示例也在 `firmware/espp4-a`，可用 `async`、`display`、`sdio`、`aic`、`wifi`、`hci`、`ble`、`ble-virtual`、`combo-virtual`、`coprocessor`、`bt-preflight`、`bt-rom` 或 `example:<原名>` 选择。CLI 默认 debug，推荐 `just p4 run espp4-a --release`。
+板型由工作区成员的 `package.metadata.board` 声明，和 Cargo 默认构建成员无关；[一个板型可用多个包，一个包也能为多块板提供目标](docs/board.md#板型与应用声明)。板型 `espp4-a` 的默认且唯一 bin 是 `firmware/espp4-a/src/main.rs`（`bin:espp4-a-beat`；`firmware`、`beat`、`ui` 均选中它）；独立的 `system` 示例在 `firmware/p4-monitor`，其余示例在 `firmware/espp4-a`，可用 `async`、`display`、`sdio`、`aic`、`wifi`、`hci`、`ble`、`ble-virtual`、`combo-virtual`、`coprocessor`、`bt-preflight`、`bt-rom` 或 `example:<原名>` 选择。CLI 默认 debug，推荐 `just p4 run espp4-a --release`。
 
 **`just p4 run` 和 `just p4 flash` 都会烧录设备**（`just p4 run` 烧录后继续监视，`just p4 flash` 不监视；`just p4 probe` 复位但不烧录）。操作设备前先完成下节检查。
 
@@ -110,11 +110,11 @@ just p4 sdio espp4-a timing [--mhz 40 --phase 1 --divider 4]
 
 根工作区自动收录 `firmware/*`（默认成员）、`crates/*` 和 `tools/*`。所有包共享 `Cargo.lock` 和 `target/`，各包显式声明依赖。
 
-换一块 P4 板时，先区分**芯片提供什么、板子接了什么、固件启动什么**。例如 `board.soc.runtime` 只持有两个定时器组，固件调用 `p4_runtime::run*` 才会启动执行器。需要板型分配通道或接线的资源单独交出，例如 `board.graphics` 包含 PPA 和选定的 DMA2D 通道。
+换一块 P4 板时，先区分**芯片提供什么、板子接了什么、固件启动什么**。`Board<M>` 分为 `soc` 与 `devices`，推荐解构为 `let Board { soc, devices } = ...` 后按需移交。例如 `soc.runtime` 只持有两个定时器组，固件调用 `System::run` 或底层 `p4_runtime::run*` 才会启动执行器；需要板型分配通道或接线的资源单独交出，例如 `devices.graphics` 包含 PPA 和选定的 DMA2D 通道。
 
 | 要做的事 | 代码放在哪里 |
 | --- | --- |
-| 读取片上温度、取得与接线无关的资源 | `board-core` 的 `board_core::p4`，不引用具体板型 |
+| 启动 P4 系统、监控 CPU/任务/温度和内存 | [`p4-system`](crates/p4-system/src/system.rs)，不引用具体板型；底层资源和通用指标类型在 `board-core` |
 | 选择屏幕型号、分配引脚、处理共享 SDHOST | `board` 中对应的板型模块 |
 | 实现可复用驱动或平台服务 | `display`、`touch`、`p4-wifi`、`p4-runtime`、`power-management` |
 | 实现与接线无关的协议、数据格式 | `wireless`、`bluetooth`、`coprocessor`、`network`、`settings`，可在主机测试 |
@@ -123,15 +123,16 @@ just p4 sdio espp4-a timing [--mhz 40 --phase 1 --divider 4]
 
 ### 各包职责
 
-- `firmware/espp4-a/`：ESPP4-A 固件包（`firmware-espp4-a`），直接依赖 `p4-runtime` 与 `p4-wifi`，包含默认应用 `beat`（[`src/main.rs`](firmware/espp4-a/src/main.rs)，Cargo target/ELF `espp4-a-beat`）和 `examples/` 下的硬件示例（Cargo target/ELF `espp4-a-<原名>`）。`main.rs` 与 [`src/device.rs`](firmware/espp4-a/src/device.rs) 负责初始化具体板、硬件采样、创建 Embassy 任务和事件队列实例、决定 CPU/堆/PSRAM 预留与 BOOT/应用策略；[`src/radio.rs`](firmware/espp4-a/src/radio.rs) 单任务通过唯一 `p4_wifi::sdio::WirelessHost` 持有 SDHOST，在 UI 首帧后 5 秒内按先打开的 Wi-Fi/蓝牙应用或串口请求决定启动路径（有可解封记忆且未被先选时 5 秒后默认自动重连 Wi-Fi 一次，否则一直等首次点击）；只有经 HCI 确认的兼容组合固件（或显式冷启动 bundle）通过 `mux` 在同一会话上用两个虚拟端口并发运行 Wi-Fi 与 BLE，物理 SDIO 传输逐一串行，其他情况只走单 Wi-Fi 路径，诊断仍独占 SDHOST；当前板普通 Wi-Fi 固件未启用 HCI，不构成实板双无线验证；[`src/wifi.rs`](firmware/espp4-a/src/wifi.rs)、[`src/ble.rs`](firmware/espp4-a/src/ble.rs) 与 [`src/ble_boot.rs`](firmware/espp4-a/src/ble_boot.rs) 实现协议与 BLE bundle 接收/只读诊断，并在裸机 release 由 [`ram-hot.x`](firmware/espp4-a/ram-hot.x) 放置片内 SRAM 热路径（规则见[板级资源](docs/board.md#取用资源)）；示例不使用 Slint、堆或该链接脚本。`esp-bootloader-esp-idf` 仅生成兼容标准启动镜像的应用描述符，不构建或链接 ESP-IDF SDK。
+- `firmware/espp4-a/`：ESPP4-A 固件包（`firmware-espp4-a`），默认应用通过 `p4-system` 使用执行器、调频和监控，独立硬件示例仍可直接使用 `p4-runtime`。包含默认应用 `beat`（[`src/main.rs`](firmware/espp4-a/src/main.rs)，Cargo target/ELF `espp4-a-beat`）和 `examples/` 下的硬件示例（Cargo target/ELF `espp4-a-<原名>`）。`main.rs` 与 [`src/device.rs`](firmware/espp4-a/src/device.rs) 负责初始化具体板、选择监控项、创建 Embassy 任务和事件队列实例、决定 CPU/堆/PSRAM 预留与 BOOT/应用策略；[`src/radio.rs`](firmware/espp4-a/src/radio.rs) 单任务通过唯一 `p4_wifi::sdio::WirelessHost` 持有 SDHOST，在 UI 首帧后 5 秒内按先打开的 Wi-Fi/蓝牙应用或串口请求决定启动路径（有可解封记忆且未被先选时 5 秒后默认自动重连 Wi-Fi 一次，否则一直等首次点击）；只有经 HCI 确认的兼容组合固件（或显式冷启动 bundle）通过 `mux` 在同一会话上用两个虚拟端口并发运行 Wi-Fi 与 BLE，物理 SDIO 传输逐一串行，其他情况只走单 Wi-Fi 路径，诊断仍独占 SDHOST；当前板普通 Wi-Fi 固件未启用 HCI，不构成实板双无线验证；[`src/wifi.rs`](firmware/espp4-a/src/wifi.rs)、[`src/ble.rs`](firmware/espp4-a/src/ble.rs) 与 [`src/ble_boot.rs`](firmware/espp4-a/src/ble_boot.rs) 实现协议与 BLE bundle 接收/只读诊断，并在裸机 release 由 [`ram-hot.x`](firmware/espp4-a/ram-hot.x) 放置片内 SRAM 热路径（规则见[板级资源](docs/board.md#取用资源)）；示例不使用 Slint、堆或该链接脚本。`esp-bootloader-esp-idf` 仅生成兼容标准启动镜像的应用描述符，不构建或链接 ESP-IDF SDK。
 - [`crates/coprocessor/`](crates/coprocessor/src/lib.rs)：独立无堆 `no_std` 控制协议库，定义固定 64 字节帧、异步 `Link` 与单事务 `Client`，支持启动通知、能力协商、状态查询、CRC32 校验和 `BulkLink` 整包传输；不依赖 HAL、执行器、具体板型或无线芯片，不是 AIC ROM/HCI 协议。
 - `firmware/coprocessor/`（包 `firmware-coprocessor`）：纯设备端固件核心库，`Service::handle` 按启动会话处理控制帧，`serve` 处理纯控制请求，`serve_packets` 增加收发队列及异步 `Processor`；不生成镜像、不声明板型，不假设启动代码、无线寄存器或执行器，由 `firmware/espp4-a` 的 `coprocessor` 示例使用。
-- [`crates/demo-ui/`](crates/demo-ui/src/lib.rs)：Slint 节奏应用库（包 `demo-ui`），编译 `.slint`，提供系统概览主页、应用列表、Pulse、Wi-Fi 面板、蓝牙 BLE 面板、节拍逻辑、触控/按键/监控事件消费和主机测试。它继续使用 `slint-backend`，不持有具体板，不初始化硬件、不调度任务，也不注册堆；界面按 480×854 固定布局，不做任意尺寸自适应。将应用库放在 `crates/` 是为了脱离具体板做主机测试并供其他固件/板型复用，板启动、采样、任务/队列和堆策略仍留在各自 `firmware/*`。
+- [`crates/demo-ui/`](crates/demo-ui/src/lib.rs)：Slint 节奏应用库（包 `demo-ui`），编译 `.slint`，提供系统概览主页、应用列表、Pulse、Wi-Fi 面板、蓝牙 BLE 面板、节拍逻辑、触控/按键/监控事件消费和主机测试。它继续使用 `slint-backend`，不持有具体板，不初始化硬件、不调度任务，也不注册堆；界面按 480×854 固定布局，不做任意尺寸自适应。将应用库放在 `crates/` 是为了脱离具体板做主机测试并供其他固件/板型复用，板启动、采样策略、任务/队列和堆策略仍留在各自 `firmware/*`。
 - [`crates/firmware-common/`](crates/firmware-common/src/lib.rs)：仅负责固件启动/诊断、[`firmware_common::psram::Psram`](crates/firmware-common/src/psram.rs) 预留，以及与工具共享的 [`firmware_common::flash_layout`](crates/firmware-common/src/flash_layout.rs)；提供 `firmware_common::monitor_boot`、panic 处理和应用描述符，不选择具体板级 BSP，也不重导出执行器或无线驱动。PSRAM 预留由 `Psram` 统一管理，不是堆；`p4` 工具只消费其 host 部分。
+- [`crates/p4-system/`](crates/p4-system/src/system.rs)：P4 v3.x 启动核的无堆系统入口。`System::init` 返回系统和外设，`System::run` 接管定时器并启动共享时间服务与执行器，默认动态调频，也支持 `PowerPolicy::Fixed`。监控按需采样，不自动创建采样任务。见[系统服务与最小示例](docs/board.md#系统服务与最小示例)。
 - [`crates/power-management/`](crates/power-management/src/lib.rs)：无堆调频库，按启动核负载和各任务的最低主频请求选档，提供可嵌套的总线时钟锁。[P4 适配](crates/power-management/src/p4.rs)负责切换硬件时钟，库不依赖执行器、Slint 或板级 BSP。
-- [`crates/board-core/`](crates/board-core/src/lib.rs)：共享能力接口 `Button`、`Led`、`Console`、`Io` 与 `Header`，以及 [`p4`](crates/board-core/src/p4.rs) 的 `Soc`（`runtime`、`entropy`、`tsens`、`sha`、`flash`）、GPIO 按钮/状态灯、UART 接收和 SDIO Slot1 资源契约 `SdioSlot1`。仅需通用能力的库依赖 `board-core`，不依赖具体板型或外设驱动。
+- [`crates/board-core/`](crates/board-core/src/lib.rs)：定义 `Model`（`Peripherals`、`Soc`、`map`）与 `Board<M>`（`soc`、`devices`），共享能力接口 `Button`、`Led`、`Console`、`Io` 与 `Header`，以及 [`p4`](crates/board-core/src/p4.rs) 的 `Soc`（`runtime`、`entropy`、`tsens`、`sha`、`flash`）、GPIO 按钮/状态灯、UART 接收和 SDIO Slot1 资源契约 `SdioSlot1`。仅需通用能力的库依赖 `board-core`；无屏板型只依赖 `board-core` 即可在本地实现 `Model`，不依赖具体板型或外设驱动。
 - [`crates/settings/`](crates/settings/src/lib.rs)：无堆设置日志库，保存亮度与可选的 AES-256-KW 封装 Wi-Fi PMK，启动只读扫描、双区 CRC 记录与最终提交字由库实现，不依赖 HAL、执行器或具体板型；16 MiB 默认布局的 Flash 常量见 [`firmware_common::flash_layout`](crates/firmware-common/src/flash_layout.rs)。
-- [`crates/board/`](crates/board/src/lib.rs)：定义 `Model`、`Board<M>`、`Display` 和 `Touch` 能力，重导出 `board-core` 的接口与 `p4`。`Model` 以 `Soc` 取代原 `Runtime`、`Entropy`，类型为 [`board_core::p4::Soc`](crates/board-core/src/p4.rs)，`board.soc` 包含 `runtime`、`entropy`、`tsens`、`sha` 和 `flash`；`psram`、`graphics`、`display`、`touch`、`network` 保持独立字段。[`smartarduino`](crates/board/src/smartarduino/mod.rs) 是 SmartArduino ESPP4-A 的具体 BSP，`P4DevKit` 负责引脚和外设所有权；`boot` 封装 GPIO35 低电平有效，`console` 将 GPIO37/38 的 UART0 接到 `esp-log`（UI 启用缓冲后使用 512 B 无堆队列和 TX FIFO 中断续发，RX 仍同步 `try_read`），`psram` 提供独立于显示资源的原始 PSRAM token；`network` 保留 SDHOST 与 Slot 1 GPIO14–19 的分配，GPIO54 留在板型且不主动驱动，并提供 `board_core::p4::SdioSlot1` 契约；显示与触控引脚保持私有。`board` 不依赖 `p4-wifi` 或 `wireless`。换板步骤、API 与 JP2 引脚表见[板级资源](docs/board.md)。
+- [`crates/board/`](crates/board/src/lib.rs)：定义 `Display` 和 `Touch` 能力，重导出 `board-core` 的 `Model`、`Board<M>`、能力接口与 `p4`。`P4DevKit` 的 `Soc` 为 [`board_core::p4::Soc`](crates/board-core/src/p4.rs)，包含 `runtime`、`entropy`、`tsens`、`sha` 和 `flash`；`Board<M>` 分为 `soc` 与 `devices`，`Model` 自身即具体设备结构。[`smartarduino`](crates/board/src/smartarduino/mod.rs) 是 SmartArduino ESPP4-A 的具体 BSP，`P4DevKit` 持有 `boot`、`debug_rx`、`io`、`network`、`psram`、`display`、`touch`、`graphics` 和 `extras`，无 `led`（板上仅有电源 LED），并重导出 `Boot`、`DebugRx`、`WirelessParts` 和 `TouchParts`；`boot` 封装 GPIO35 低电平有效，`debug_rx` 将 GPIO37/38 的 UART0 接到 `esp-log`（UI 启用缓冲后使用 512 B 无堆队列和 TX FIFO 中断续发，RX 仍同步 `try_read`），`psram` 提供独立于显示资源的原始 PSRAM token；`network` 保留 SDHOST 与 Slot 1 GPIO14–19 的分配，GPIO54 留在板型且不主动驱动，并提供 `board_core::p4::SdioSlot1` 契约；显示与触控引脚保持私有。`board` 不依赖 `p4-wifi` 或 `wireless`。换板步骤、API 与 JP2 引脚表见[板级资源](docs/board.md)。
 - [`crates/display/`](crates/display/src/lib.rs)：无堆 RGB565 显示与光栅操作库，不依赖板级 BSP、执行器或 Slint。根模块定义 `Profile`、`Mask` 和 `Accelerator`，`st7102::PORTRAIT_480X854` 是 ST7102 4.96 寸竖屏配置，`p4::{Panel, Display, Ppa}` 提供 ESP32-P4 的 DSI/VDMA 扫描输出与 PPA/DMA2D 光栅加速；`Panel::new` 只通过调用方传入的一次预留回调取得两帧内存。
 - [`crates/slint-backend/`](crates/slint-backend/src/lib.rs)：`no_std` 通用 RGB565 Slint 适配（`platform`、`input`、`scene`、`cache`、`surface`），`p4` 模块仅用于裸机，使用应用传入的 `Panel`、`Graphics` 和工作区提供渲染适配；UI 由应用作为独立 Embassy 任务调度，只有该任务操作 Slint。不依赖具体 BSP、应用或 `firmware-common`，也不注册全局分配器；Slint 仍需应用堆。
 - [`crates/touch/`](crates/touch/src/lib.rs)：无堆触控接口，提供异步 `Controller::read` 和通用 `Report`（`Unchanged`、`Released`、`Single`、`Multiple`）；具体芯片由 BSP 选择，应用不依赖芯片或私有错误，本库不依赖 Slint。
@@ -139,22 +140,19 @@ just p4 sdio espp4-a timing [--mhz 40 --phase 1 --divider 4]
 - [`crates/bluetooth/`](crates/bluetooth/src/lib.rs)：`no_std` 无堆 BLE 中心主机库，基于 Trouble host 0.8 与 `bt-hci` 的 `ExternalController`，负责 HCI 协议与 `wireless::aic8800::hci` mailbox 之间的无堆传输桥接、扫描、限定目标的短连接、GAP 设备名读取及断开流程，并提供 UI 用的 `interactive` 长期会话（24 条结果缓存、重扫、单连接与断开）；不持有 SDIO、具体引脚或执行器，由固件提供已运行的 mailbox 与执行器。默认 UI 的蓝牙 BLE 应用与 [`ble`](firmware/espp4-a/examples/ble.rs) 示例共用它，详见 [无线模块参考](docs/wireless.md#ble-中心设备)；[`ble_virtual`](firmware/espp4-a/examples/ble_virtual.rs) 示例也复用其协议流程，将主机栈放在 P4 并经 UART0 实时转发 H4 到主机 Bumble 内存链路。
 - [`crates/p4-wifi/`](crates/p4-wifi/src/lib.rs)：[`p4_wifi::sdio`](crates/p4-wifi/src/sdio.rs)（含 [`sdio/radio.rs`](crates/p4-wifi/src/sdio/radio.rs)）负责 ESP32-P4 SDIO Slot 1 主机传输与诊断，[`p4_wifi::Wifi`](crates/p4-wifi/src/lib.rs) 和 [`p4_wifi::aic8800::SessionAdapter`](crates/p4-wifi/src/aic8800.rs) 提供 IP 会话适配与异步应用入口。通过 `board_core::p4::SdioSlot1` 接收 SDHOST 和接线，不依赖 `board` 或执行器。
 - `crates/network/`：基于 `smoltcp` 的无堆 IPv4 协议栈，负责 DHCP、ARP、ICMP、DNS、UDP 和 TCP；`Device`/`Session` 是网络芯片到 IP 栈的统一边界，提供按需的 `Resources<TCP, UDP>` 缓冲池，不依赖具体网卡。
-- `crates/p4-runtime/`：单核 Embassy 后端，以 `raw::Executor` 前台轮询任务，使用原子 pending 标记，在仅屏蔽 MIE 的短区复查后执行 `WFI`，累计空闲微秒；不使用 SWI2，也不在中断处理中轮询执行器。管理 `TIMG0`、`TIMG1` 定时资源。由固件直接依赖，不再经 `firmware-common` 重导出；固件入口决定启动哪些任务，BSP 和协议库不依赖执行器。
+- `crates/p4-runtime/`：单核 Embassy 后端，以 `raw::Executor` 前台轮询任务，使用原子 pending 标记，在仅屏蔽 MIE 的短区复查后执行 `WFI`，累计空闲微秒；不使用 SWI2，也不在中断处理中轮询执行器。管理 `TIMG0`、`TIMG1` 定时资源。由 `p4-system` 组合，独立示例也可直接使用；固件入口决定启动哪些任务，BSP 和协议库不依赖执行器。
 - [`tools/p4/`](tools/p4/src/main.rs)：主机端构建、设备更新与无线诊断工具，crate 名为 `p4`，由 `just p4` 直接调用，不是固件依赖；消费 `firmware-common` 的 host 部分，不再依赖 `board`。
 
 `aic8800_boot` 与默认 `beat` 用 `wireless` 建立关联，由 [`p4_wifi::aic8800::SessionAdapter`](crates/p4-wifi/src/aic8800.rs) 将其适配为 `network::Session`，再交给 [`p4_wifi::Wifi`](crates/p4-wifi/src/lib.rs)。`Wifi::run` 通过 `network::run_with` 同时驱动设备和[异步应用](docs/wireless.md#使用-wifirun)。提供以太网帧的其他网络芯片可以复用这一层。两个协议库的生产代码互不依赖。
 
-默认应用 `beat` 的固件入口和 [`firmware/espp4-a/examples/`](firmware/espp4-a/examples/) 的硬件示例都用 `Board::<P4DevKit>::new` 构造 SmartArduino 板，入口只初始化一次芯片；BSP 安装日志、配置 BOOT，其他资源按需使用。
+默认应用 `beat` 的固件入口和 [`firmware/espp4-a/examples/`](firmware/espp4-a/examples/) 的硬件示例都用 `Board::<P4DevKit>::new` 构造 SmartArduino 板，入口只初始化一次芯片；返回的 `soc` 与 `devices` 可按需移交，`devices` 即 `P4DevKit`；BSP 安装日志、配置 BOOT，其他资源按需使用。
 
 ```rust
-use board::{Board, Button, Io, Led, smartarduino::P4DevKit};
+use board::{Board, Io, smartarduino::P4DevKit};
 
-let mut board = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
-if let Some(led) = &mut board.led {
-    led.set(board.boot.is_pressed());
-}
-let pin = board.io.take(0);
-firmware_common::monitor_boot(board.boot)
+let mut devices = Board::<P4DevKit>::new(esp_hal::init(Default::default())).devices;
+let pin = devices.io.take(0);
+firmware_common::monitor_boot(devices.boot)
 ```
 
 `display`、`sdio_probe`、`aic8800_probe`、`aic8800_boot`、`hci_probe`、`ble`、`ble_virtual`、`combo_virtual`、`coprocessor`、`bt_preflight` 和 `bt_rom` 专用于 ESPP4-A，使用原板接线；其他板需提供自己的 `Model` 实现和入口，不能直接复用这些示例。
@@ -165,8 +163,9 @@ firmware_common::monitor_boot(board.boot)
 
 | 示例（源码原名） | Cargo target / ELF | 用途与状态 |
 | --- | --- | --- |
+| [`system`（别名）](firmware/p4-monitor/examples/monitor.rs) | `p4-monitor` | 独立无堆固件，仅用 UART0 TX（GPIO37）输出每秒的 CPU、温度、SRAM 与栈采样；无需 `board`、屏幕、触控、无线或 PSRAM。`just p4 check espp4-a system --release` 可单独构建并检查。 |
 | `async_probe` | `espp4-a-async_probe` | 用独立中断验证共享截止时间的抢先唤醒与取消，再用每秒心跳和 BOOT 按键验证定时器与 GPIO 唤醒。 |
-| `display` | `espp4-a-display` | 4.96 寸 ST7102 配套屏（480×854 RGB565 原生竖屏）的显示硬件验证入口：以 `Psram::new(board.psram, Default::default())` 配置 PSRAM 并先读回预留的两帧缓冲，再显示白边彩条、渐变和棋盘格，并让底部深色轨道内的白块左右移动。仅验证显示，不含 Slint、堆或触摸驱动。 |
+| `display` | `espp4-a-display` | 4.96 寸 ST7102 配套屏（480×854 RGB565 原生竖屏）的显示硬件验证入口：以 `Psram::new(devices.psram, Default::default())` 配置 PSRAM 并先读回预留的两帧缓冲，再显示白边彩条、渐变和棋盘格，并让底部深色轨道内的白块左右移动。仅验证显示，不含 Slint、堆或触摸驱动。 |
 | `sdio_probe` | `espp4-a-sdio_probe` | 只读 SDIO 枚举（Slot 1、1 位 400 kHz，CMD0/5/3/7 + CMD52 F0），不切高速/四位、不加载固件、不驱动 GPIO54。独占共享 SDHOST，不可与 TF 卡驱动同时初始化。 |
 | `aic8800_probe` | `espp4-a-aic8800_probe` | 自动校验 SDIO 链路并读取 F1 状态。看到提示后按 BOOT，才配置易失传输模式并通过 FIFO 查询 ROM 标识。全程不加载无线固件。 |
 | `hci_probe` | `espp4-a-hci_probe` | [实验性蓝牙 HCI 热探测](docs/wireless.md#蓝牙-hci-热探测)，仅探测已运行且空闲的 SDIO 蓝牙组合固件；诊断独占 SDHOST，不进入 `mux`。当前普通 Wi-Fi 固件未启用 HCI，不满足前提；本地检查用 `just p4 check espp4-a hci`。 |
@@ -209,17 +208,17 @@ ESP32-P4 v3.2 实测：普通和 `--survey` 两种联测均通过。设备拒绝
 
 ### 启动异步任务与验证唤醒
 
-`async_probe`、`display`、`aic8800_probe`、`aic8800_boot`、`hci_probe`、`ble`、`ble_virtual`、`combo_virtual`、`coprocessor`、`bt_preflight` 和 `bt_rom` 直接使用 [`p4-runtime`](crates/p4-runtime/src/lib.rs)。默认应用 `beat` 的固件入口也使用该运行时，由 [`firmware/espp4-a/src/device.rs`](firmware/espp4-a/src/device.rs) 调度 UI 与单个 [`radio::task`](firmware/espp4-a/src/radio.rs)；SDHOST 在进入执行器前同步创建、内嵌 Wi-Fi U02C 固件也在启动期校验；`radio::Resources` 预留单一 142336 字节 workspace。UI 首帧后 5 秒内先打开的 Wi-Fi/蓝牙应用（或用 `just p4 ble ... --app ui` 显式请求或串口请求）决定启动路径；有可解封记忆且未被先选时 5 秒后默认自动扫描并重连 Wi-Fi 一次，否则一直等首次点击。经 HCI 确认的兼容组合固件由 `mux` 在同一 SDHOST 上用两个虚拟端口并发运行 Wi-Fi 与 BLE（物理传输逐一串行），其他情况回退单 Wi-Fi 路径；诊断与独立 `ble` 示例仍独占 SDHOST。当前普通 Wi-Fi 固件未启用 HCI；`sdio_probe` 仍同步阻塞运行。以 [`aic8800_probe`](firmware/espp4-a/examples/aic8800_probe.rs) 为例，先完成阻塞式硬件初始化，再把 `board.soc.runtime` 的所有权交给运行时：
+`async_probe`、`display`、`aic8800_probe`、`aic8800_boot`、`hci_probe`、`ble`、`ble_virtual`、`combo_virtual`、`coprocessor`、`bt_preflight` 和 `bt_rom` 直接使用 [`p4-runtime`](crates/p4-runtime/src/lib.rs)。默认应用 `beat` 的固件入口也使用该运行时，由 [`firmware/espp4-a/src/device.rs`](firmware/espp4-a/src/device.rs) 调度 UI 与单个 [`radio::task`](firmware/espp4-a/src/radio.rs)；SDHOST 在进入执行器前同步创建、内嵌 Wi-Fi U02C 固件也在启动期校验；`radio::Resources` 预留单一 142336 字节 workspace。UI 首帧后 5 秒内先打开的 Wi-Fi/蓝牙应用（或用 `just p4 ble ... --app ui` 显式请求或串口请求）决定启动路径；有可解封记忆且未被先选时 5 秒后默认自动扫描并重连 Wi-Fi 一次，否则一直等首次点击。经 HCI 确认的兼容组合固件由 `mux` 在同一 SDHOST 上用两个虚拟端口并发运行 Wi-Fi 与 BLE（物理传输逐一串行），其他情况回退单 Wi-Fi 路径；诊断与独立 `ble` 示例仍独占 SDHOST。当前普通 Wi-Fi 固件未启用 HCI；`sdio_probe` 仍同步阻塞运行。以 [`aic8800_probe`](firmware/espp4-a/examples/aic8800_probe.rs) 为例，先完成阻塞式硬件初始化，再把解构得到的 `soc.runtime` 所有权交给运行时：
 
 ```rust
 use p4_runtime as runtime;
 
-runtime::run(board.soc.runtime, |spawner, timers| {
-    spawner.spawn(probe(host, timers, board.boot).expect("probe already spawned"));
+runtime::run(soc.runtime, |spawner, timers| {
+    spawner.spawn(probe(host, timers, devices.boot).expect("probe already spawned"));
 })
 ```
 
-任务用 `#[embassy_executor::task]` 声明。`run`、`run_with_idle_hook` 和 `run_with_hook` 向 `init` 提供 `Spawner` 与 `Timers`；`init` 返回前只登记任务，返回后前台循环才开始轮询。`board.soc.runtime` 交出 `TIMG0` 与 `TIMG1`。默认 `beat` 在 `runtime::start_time(spawner, timers.timer0)` 启动单个前台定时服务任务，只用一个 `TIMG0` timer0 按 Embassy 集成任务队列的最早截止时间唤醒，`Delay`/`Timer` 共享该时间驱动；`TIMG0` timer1 与 `TIMG1` 未用。默认 `beat` 的 `radio` 任务（Wi-Fi/BLE 共用）也经共享 `Delay` 提供 SDIO 定时；SDIO 驱动接收 `embedded_hal_async::delay::DelayNs` 的延时与超时，示例保留独占定时器。`async_probe` 额外使用 timer1 在自检中产生独立中断，心跳和按键消抖都走共享队列。需要独占定时器的其他示例仍可改用 `timers.into_one_shots()`。
+任务用 `#[embassy_executor::task]` 声明。`run`、`run_with_idle_hook` 和 `run_with_hook` 向 `init` 提供 `Spawner` 与 `Timers`；`init` 返回前只登记任务，返回后前台循环才开始轮询。`soc.runtime` 交出 `TIMG0` 与 `TIMG1`。默认 `beat` 通过 `System::run` 自动启动单个前台定时服务任务，只用一个 `TIMG0` timer0 按 Embassy 集成任务队列的最早截止时间唤醒，`Delay`/`Timer` 共享该时间驱动；`TIMG0` timer1 与 `TIMG1` 未用。默认 `beat` 的 `radio` 任务（Wi-Fi/BLE 共用）也经共享 `Delay` 提供 SDIO 定时；SDIO 驱动接收 `embedded_hal_async::delay::DelayNs` 的延时与超时，示例保留独占定时器。`async_probe` 额外使用 timer1 在自检中产生独立中断，心跳和按键消抖都走共享队列。需要独占定时器的其他示例仍可改用 `timers.into_one_shots()`。
 
 [执行器](crates/p4-runtime/src/executor.rs)在单个启动核上用 Embassy `raw::Executor` 前台轮询任务：唤醒路径只设置原子 pending 标记（不再使用 SWI2），主循环在仅屏蔽 MIE 的短区内复查 pending 后执行 `WFI`（已使能的中断仍可唤醒），避免在休眠前丢失唤醒，并累计 `WFI` 的空闲微秒；中断处理不属于空闲，也不轮询执行器或操作线程本地 UI 状态。任务在主循环中协作运行，勿直接执行阻塞式 SDIO 探测或长计算。
 
@@ -235,7 +234,7 @@ runtime::run(board.soc.runtime, |spawner, timers| {
 - 点击或拖动主页的 `屏幕亮度` 滑块，直接调节屏幕背光（5–100%，默认 60%）。切换到 Pulse 后保持亮度；变化稳定 2 秒后保存，重启恢复上次值，相同值不重复写入。设置存于默认布局中 factory 尾后未分区的 `0xfb0000..0xfc0000`（64 KiB），不写分区表或 NVS；64 字节日志兼容仅亮度（v1）与亮度加 40 字节 AES-256-KW 封装 PMK（v2），不保存 SSID、明文密码或明文 PMK；启动只读扫描，陌生数据时禁写，双区 CRC 加最终提交字，掉电未提交回退上一值。更换布局、整片擦除或对该区其他写入前备份，详见[板级资源](docs/board.md#亮度设置持久化)。
 - 主页右滑或点底部横条进入独立的纵向应用列表；应用列表左滑、点底部横条或按 BOOT 返回主页，点击 `Pulse / 08`、`Wi-Fi` 或 `蓝牙 BLE` 打开应用，返回时回到列表。主页按 BOOT 直接打开 Pulse / 08，返回时回到主页。Wi-Fi 图标带斜线表示未连接，黄色表示正在操作，绿色表示已获得 IPv4 地址；蓝牙 BLE 图标黄色表示操作中/不可用、绿色表示已连接、红色表示失败或失联。
 - 在应用列表点击 `Wi-Fi` 卡片打开面板，上下滑动浏览网络，列表图标表示信号强弱；默认应用启动期同步创建 SDHOST 并校验内嵌 Wi-Fi U02C；UI 首帧后 5 秒内先打开的 Wi-Fi/蓝牙应用（或用 `just p4 ble ... --app ui` 显式请求或串口请求）决定启动路径。经 HCI 确认的兼容组合固件由 `radio::task` 内的 `mux` 以两个虚拟端口并发运行 Wi-Fi 与 BLE（仍共用单一 SDHOST，物理传输逐一串行），否则只走 Wi-Fi 单路径；当前普通 Wi-Fi 固件未启用 HCI，不支持实板双无线。仅支持 2.4 GHz 信道 1–11 被动扫描，最多 24 项按原始 SSID 与安全类型去重并按信号强度排序。选择条目后按该 BSSID 关联：WPA2-PSK/CCMP 用屏幕键盘输入 8–63 个可打印 ASCII 字符，开放网络需二次确认且不记忆；连接后显示 DHCP 地址，可手动断开。
-- 有已记住网络且凭据封装可用、5 秒内未被先选时，自动被动扫描最多 24 个候选，找到可解封的匹配 WPA2 网络才重连一次，失败或未找到不循环；无可用记忆则一直等首次点击。只有最近一次手动 WPA2-PSK 连接成功并取得 DHCP 后才保存一个网络，重输密码成功会覆盖旧记录；失联不循环重连，手动断开保留已记住网络，忘记网络不影响当前连接，逻辑删除追加记录而非物理擦除。凭据保存依赖 `board.soc` 中的 SHA，并通过 P4 ROM 现有 KEY5 读写保护及 `HMAC_UP` 用途（域标记 + 设备 MAC + 原始 SSID 派生 AES-256-KW 包装密钥），不改 eFuse；用途/保护不符或初始化失败时仅支持手动连接且不写凭据。未启用安全启动时无法防恶意固件或回滚。日志不输出 SSID 或密码；动态 SSID 的中文字符可能缺字。面板内 BOOT 为返回（详情先回候选列表，再回应用列表）。默认 `beat` 也嵌入 Wi-Fi U02C 固件，需 `AIC8800_FIRMWARE_DIR`（Nix 环境已提供）；再分发须附 `LICENSE.aic`，见[无线模块参考](docs/wireless.md#固件来源与获取)。
+- 有已记住网络且凭据封装可用、5 秒内未被先选时，自动被动扫描最多 24 个候选，找到可解封的匹配 WPA2 网络才重连一次，失败或未找到不循环；无可用记忆则一直等首次点击。只有最近一次手动 WPA2-PSK 连接成功并取得 DHCP 后才保存一个网络，重输密码成功会覆盖旧记录；失联不循环重连，手动断开保留已记住网络，忘记网络不影响当前连接，逻辑删除追加记录而非物理擦除。凭据保存依赖 `soc.sha`，并通过 P4 ROM 现有 KEY5 读写保护及 `HMAC_UP` 用途（域标记 + 设备 MAC + 原始 SSID 派生 AES-256-KW 包装密钥），不改 eFuse；用途/保护不符或初始化失败时仅支持手动连接且不写凭据。未启用安全启动时无法防恶意固件或回滚。日志不输出 SSID 或密码；动态 SSID 的中文字符可能缺字。面板内 BOOT 为返回（详情先回候选列表，再回应用列表）。默认 `beat` 也嵌入 Wi-Fi U02C 固件，需 `AIC8800_FIRMWARE_DIR`（Nix 环境已提供）；再分发须附 `LICENSE.aic`，见[无线模块参考](docs/wireless.md#固件来源与获取)。
 - 应用列表的 `蓝牙 BLE` 应用打开（未就绪或为空）或点“重新搜索”时发起约 5 秒被动扫描，最多 24 条，按地址+类型去重，优先可连接、再按 RSSI；按完成扫描的索引建立单连接，可手动断开，对端失联后停止并提示重扫。返回或 BOOT 只收起面板，不主动掉线；无配对、绑定、记忆或经典蓝牙，名称来自广播。点击蓝牙在经 HCI 确认的兼容组合固件上会与 Wi-Fi 通过 `mux` 的两个虚拟端口并发共用同一 SDIO（物理传输逐一串行），热态只尝试接管已运行且空闲的兼容 SDIO combo；当前板普通 Wi-Fi 固件未启用 HCI，不支持该路径，若显示“当前固件未启用 BLE”，仍可点 Wi-Fi，其他错误不回退；默认 UI 不下载或内嵌蓝牙补丁，也无实板双无线验证。冷启动需授权 bundle 与已确认基址，命令见[主机工具](#主机工具-tools-p4)及[蓝牙 BLE 应用](docs/wireless.md#默认应用-beat-的蓝牙-ble-应用)（`--release` 须匹配已安装 UI，仅支持 `Scan`、不支持 `--peer`，工具校验镜像后复位、不烧录）；热态也可用 `just p4 ble espp4-a --app ui --release` 显式选 BLE。
 - Pulse 内按 BOOT 切换播放/暂停（同时取消进行中的触摸手势），右上返回来源页面（应用列表或主页）；返回保留播放状态、节拍和编辑，主页与应用列表期间不推进节拍。
 - 点击或横向拖动音序格补格，点击左侧轨道按钮切换静音；静音状态为全局共享，不随预设切换。
@@ -266,7 +265,7 @@ runtime::run(board.soc.runtime, |spawner, timers| {
 
 ## 本地验证
 
-`just check` 一次执行格式检查、裸机构建、发布构建、主机测试和两端 Clippy；主机测试覆盖 `bluetooth`、`board`、`board-core`、`coprocessor`、`display`、`slint-backend`、`demo-ui`、`firmware-common`、`firmware-coprocessor`、`network`、`power-management`、`ram-hot`、`settings`、`touch`、`wireless`、`p4`，`just test` 复用同一列表；Bumble 联测默认跳过，运行方式见[无线参考](docs/wireless.md#ble-中心设备)。单板构建与检查用 `just p4 build <板型> [应用]` 或 `just p4 check <板型> [应用]`，`just p4 check --elf PATH` 检查指定本地镜像。工程级命令如下：
+`just check` 一次执行格式检查、裸机构建、发布构建、主机测试和两端 Clippy；主机测试覆盖 `bluetooth`、`board`、`board-core`、`coprocessor`、`display`、`slint-backend`、`demo-ui`、`firmware-common`、`firmware-coprocessor`、`network`、`p4-system`、`power-management`、`ram-hot`、`settings`、`touch`、`wireless`、`p4`，`just test` 复用同一列表；Bumble 联测默认跳过，运行方式见[无线参考](docs/wireless.md#ble-中心设备)。单板构建与检查用 `just p4 build <板型> [应用]` 或 `just p4 check <板型> [应用]`，`just p4 check --elf PATH` 检查指定本地镜像。工程级命令如下：
 
 ```sh
 just build                # 构建裸机工作区、固件及示例；单板应用用 just p4 build espp4-a [应用]

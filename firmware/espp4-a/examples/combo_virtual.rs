@@ -7,7 +7,10 @@
 mod virtual_link;
 
 use bluetooth::{Address, Event, H4};
-use board::{Board, Model, smartarduino::P4DevKit};
+use board::{
+    Board,
+    smartarduino::{DebugRx, P4DevKit},
+};
 use core::cell::Cell;
 use embassy_futures::join::join;
 use firmware_common::psram::{FutureSlot, Psram};
@@ -30,8 +33,8 @@ struct Buffers {
 
 #[esp_hal::main]
 fn main() -> ! {
-    let board = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
-    let mut psram = Psram::new(board.psram, Default::default());
+    let Board { soc, devices } = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
+    let mut psram = Psram::new(devices.psram, Default::default());
     let buffers = Buffers {
         rx: psram
             .reserve_slot()
@@ -40,10 +43,10 @@ fn main() -> ! {
         workspace: psram.reserve(mux::WORKSPACE_BYTES).expect("mux storage"),
         host: psram.reserve_future().expect("BLE host"),
     };
-    let host = WirelessHost::new(board.network).expect("SDHOST");
-    runtime::run(board.soc.runtime, |spawner, timers| {
+    let host = WirelessHost::new(devices.network).expect("SDHOST");
+    runtime::run(soc.runtime, |spawner, timers| {
         runtime::start_time(spawner, timers.timer0);
-        spawner.spawn(session(host, board.debug_rx, buffers).expect("combo task"));
+        spawner.spawn(session(host, devices.debug_rx, buffers).expect("combo task"));
     })
 }
 
@@ -160,7 +163,7 @@ impl DataTransport for Mixed<'_> {
 }
 
 #[embassy_executor::task]
-async fn session(mut host: WirelessHost, serial: <P4DevKit as Model>::Console, buffers: Buffers) {
+async fn session(mut host: WirelessHost, serial: DebugRx, buffers: Buffers) {
     let device = match host
         .init_aic8800(&mut Delay, Delay, Speed::Standard, |_| {})
         .await

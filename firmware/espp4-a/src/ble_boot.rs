@@ -1,6 +1,6 @@
 //! Shared by the interactive UI and the one-shot BLE diagnostic.
 use board::Console;
-use p4_runtime::time::{Delay, Duration, Timer, with_timeout};
+use p4_system::time::{Delay, Duration, Timer, with_timeout};
 use p4_wifi::sdio::{Aic8800, Channel, RxBuffer, WirelessHost, link::Speed};
 use wireless::{
     aic8800::boot::combo::{BUNDLE_SIZE, Images, Route, SdioConfig},

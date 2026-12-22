@@ -6,7 +6,7 @@
 
 ## 硬件事实与来源
 
-- `board::smartarduino` 为 ESPP4-A 分配 SDMMC Slot 1 接线：D0–D3 为 GPIO14–17，CLK 为 GPIO18，CMD 为 GPIO19。固件可将 `board.network` 交给 `p4_wifi::sdio`，转换成只含 SDHOST 和这六根线的 `board_core::p4::SdioSlot1`；也可交给 `board.extras.sd_card.with_host` 使用 Slot 0。两条路径消耗同一个 SDHOST，只能选其一。
+- `board::smartarduino` 为 ESPP4-A 分配 SDMMC Slot 1 接线：D0–D3 为 GPIO14–17，CLK 为 GPIO18，CMD 为 GPIO19。解构 `Board { soc, devices }` 后，固件可将 `devices.network` 交给 `p4_wifi::sdio`，转换成只含 SDHOST 和这六根线的 `board_core::p4::SdioSlot1`；也可交给 `devices.extras.sd_card.with_host` 使用 Slot 0。两条路径消耗同一个 SDHOST，只能选其一。
 - GPIO54 由板型保留，不交给 SDIO 驱动。复位极性和保持时间未确认，**不要主动驱动**。参考 [D40N 平台复位](https://github.com/OpenSiFli/SiFli-SDK/blob/538c8074d9b43bbb7e823709251beab28a7e9145/customer/peripherals/wifi/aic8800d40-n/platform/hal/plat_port.c#L316-L343)通过电源脚复位整芯片；[板商资料](https://github.com/SmartArduino/ESPP4-A/blob/1513a0f4daa1107b44c1489dde1b1c387af8c7ad/components/p4_wireless/README.md#L206-L214)未给出 GPIO54 的极性和时序。
 - [Doiting ESPP4-A 手册](https://github.com/doit-open-org/chip_specification_sheet/blob/74e7c0e8f8259ad9976b33c9b138ec8cd23f01af/ESP32_P4/ESPP4-A_User_Manual.pdf)第 9 页将引脚 70（GPIO54）标为 AIC `PWR_EN`，69（GPIO53）标为唤醒，71 是模组 `EN`。第 20 页的低有效、至少 1 ms 只针对 `EN`。该手册和[板商 PXA 文档](https://github.com/SmartArduino/pxa-workspace/blob/8b199a4104bdf13474fb96caea39f28bb191d7c0/firmware/boards/espp4-a/README.md#L266)均使用 `AIC8800D40LS-N` 这一名称；`D40LN` 是 SDIO 标识 `c8a1:9085` 在驱动中的名称，不据此推断具体封装或复位时序。[SiFli 的版本选择说明](https://github.com/OpenSiFli/SiFli-SDK/blob/af8bdb4a1c31833103483a8d45b0703dda8e9b97/customer/peripherals/wifi/aic8800d40-n/README.md#L57-L68)也区分 CIS 和芯片子版本，本板子版本字 `0x88190002` 的低字节为 2，对应 U02C。[DevKit v1.1 原理图](https://github.com/SmartArduino/ESPP4-A/blob/1513a0f4daa1107b44c1489dde1b1c387af8c7ad/hardware/ESP32-P4_DevKit_v1.1.pdf)只将 IO54 引到 JP2 第 6 脚，未展示模组内电路。需板商确认本版有效电平、电压域、最短关断时间、上电到 CMD5 的延时及 SDIO 引脚在断电期间的要求。不能把 P4 复位、F1 重启或 FullMAC 管理复位当成 AIC 电源循环。
 - 不写 eFuse。无线 MAC 全零时，`p4_wifi::sdio` 读取 P4 出厂 MAC 并设置本地管理位，协议层在 `MM_ADD_IF` 时将其传给模组。禁止写入 `BLOCK_KEY5`。
@@ -40,7 +40,7 @@ just p4 run espp4-a aic
 
 `just p4 monitor`、`just p4 wifi`、`just p4 net` 和 `just p4 sdio` 的 `reset`/`timing` 都使用与板上应用匹配的 ELF；默认仍会通过 `cargo build --message-format=json-render-diagnostics` 准备该 ELF，已有匹配镜像时可用 `--elf PATH` 跳过构建并省去应用选择器，仍须指定板型。串口自动选择，必要时用 `--port /dev/ttyUSB0` 或设置 `ESPFLASH_PORT=/dev/ttyUSB0`；`--release` 选择发布构建。默认 `beat` 在启动期同步创建 `p4_wifi::sdio::WirelessHost` 并校验内嵌 Wi-Fi U02C，同时预留单一 142336 字节 radio workspace；`radio::task` 在 UI 首帧后 5 秒内按先打开的 Wi-Fi/蓝牙应用或 `just p4 ble ... --app ui`/串口显式请求选择启动路径，有可解封记忆且未被先选时 5 秒后默认自动扫描并重连 Wi-Fi 一次，否则一直等首次点击。无论热接管还是授权 bundle 冷启动，只有通过 HCI 检查才能用 `mux::run` 并发运行 Wi-Fi 与 BLE，物理传输逐一串行。已知普通 Wi-Fi 配置或空闲链路可走单 Wi-Fi；未知配置、探测或传输失败则停止。诊断与独立 `ble` 示例仍独占 SDHOST。当前板普通 Wi-Fi 固件未启用 HCI（实测共存字 `0x02000001` 而非 `0x02000101`），不会进入双端口路径，不构成实板双无线验证；`aic8800_probe` 在启动执行器前创建 `WirelessHost`，`aic8800_boot` 在任务中创建，`sdio_probe` 同步调用 `blocking_probe`。
 
-SDIO 诊断与无线传输位于 `p4_wifi::sdio`，通过 `board_core::p4::SdioSlot1` 接收 `board.network` 提供的资源，不依赖 `board` 或执行器。默认 `beat` 的 `radio` 任务在经 HCI 确认的兼容组合固件上通过 `mux` 为 Wi-Fi（`p4_wifi::Wifi` 与 `p4_wifi::aic8800::SessionAdapter`）和 BLE（`bluetooth`）提供两个虚拟端口，共用单一 `WirelessHost`/SDHOST，物理传输逐一串行；普通 Wi-Fi 固件未启用 HCI，只走 Wi-Fi 单路径。`esp-hal/unstable` 用于访问 SDMMC 等外设接口。
+SDIO 诊断与无线传输位于 `p4_wifi::sdio`，通过 `board_core::p4::SdioSlot1` 接收 `devices.network` 提供的资源，不依赖 `board` 或执行器。默认 `beat` 的 `radio` 任务在经 HCI 确认的兼容组合固件上通过 `mux` 为 Wi-Fi（`p4_wifi::Wifi` 与 `p4_wifi::aic8800::SessionAdapter`）和 BLE（`bluetooth`）提供两个虚拟端口，共用单一 `WirelessHost`/SDHOST，物理传输逐一串行；普通 Wi-Fi 固件未启用 HCI，只走 Wi-Fi 单路径。`esp-hal/unstable` 用于访问 SDMMC 等外设接口。
 
 ### `sdio_probe`：只读枚举
 
@@ -52,7 +52,7 @@ SDIO 诊断与无线传输位于 `p4_wifi::sdio`，通过 `board_core::p4::SdioS
 
 ### `aic8800_probe`：异步配置 Function 1、状态采样与身份查询
 
-`aic8800_probe` 和 `aic8800_boot` 直接使用 [`p4_runtime::run`](../crates/p4-runtime/src/lib.rs)，将 `board.soc.runtime` 交给运行时，并用 `timers.into_one_shots()` 保留两个独占通道做延时和总线超时控制；默认 `beat` 共享运行时 timer0 的 `Delay`。SDIO/AIC8800 驱动按 `embedded_hal_async::delay::DelayNs` 接收延时和超时。先读标准 CCCR 和公共 CIS FUNCE，以 1 位 400 kHz 开始，再按卡能力尝试 4 位 400 kHz 及 10/20 MHz。`aic8800_probe`、`just p4 sdio espp4-a timing --mhz 40` 和 `just p4 net ... --sdio 40` 自检继续测试 40 MHz；`aic8800_boot` 正常启动上限为 20 MHz，显式 F1 恢复固定 1 位 400 kHz。后两者在热启动时若卡保留了高速选择，先清除并回读确认。每档做 3 轮只读校验：F0 CMD53 字节模式按 `max_block` 分段读取 FUNCE 前 4 个数据字节，与 CMD52 结果逐字节比对。元组缺失、过短、子类型错误或 `max_block=0` 时停止；低速卡或无效速率不提频；40 MHz 需支持高速且 EHS 回读成功，首次失败即停止。保留 `F1 ready, block_size=512` 日志。
+`aic8800_probe` 和 `aic8800_boot` 直接使用 [`p4_runtime::run`](../crates/p4-runtime/src/lib.rs)，将 `soc.runtime` 交给运行时，并用 `timers.into_one_shots()` 保留两个独占通道做延时和总线超时控制；默认 `beat` 共享运行时 timer0 的 `Delay`。SDIO/AIC8800 驱动按 `embedded_hal_async::delay::DelayNs` 接收延时和超时。先读标准 CCCR 和公共 CIS FUNCE，以 1 位 400 kHz 开始，再按卡能力尝试 4 位 400 kHz 及 10/20 MHz。`aic8800_probe`、`just p4 sdio espp4-a timing --mhz 40` 和 `just p4 net ... --sdio 40` 自检继续测试 40 MHz；`aic8800_boot` 正常启动上限为 20 MHz，显式 F1 恢复固定 1 位 400 kHz。后两者在热启动时若卡保留了高速选择，先清除并回读确认。每档做 3 轮只读校验：F0 CMD53 字节模式按 `max_block` 分段读取 FUNCE 前 4 个数据字节，与 CMD52 结果逐字节比对。元组缺失、过短、子类型错误或 `max_block=0` 时停止；低速卡或无效速率不提频；40 MHz 需支持高速且 EHS 回读成功，首次失败即停止。保留 `F1 ready, block_size=512` 日志。
 
 P4 复位不保证无线芯片复位。仅在首次 `CMD5(0)` 超时时，驱动用 CMD52 只读核对 D40LN 身份、F1 使能及就绪位和 512 字节块长，全部匹配才恢复已有会话，不假定 OCR 或 RCA。`resumed D40LN via CMD52` 表示成功。`sdio_probe` 流程不变。
 
@@ -293,7 +293,7 @@ just p4 monitor espp4-a --elf target/riscv32imafc-unknown-none-elf/debug/example
 - 选择条目后按该 BSSID 关联，不按同名 SSID 自动切换。WPA2-PSK/CCMP 用屏幕键盘输入 8–63 个可打印 ASCII 字符；开放网络须在详情页再次确认且不记忆。
 - 只有最近一次手动 WPA2-PSK 连接成功且取得 DHCP 地址后才保存一个网络；再次手动连接成功会覆盖旧记录，认证失败或 DHCP 超时不覆盖。连接后显示 DHCP 地址，可手动断开；手动断开保留已记住网络，失联不循环重连，忘记网络只逻辑删除（追加不含 Wi-Fi 的设置记录，不立即物理擦除）且不影响当前连接。日志不输出 SSID 或密码。动态 SSID 中的中文字符可能缺字。Wi-Fi 面板内 BOOT 为返回（详情先回候选列表，再回应用列表）。
 
-凭据存储由 `board.soc.sha` 将 SHA token 交给固件（`Vault` 持有），只使用 P4 ROM 与 KEY5 的现有读写保护，不编程 eFuse：要求 KEY5 用途为 `HMAC_UP` 且读/写保护已设，以域标记 `P4/WPA2/KW/v1/`、设备基础 MAC 和原始 SSID 经 ROM HMAC 派生包装密钥，再用 AES-256-KW 封装 PMK。用途/保护不符或初始化自检失败时禁用凭据存储，只允许手动连接且不写凭据；设置日志也不保存 SSID、明文密码或明文 PMK。分区布局不符、启用 Flash 加密或陌生数据同样禁写。未启用安全启动时，无法防恶意固件或回滚。
+凭据存储由 `soc.sha` 将 SHA token 交给固件（`Vault` 持有），只使用 P4 ROM 与 KEY5 的现有读写保护，不编程 eFuse：要求 KEY5 用途为 `HMAC_UP` 且读/写保护已设，以域标记 `P4/WPA2/KW/v1/`、设备基础 MAC 和原始 SSID 经 ROM HMAC 派生包装密钥，再用 AES-256-KW 封装 PMK。用途/保护不符或初始化自检失败时禁用凭据存储，只允许手动连接且不写凭据；设置日志也不保存 SSID、明文密码或明文 PMK。分区布局不符、启用 Flash 加密或陌生数据同样禁写。未启用安全启动时，无法防恶意固件或回滚。
 
 实板回退验证（P4 v3.2，U02C）：临时在首帧后提交两个扫描请求，识别到 `0x02000001` 后未发 HCI，同次启动的 Wi-Fi 被动扫描找到 9 个网络。恢复正式固件后，另一次启动记录到 `ResponseTimeout` 警告，随后记忆网络自动重连成功（`associated, requesting DHCP` → `DHCP online`）。这两次运行均未验证 BLE 射频或双无线并发。
 

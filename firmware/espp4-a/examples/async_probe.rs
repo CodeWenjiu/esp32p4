@@ -2,7 +2,10 @@
 #![no_std]
 #![no_main]
 
-use board::{Board, Button, Model, smartarduino::P4DevKit};
+use board::{
+    Board, Button,
+    smartarduino::{Boot, P4DevKit},
+};
 use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_futures::select::{Either, select};
 use esp_hal::timer::{OneShotTimer, timg::Timer};
@@ -14,13 +17,13 @@ static IDLE_RETURNS: AtomicU32 = AtomicU32::new(0);
 #[esp_hal::main]
 fn main() -> ! {
     let peripherals = esp_hal::init(Default::default());
-    let parts = Board::<P4DevKit>::new(peripherals);
+    let Board { soc, devices } = Board::<P4DevKit>::new(peripherals);
     runtime::run_with_idle_hook(
-        parts.soc.runtime,
+        soc.runtime,
         |spawner, timers| {
             runtime::start_time(spawner, timers.timer0);
             spawner.spawn(heartbeat(timers.timer1).expect("heartbeat already spawned"));
-            spawner.spawn(monitor_boot(parts.boot).expect("BOOT monitor already spawned"));
+            spawner.spawn(monitor_boot(devices.boot).expect("BOOT monitor already spawned"));
         },
         || {
             IDLE_RETURNS.fetch_add(1, Ordering::Relaxed);
@@ -66,7 +69,7 @@ async fn heartbeat(timer: Timer<'static>) {
 }
 
 #[embassy_executor::task]
-async fn monitor_boot(mut boot: <P4DevKit as Model>::Button) {
+async fn monitor_boot(mut boot: Boot) {
     let mut pressed = boot.is_pressed();
     loop {
         if pressed {

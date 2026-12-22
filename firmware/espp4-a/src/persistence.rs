@@ -12,9 +12,9 @@ use esp_hal::{
     peripherals::FLASH,
 };
 use firmware_common::flash_layout as layout;
-use p4_runtime::time::Timer;
+use p4_system::{Power, time::Timer};
 use p4_wifi::sdio;
-use power_management::p4::Power;
+
 use settings::{Journal, Settings, Step, Storage, WifiProfile};
 
 const _: () = assert!(settings::BYTES == layout::SETTINGS_SIZE);

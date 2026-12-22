@@ -15,8 +15,8 @@ use embassy_sync::{
     signal::Signal,
 };
 use firmware_common::psram::Psram;
+use p4_system::{Power, Speed};
 use p4_wifi::{Wifi, aic8800::SessionAdapter};
-use power_management::{Speed, p4::Power};
 use wireless::aic8800::{
     boot::U02c,
     fullmac::{Error, Radio},

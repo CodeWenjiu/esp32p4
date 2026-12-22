@@ -1,20 +1,18 @@
 //! ESPP4-A startup, task ownership and memory policy.
 use crate::{ble, persistence, radio, wifi};
-use board::p4::DieTemperature;
-use board::{Board, Button, Display, Model, Touch, smartarduino::P4DevKit};
-use demo_ui::{App, Config, Contact, Event, Mailbox, Sample, SystemMemory, TaskLoad};
+use board::{
+    Board, Button, Display, Touch,
+    smartarduino::{Boot, P4DevKit, TouchParts},
+};
+use demo_ui::{App, Config, Contact, Event, Mailbox};
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex, signal::Signal};
 use embedded_alloc::LlffHeap;
 use firmware_common::psram::Psram;
-use p4_runtime::{
-    self as runtime, TaskTime,
+use p4_system::{
+    Monitor, Power, Speed, System, SystemMemory, TaskTime,
     time::{Delay, Timer},
-};
-use power_management::{
-    Activity, Speed,
-    p4::{self as dfs, Power},
 };
 use slint_backend::p4::{self, RASTER_BYTES, Resources};
 use touch::Controller;
@@ -34,22 +32,20 @@ static MONITOR_TIME: TaskTime = TaskTime::new();
 pub(super) static RASTER_OR_TOUCH: Mutex<CriticalSectionRawMutex, ()> = Mutex::new(());
 static STOP_TOUCH: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-type TouchParts = <P4DevKit as Model>::Touch;
-
 pub fn run() -> ! {
-    let config = esp_hal::Config::default().with_cpu_clock(dfs::boot_clocks());
-    let board = Board::<P4DevKit>::new(esp_hal::init(config));
+    let (system, peripherals) = System::init(Default::default());
+    let Board { soc, devices } = Board::<P4DevKit>::new(peripherals);
     // SAFETY: the macro reserves dedicated static SRAM. This is the only entry,
     // before the first allocation; neither PSRAM frame belongs to the heap.
     unsafe {
         embedded_alloc::init!(HEAP, HEAP_BYTES);
     }
-    let mut psram = Psram::new(board.psram, dfs::PSRAM_TIMING);
-    let panel = match board.display.into_panel(|bytes| psram.reserve(bytes)) {
+    let mut psram = Psram::new(devices.psram, p4_system::PSRAM_TIMING);
+    let panel = match devices.display.into_panel(|bytes| psram.reserve(bytes)) {
         Ok(panel) => panel,
         Err(err) => {
             defmt::error!("UI: display failed: {}", defmt::Debug2Format(&err));
-            firmware_common::monitor_boot(board.boot)
+            firmware_common::monitor_boot(devices.boot)
         }
     };
     let (width, height) = panel.size();
@@ -59,67 +55,57 @@ pub fn run() -> ! {
         .or_else(|| psram.reserve(canvas_bytes))
         .or_else(|| psram.reserve(RASTER_BYTES))
         .unwrap_or_default();
-    let wireless =
-        radio::Resources::new(board.network, board.soc.entropy, board.soc.sha, &mut psram);
-    unsafe extern "C" {
-        static L2_RAM_START: u8;
-        static _stack_start_cpu0: u8;
-    }
-    // The linker excludes the L2 cache and ROM reservations from this range.
+    let wireless = radio::Resources::new(devices.network, soc.entropy, soc.sha, &mut psram);
     let memory = SystemMemory {
-        sram_capacity_bytes: (&raw const _stack_start_cpu0) as usize
-            - (&raw const L2_RAM_START) as usize,
-        stack_usage: runtime::stack_usage,
         heap_used_bytes: || HEAP.used(),
         heap_capacity_bytes: HEAP_BYTES,
         psram_capacity_bytes: psram.capacity_bytes(),
         psram_reserved_bytes: psram.reserved_bytes(),
+        ..p4_system::memory()
     };
     defmt::info!(
         "System: CPU {} MHz, heap capacity {} B, PSRAM reserved {} / {} B",
-        dfs::cpu_mhz(),
+        p4_system::cpu_mhz(),
         memory.heap_capacity_bytes,
         memory.psram_reserved_bytes,
         memory.psram_capacity_bytes
     );
-    let sensor = DieTemperature::new(board.soc.tsens).ok();
     board::p4::set_buffered_logging(true);
-    let power = Power::take(runtime::idle_micros).expect("power manager already taken");
-    runtime::run_with_hook(
-        board.soc.runtime,
-        |spawner, timers| {
-            let config = Config {
-                chip: "ESP32-P4",
-                core_id: 0,
-                brightness: persistence::init(board.soc.flash, spawner, power),
-                memory,
-            };
-            let alarm_time = runtime::start_time(spawner, timers.timer0);
-            let resources = Resources {
-                panel,
-                graphics: board.graphics,
-                timer: Delay,
-                workspace,
-            };
-            spawner.spawn(button(board.boot).expect("BOOT task already spawned"));
-            spawner.spawn(
-                radio::task(wireless, board.debug_rx, power).expect("radio task already spawned"),
-            );
-            spawner.spawn(
-                ui(
-                    spawner,
-                    resources,
-                    config,
-                    power,
-                    board.touch,
-                    sensor,
-                    alarm_time,
-                )
+    system.run(soc.runtime, |ctx| {
+        let (spawner, power) = (ctx.spawner, ctx.power);
+        let mut metrics = ctx.monitor([
+            &UI_TIME,
+            &TOUCH_TIME,
+            ctx.alarm_time,
+            &BUTTON_TIME,
+            &MONITOR_TIME,
+            &radio::TIME,
+        ]);
+        if let Err(err) = metrics.enable_temperature(soc.tsens) {
+            defmt::warn!("TSENS unavailable: {}", defmt::Debug2Format(&err));
+        }
+        let config = Config {
+            chip: "ESP32-P4",
+            core_id: 0,
+            brightness: persistence::init(soc.flash, spawner, power),
+            memory,
+        };
+
+        let resources = Resources {
+            panel,
+            graphics: devices.graphics,
+            timer: Delay,
+            workspace,
+        };
+        spawner.spawn(button(devices.boot).expect("BOOT task already spawned"));
+        spawner.spawn(
+            radio::task(wireless, devices.debug_rx, power).expect("radio task already spawned"),
+        );
+        spawner.spawn(
+            ui(spawner, resources, config, power, devices.touch, metrics)
                 .expect("UI task already spawned"),
-            );
-        },
-        |_| power.service(),
-    )
+        );
+    })
 }
 
 #[embassy_executor::task]
@@ -129,12 +115,11 @@ async fn ui(
     config: Config,
     power: &'static Power,
     touch: TouchParts,
-    mut sensor: Option<DieTemperature>,
-    alarm_time: &'static TaskTime,
+    mut metrics: Monitor<6>,
 ) {
     let size = resources.panel.size();
     let mut brightness = config.brightness;
-    let initial = sample(&mut sensor, power.activity(), None);
+    let initial = metrics.snapshot();
     let mut app = App::new(config, initial);
 
     let mut demand = power.request_min_cpu(Speed::MIN);
@@ -153,9 +138,7 @@ async fn ui(
                 // until the first scanout has completed successfully.
                 radio::ready();
                 spawner.spawn(touch_input(touch, size, power).expect("touch task already spawned"));
-                spawner.spawn(
-                    monitor(sensor, alarm_time, power).expect("monitor task already spawned"),
-                );
+                spawner.spawn(monitor(metrics).expect("monitor task already spawned"));
             },
             || EVENTS.ready_to_receive(),
             || RASTER_OR_TOUCH.lock(),
@@ -260,7 +243,7 @@ async fn touch_input(parts: TouchParts, size: (usize, usize), power: &'static Po
 }
 
 #[embassy_executor::task]
-async fn button(mut boot: <P4DevKit as Model>::Button) {
+async fn button(mut boot: Boot) {
     BUTTON_TIME
         .measure(async {
             let mut pressed = boot.is_pressed();
@@ -281,49 +264,13 @@ async fn button(mut boot: <P4DevKit as Model>::Button) {
         .await
 }
 
-fn sample(sensor: &mut Option<DieTemperature>, now: Activity, cpu_percent: Option<u8>) -> Sample {
-    Sample {
-        at_ms: now.now_us / 1000,
-        mhz: dfs::cpu_mhz(),
-        cpu_percent,
-        tasks: None,
-        celsius: sensor.as_mut().and_then(DieTemperature::celsius),
-    }
-}
-
 #[embassy_executor::task]
-async fn monitor(
-    mut sensor: Option<DieTemperature>,
-    alarm_time: &'static TaskTime,
-    power: &'static Power,
-) {
+async fn monitor(mut metrics: Monitor<6>) {
     MONITOR_TIME
         .measure(async {
-            let counters = || {
-                [
-                    UI_TIME.micros(),
-                    TOUCH_TIME.micros(),
-                    alarm_time.micros(),
-                    BUTTON_TIME.micros(),
-                    MONITOR_TIME.micros(),
-                    radio::TIME.micros(),
-                ]
-            };
-            let mut previous = counters();
-            let mut last = power.activity();
             loop {
-                // Anchor to uptime boundaries rather than accumulating render and logging latency.
-                let ms = power.activity().now_us / 1000;
-                Timer::at(runtime::time::Instant::from_millis((ms / 1000 + 1) * 1000)).await;
-                let now = power.activity();
-                let percent = now.busy_since(last);
-                let mut reading = sample(&mut sensor, now, percent);
-                let current = counters();
-                reading.tasks =
-                    TaskLoad::between(previous, current, now.now_us.saturating_sub(last.now_us));
-                previous = current;
-                last = now;
-                if let Some(percent) = percent {
+                let reading = metrics.next_second().await;
+                if let Some(percent) = reading.cpu_percent {
                     defmt::debug!(
                         "Home: CPU {}% at {} MHz, heap {} KiB, die {:?} C, UART drops {}",
                         percent,

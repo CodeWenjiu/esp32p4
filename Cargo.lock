@@ -2539,6 +2539,7 @@ dependencies = [
  "firmware-coprocessor",
  "network",
  "p4-runtime",
+ "p4-system",
  "p4-wifi",
  "pbkdf2",
  "power-management",

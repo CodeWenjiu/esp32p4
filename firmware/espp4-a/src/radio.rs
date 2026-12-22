@@ -1,20 +1,15 @@
 //! One SDHOST owner. Only a verified combo controller enables concurrent clients.
 use crate::{ble, ble_boot, persistence, wifi};
-use board::{
-    Model,
-    p4::{Entropy, SdioSlot1},
-    smartarduino::P4DevKit,
-};
+use board::p4::{DebugRx, Entropy, SdioSlot1};
 use demo_ui::{bluetooth::Notice as Ble, wifi::Notice as Wifi};
 use embassy_futures::select::{Either, select};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 use firmware_common::psram::{FutureSlot, Psram};
-use p4_runtime::{
-    TaskTime,
+use p4_system::{
+    Power, TaskTime,
     time::{Duration, Timer, with_timeout},
 };
 use p4_wifi::sdio::{RadioError, RxBuffer, WirelessHost};
-use power_management::p4::Power;
 use wireless::{
     aic8800::{
         boot::{
@@ -99,11 +94,7 @@ async fn choose(serial: &mut impl board::Console, auto: bool) -> Option<Mode> {
 }
 
 #[embassy_executor::task]
-pub async fn task(
-    resources: Option<Resources>,
-    mut serial: <P4DevKit as Model>::Console,
-    power: &'static Power,
-) {
+pub async fn task(resources: Option<Resources>, mut serial: DebugRx, power: &'static Power) {
     READY.wait().await;
     TIME.measure(async {
         let Some(Resources {

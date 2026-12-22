@@ -3,7 +3,10 @@
 #![no_main]
 
 use bluetooth::{Address, Error, Event, trouble_host::prelude::Uuid};
-use board::{Board, Model, smartarduino::P4DevKit};
+use board::{
+    Board,
+    smartarduino::{DebugRx, P4DevKit},
+};
 #[path = "common/virtual_link.rs"]
 mod virtual_link;
 use firmware_common as _;
@@ -11,15 +14,15 @@ use p4_runtime as runtime;
 
 #[esp_hal::main]
 fn main() -> ! {
-    let board = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
-    runtime::run(board.soc.runtime, |spawner, timers| {
+    let Board { soc, devices } = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
+    runtime::run(soc.runtime, |spawner, timers| {
         runtime::start_time(spawner, timers.timer0);
-        spawner.spawn(session(board.debug_rx).expect("virtual BLE task already spawned"));
+        spawner.spawn(session(devices.debug_rx).expect("virtual BLE task already spawned"));
     })
 }
 
 #[embassy_executor::task]
-async fn session(serial: <P4DevKit as Model>::Console) {
+async fn session(serial: DebugRx) {
     let link = virtual_link::Link::new(serial);
     let target = Address::random([0xcd, 0xab, 0x56, 0x34, 0x12, 0xc2]);
     let mut stage = 0;

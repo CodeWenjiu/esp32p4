@@ -7,9 +7,9 @@ use p4_wifi::sdio;
 #[esp_hal::main]
 fn main() -> ! {
     let peripherals = esp_hal::init(Default::default());
-    let parts = Board::<P4DevKit>::new(peripherals);
+    let devices = Board::<P4DevKit>::new(peripherals).devices;
     defmt::info!("SDIO: probing slot 1 at 400 kHz, 1-bit");
-    match sdio::blocking_probe(parts.network) {
+    match sdio::blocking_probe(devices.network) {
         Ok(card) => {
             defmt::info!(
                 "SDIO: OCR={=u32:#010x} RCA={=u16:#06x} functions={=u8}",
@@ -29,5 +29,5 @@ fn main() -> ! {
         }
         Err(err) => defmt::error!("SDIO: {}", defmt::Debug2Format(&err)),
     }
-    firmware_common::monitor_boot(parts.boot)
+    firmware_common::monitor_boot(devices.boot)
 }

@@ -5,7 +5,11 @@
 use bluetooth::{AddrKind, Address, BdAddr, Event};
 #[path = "../src/ble_boot.rs"]
 mod ble_boot;
-use board::{Board, Model, p4::Entropy, smartarduino::P4DevKit};
+use board::{
+    Board,
+    p4::Entropy,
+    smartarduino::{DebugRx, P4DevKit},
+};
 use firmware_common as _;
 use p4_runtime::{
     self as runtime,
@@ -24,28 +28,23 @@ static RX: ConstStaticCell<RxBuffer> = ConstStaticCell::new(RxBuffer::empty());
 
 #[esp_hal::main]
 fn main() -> ! {
-    let board = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
-    let host = match WirelessHost::new(board.network) {
+    let Board { soc, devices } = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
+    let host = match WirelessHost::new(devices.network) {
         Ok(host) => host,
         Err(err) => {
             defmt::error!("BLE: SDHOST setup: {}", defmt::Debug2Format(&err));
-            firmware_common::monitor_boot(board.boot)
+            firmware_common::monitor_boot(devices.boot)
         }
     };
-    runtime::run(board.soc.runtime, |spawner, timers| {
+    runtime::run(soc.runtime, |spawner, timers| {
         runtime::start_time(spawner, timers.timer0);
-        spawner.spawn(
-            session(host, board.debug_rx, board.soc.entropy).expect("BLE task already spawned"),
-        );
+        spawner
+            .spawn(session(host, devices.debug_rx, soc.entropy).expect("BLE task already spawned"));
     })
 }
 
 #[embassy_executor::task]
-async fn session(
-    mut host: WirelessHost,
-    mut serial: <P4DevKit as Model>::Console,
-    mut entropy: Entropy,
-) {
+async fn session(mut host: WirelessHost, mut serial: DebugRx, mut entropy: Entropy) {
     let Ok(Some((operation, config))) =
         with_timeout(Duration::from_secs(5), ble_boot::request(&mut serial)).await
     else {

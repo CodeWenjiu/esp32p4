@@ -7,6 +7,48 @@ pub mod metrics;
 #[cfg(target_os = "none")]
 pub mod p4;
 
+/// A board model owns just the devices wired on that board. Consumers take
+/// individual capabilities, so adding a device never changes another model.
+///
+/// A pin-only board needs neither a console nor any display or network drivers:
+/// ```
+/// use board_core::{Board, Header, Io, Model};
+///
+/// struct Breakout<P> { io: Header<P, 2> }
+/// struct Timer;
+/// impl<P> Model for Breakout<P> {
+///     type Peripherals = (Timer, [P; 2]);
+///     type Soc = Timer;
+///
+///     fn map((soc, pins): Self::Peripherals) -> Board<Self> {
+///         Board { soc, devices: Self { io: Header::new(pins) } }
+///     }
+/// }
+///
+/// let Board { soc, mut devices } = Board::<Breakout<_>>::new((Timer, [1, 2]));
+/// assert_eq!(devices.io.take(0), Some(1));
+/// assert_eq!(devices.io.take(0), None);
+/// ```
+pub trait Model: Sized {
+    type Peripherals;
+    type Soc;
+
+    fn map(peripherals: Self::Peripherals) -> Board<Self>;
+}
+
+/// Both halves can be destructured and moved independently, without a registry
+/// or a borrow of the whole board surviving device initialization.
+pub struct Board<M: Model> {
+    pub soc: M::Soc,
+    pub devices: M,
+}
+
+impl<M: Model> Board<M> {
+    pub fn new(peripherals: M::Peripherals) -> Self {
+        M::map(peripherals)
+    }
+}
+
 /// Logical levels, before debouncing.
 pub trait Button {
     fn is_pressed(&self) -> bool;

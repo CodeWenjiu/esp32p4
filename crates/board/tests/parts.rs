@@ -110,51 +110,85 @@ struct TestSoc {
     timer: Cell<u32>,
     temperature: Cell<i16>,
 }
-
-struct TestModel<P, const N: usize, Net, D, T> {
-    led: Option<TestLed>,
-    pins: [P; N],
-    network: Net,
-    display: D,
-    touch: T,
-}
-impl<P, const N: usize, Net, D, T> Model for TestModel<P, N, Net, D, T> {
-    type Peripherals = Self;
-    type Button = TestButton;
-    type Indicator = TestLed;
-    type Console = TestConsole;
-    type Io = Header<P, N>;
-    type Network = Net;
-    type Display = D;
-    type Touch = T;
-    type Graphics = ();
-    type Extras = ();
-    type Soc = TestSoc;
-    type Psram = ();
-    fn map(peripherals: Self) -> Board<Self> {
-        Board {
-            boot: TestButton,
-            led: peripherals.led,
-            debug_rx: TestConsole,
-            io: Header::new(peripherals.pins),
-            network: peripherals.network,
-            display: peripherals.display,
-            touch: peripherals.touch,
-            graphics: (),
-            extras: (),
-            soc: TestSoc {
-                timer: Cell::new(0),
-                temperature: Cell::new(24),
-            },
-            psram: (),
+impl TestSoc {
+    fn new() -> Self {
+        Self {
+            timer: Cell::new(0),
+            temperature: Cell::new(24),
         }
     }
 }
 
-type ModelA = TestModel<PinA, 2, NetA, (), ()>;
-type ModelB = TestModel<PinB, 3, NetB, (), ()>;
-type ScreenModelA<'a> = TestModel<PinB, 3, NetB, DisplayA<'a>, TouchA<'a>>;
-type ScreenModelB<'a> = TestModel<PinA, 1, NetA, DisplayB<'a>, TouchB<'a>>;
+/// A minimal board: devices hold only the pins it actually exposes.
+struct Minimal {
+    io: Header<PinA, 1>,
+}
+impl Model for Minimal {
+    type Peripherals = [PinA; 1];
+    type Soc = TestSoc;
+
+    fn map(pins: Self::Peripherals) -> Board<Self> {
+        Board {
+            soc: TestSoc::new(),
+            devices: Self {
+                io: Header::new(pins),
+            },
+        }
+    }
+}
+
+/// A full board with button, optional LED, console, and a board-specific network.
+struct Basic<P, const N: usize, Net> {
+    button: TestButton,
+    led: Option<TestLed>,
+    console: TestConsole,
+    io: Header<P, N>,
+    network: Net,
+}
+impl<P, const N: usize, Net> Model for Basic<P, N, Net> {
+    type Peripherals = ([P; N], Option<TestLed>, Net);
+    type Soc = TestSoc;
+
+    fn map((pins, led, network): Self::Peripherals) -> Board<Self> {
+        Board {
+            soc: TestSoc::new(),
+            devices: Self {
+                button: TestButton,
+                led,
+                console: TestConsole,
+                io: Header::new(pins),
+                network,
+            },
+        }
+    }
+}
+
+struct Screen<M, D, T> {
+    base: M,
+    display: D,
+    touch: T,
+}
+impl<M: Model, D, T> Model for Screen<M, D, T> {
+    type Peripherals = (M::Peripherals, D, T);
+    type Soc = M::Soc;
+
+    fn map((peripherals, display, touch): Self::Peripherals) -> Board<Self> {
+        let Board { soc, devices: base } = Board::<M>::new(peripherals);
+        Board {
+            soc,
+            devices: Self {
+                base,
+                display,
+                touch,
+            },
+        }
+    }
+}
+
+type BasicA = Basic<PinA, 2, NetA>;
+type BasicB = Basic<PinB, 3, NetB>;
+type ScreenA<'a> = Screen<BasicB, DisplayA<'a>, TouchA<'a>>;
+type ScreenB<'a> = Screen<Basic<PinA, 1, NetA>, DisplayB<'a>, TouchB<'a>>;
 
 fn ready<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
@@ -165,31 +199,22 @@ fn ready<F: Future>(future: F) -> F::Output {
     }
 }
 
-fn app<M: Model>(board: &mut Board<M>) {
-    assert!(!board.boot.is_pressed());
-    if let Some(led) = board.led.as_mut() {
+fn app<B: Button, L: Led, C: Console>(button: &B, led: Option<&mut L>, console: &mut C) {
+    assert!(!button.is_pressed());
+    if let Some(led) = led {
         led.set(!led.is_on());
         assert!(led.is_on());
     }
-    assert!(matches!(board.debug_rx.try_read(&mut []), Ok(0)));
+    assert!(matches!(console.try_read(&mut []), Ok(0)));
 }
 
-fn screen_app<M>(
-    mut board: Board<M>,
-    log: &Cell<u8>,
-    expected_panel: &'static str,
-    expected_report: Report,
-) -> (M::Network, M::Io)
+fn screen_app<D, T>(display: D, touch: T, log: &Cell<u8>) -> (D::Panel, Report)
 where
-    M: Model,
-    M::Display: Display,
-    <M::Display as Display>::Panel: PartialEq<&'static str>,
-    M::Touch: Touch,
+    D: Display,
+    T: Touch,
 {
     assert_eq!(log.get(), 0, "construction must not initialize");
-    app(&mut board);
-    let panel = board
-        .display
+    let panel = display
         .into_panel(|_| {
             log.set(log.get() | 4);
             None
@@ -200,113 +225,99 @@ where
         5,
         "panel should initialize and reserve callback before touch"
     );
-    assert!(panel == expected_panel);
-    let mut touch = board.touch.into_controller().expect("touch");
+    let mut touch = touch.into_controller().expect("touch");
     assert_eq!(log.get(), 7);
     let report = ready(touch.read()).expect("report");
-    assert_eq!(report, expected_report);
-    (board.network, board.io)
+    (panel, report)
 }
 
 #[test]
 fn chip_resources_need_no_network_or_screen() {
-    fn take_soc<M: Model<Soc = TestSoc>>(board: Board<M>) -> (TestSoc, M::Io) {
-        (board.soc, board.io)
-    }
-
-    let (soc, mut io) = take_soc(Board::<TestModel<PinA, 1, (), (), ()>>::new(TestModel {
-        led: None,
-        pins: [PinA(3)],
-        network: (),
-        display: (),
-        touch: (),
-    }));
+    let Board { soc, mut devices } = Board::<Minimal>::new([PinA(3)]);
     let timer = soc.timer;
     timer.set(1);
     assert_eq!(soc.temperature.get(), 24);
-    assert_eq!(io.take(0), Some(PinA(3)));
+    assert_eq!(devices.io.take(0), Some(PinA(3)));
+    assert_eq!(devices.io.take(0), None);
     assert_eq!(timer.get(), 1);
 }
 
 #[test]
 fn boards_expose_independent_owned_resources() {
-    let mut a = Board::<ModelA>::new(TestModel {
-        led: Some(TestLed(false)),
-        pins: [PinA(1), PinA(2)],
-        network: NetA(true),
-        display: (),
-        touch: (),
-    });
-    let mut b = Board::<ModelB>::new(TestModel {
-        led: None,
-        pins: [PinB(10), PinB(11), PinB(12)],
-        network: NetB { channel: 7 },
-        display: (),
-        touch: (),
-    });
-    app(&mut a);
-    app(&mut b);
-    let net_a = a.network;
-    let net_b = b.network;
+    let mut a = Board::<BasicA>::new(([PinA(1), PinA(2)], Some(TestLed(false)), NetA(true)));
+    let mut b = Board::<BasicB>::new(([PinB(10), PinB(11), PinB(12)], None, NetB { channel: 7 }));
+    app(
+        &a.devices.button,
+        a.devices.led.as_mut(),
+        &mut a.devices.console,
+    );
+    app(
+        &b.devices.button,
+        b.devices.led.as_mut(),
+        &mut b.devices.console,
+    );
+    let net_a = a.devices.network;
+    let net_b = b.devices.network;
     assert!(net_a.0);
     assert_eq!(net_b.channel, 7);
-    assert!(a.led.as_ref().is_some_and(|led| led.is_on()));
-    assert!(b.led.is_none());
-    assert_eq!(a.io.take(0), Some(PinA(1)));
-    assert_eq!(a.io.take(0), None);
-    assert_eq!(a.io.take(1), Some(PinA(2)));
-    assert_eq!(a.io.take(2), None);
-    assert_eq!(b.io.take(0), Some(PinB(10)));
-    assert_eq!(b.io.take(2), Some(PinB(12)));
-    assert_eq!(b.io.take(2), None);
-    assert_eq!(b.io.take(3), None);
+    assert!(a.devices.led.as_ref().is_some_and(|led| led.is_on()));
+    assert!(b.devices.led.is_none());
+    assert_eq!(a.devices.io.take(0), Some(PinA(1)));
+    assert_eq!(a.devices.io.take(0), None);
+    assert_eq!(a.devices.io.take(1), Some(PinA(2)));
+    assert_eq!(a.devices.io.take(2), None);
+    assert_eq!(b.devices.io.take(0), Some(PinB(10)));
+    assert_eq!(b.devices.io.take(2), Some(PinB(12)));
+    assert_eq!(b.devices.io.take(2), None);
+    assert_eq!(b.devices.io.take(3), None);
 }
 
 #[test]
 fn generic_app_handles_both_display_and_touch_combinations() {
     let log = Cell::new(0);
-    let (net, mut io) = screen_app(
-        Board::<ScreenModelA<'_>>::new(TestModel {
-            led: Some(TestLed(false)),
-            pins: [PinB(10), PinB(11), PinB(12)],
-            network: NetB { channel: 7 },
-            display: DisplayA {
-                label: "panel-a",
-                log: &log,
-            },
-            touch: TouchA { log: &log },
-        }),
-        &log,
-        "panel-a",
+    let board = Board::<ScreenA<'_>>::new((
+        (
+            [PinB(10), PinB(11), PinB(12)],
+            Some(TestLed(false)),
+            NetB { channel: 7 },
+        ),
+        DisplayA {
+            label: "panel-a",
+            log: &log,
+        },
+        TouchA { log: &log },
+    ));
+    let (panel, report) = screen_app(board.devices.display, board.devices.touch, &log);
+    let mut devices = board.devices.base;
+    assert_eq!(panel, "panel-a");
+    assert_eq!(
+        report,
         Report::Single {
             id: 1,
             x: 10,
             y: 20,
-        },
+        }
     );
-    assert_eq!(net.channel, 7);
-    assert_eq!(io.take(0), Some(PinB(10)));
-    assert_eq!(io.take(1), Some(PinB(11)));
-    assert_eq!(io.take(2), Some(PinB(12)));
-    assert_eq!(io.take(3), None);
+    assert_eq!(devices.network.channel, 7);
+    assert_eq!(devices.io.take(0), Some(PinB(10)));
+    assert_eq!(devices.io.take(1), Some(PinB(11)));
+    assert_eq!(devices.io.take(2), Some(PinB(12)));
+    assert_eq!(devices.io.take(3), None);
 
     let log = Cell::new(0);
-    let (net, mut io) = screen_app(
-        Board::<ScreenModelB<'_>>::new(TestModel {
-            led: None,
-            pins: [PinA(5)],
-            network: NetA(true),
-            display: DisplayB {
-                label: "panel-b",
-                log: &log,
-            },
-            touch: TouchB { log: &log },
-        }),
-        &log,
-        "panel-b",
-        Report::Released,
-    );
-    assert!(net.0);
-    assert_eq!(io.take(0), Some(PinA(5)));
-    assert_eq!(io.take(1), None);
+    let board = Board::<ScreenB<'_>>::new((
+        ([PinA(5)], None, NetA(true)),
+        DisplayB {
+            label: "panel-b",
+            log: &log,
+        },
+        TouchB { log: &log },
+    ));
+    let (panel, report) = screen_app(board.devices.display, board.devices.touch, &log);
+    let mut devices = board.devices.base;
+    assert_eq!(panel, "panel-b");
+    assert_eq!(report, Report::Released);
+    assert!(devices.network.0);
+    assert_eq!(devices.io.take(0), Some(PinA(5)));
+    assert_eq!(devices.io.take(1), None);
 }

@@ -91,9 +91,8 @@ embassy-sync = "0.9"
 embedded-alloc = { version = "0.7", default-features = false, features = ["llff"] }
 esp-hal = { workspace = true, features = ["defmt", "unstable"] }
 firmware-common.workspace = true
-p4-runtime.workspace = true
+p4-system.workspace = true
 p4-wifi.workspace = true
-power-management.workspace = true
 settings.workspace = true
 slint-backend.workspace = true
 touch.workspace = true
@@ -108,4 +107,6 @@ zeroize = { version = "1.8", default-features = false }
 coprocessor.workspace = true
 display.workspace = true
 firmware-coprocessor = { path = "../coprocessor" }
+p4-runtime.workspace = true
+power-management.workspace = true
 static_cell = "2"

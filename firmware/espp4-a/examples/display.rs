@@ -10,14 +10,14 @@ use p4_runtime as runtime;
 
 #[esp_hal::main]
 fn main() -> ! {
-    let parts = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
+    let Board { soc, devices } = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
     defmt::info!("LCD: starting PSRAM and DSI");
-    let mut psram = Psram::new(parts.psram, Default::default());
-    let mut panel = match parts.display.into_panel(|bytes| psram.reserve(bytes)) {
+    let mut psram = Psram::new(devices.psram, Default::default());
+    let mut panel = match devices.display.into_panel(|bytes| psram.reserve(bytes)) {
         Ok(panel) => panel,
         Err(err) => {
             defmt::error!("LCD: setup failed: {}", defmt::Debug2Format(&err));
-            firmware_common::monitor_boot(parts.boot)
+            firmware_common::monitor_boot(devices.boot)
         }
     };
     defmt::info!(
@@ -27,7 +27,7 @@ fn main() -> ! {
     let start = Instant::now();
     if let Err(err) = panel.test_memory() {
         defmt::error!("LCD: memory test failed: {}", defmt::Debug2Format(&err));
-        firmware_common::monitor_boot(parts.boot)
+        firmware_common::monitor_boot(devices.boot)
     }
     defmt::info!(
         "LCD: PSRAM readback OK in {=u64} ms",
@@ -36,12 +36,12 @@ fn main() -> ! {
     let (width, height) = panel.size();
     if width <= 2 * MARGIN + CURSOR || height < 2 * MARGIN + CURSOR {
         defmt::error!("LCD: panel too small for cursor test");
-        firmware_common::monitor_boot(parts.boot)
+        firmware_common::monitor_boot(devices.boot)
     }
     for pixels in panel.frames_mut() {
         pattern(pixels, width, height);
     }
-    runtime::run(parts.soc.runtime, |spawner, timers| {
+    runtime::run(soc.runtime, |spawner, timers| {
         spawner.spawn(show(panel, timers).expect("display task already spawned"));
     })
 }

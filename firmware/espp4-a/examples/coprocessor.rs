@@ -2,7 +2,10 @@
 #![no_std]
 #![no_main]
 
-use board::{Board, Console, Model, smartarduino::P4DevKit};
+use board::{
+    Board, Console,
+    smartarduino::{DebugRx, P4DevKit},
+};
 use coprocessor::packet::{BulkLink, MTU, SURVEY_PORT, SURVEY_REQUEST};
 use esp_hal::time::Instant;
 use firmware_common as _;
@@ -17,16 +20,16 @@ use wireless::aic8800::fullmac::Radio;
 
 #[esp_hal::main]
 fn main() -> ! {
-    let board = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
+    let Board { soc, devices } = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
     // Only reset the local peripheral here. Do not select Slot 1 until requested.
-    let host = WirelessHost::new(board.network).expect("SDHOST");
-    runtime::run(board.soc.runtime, |spawner, timers| {
+    let host = WirelessHost::new(devices.network).expect("SDHOST");
+    runtime::run(soc.runtime, |spawner, timers| {
         runtime::start_time(spawner, timers.timer0);
-        spawner.spawn(session(board.debug_rx, host).expect("coprocessor task already spawned"));
+        spawner.spawn(session(devices.debug_rx, host).expect("coprocessor task already spawned"));
     })
 }
 
-struct Uart(<P4DevKit as Model>::Console);
+struct Uart(DebugRx);
 
 impl Uart {
     async fn read(&mut self, mut remaining: &mut [u8], body: bool) -> Result<(), &'static str> {
@@ -131,7 +134,7 @@ async fn survey(host: &mut WirelessHost) -> Result<[u16; 11], u8> {
 }
 
 #[embassy_executor::task]
-async fn session(serial: <P4DevKit as Model>::Console, host: WirelessHost) {
+async fn session(serial: DebugRx, host: WirelessHost) {
     static STORAGE: ConstStaticCell<Buffers> = ConstStaticCell::new(Buffers::new());
     let uptime_ms = || Instant::now().duration_since_epoch().as_millis();
     if let Err(error) = serve_packets(

@@ -2,9 +2,10 @@
 mod console;
 mod onboard;
 
+pub use crate::p4::{DebugRx, GpioButton as Boot};
 use crate::{
     Board, Header, Model,
-    p4::{DebugRx, Entropy, GpioButton, GpioLed, RuntimeParts, SdioPins, SdioSlot1, Soc},
+    p4::{SdioPins, SdioSlot1, Soc},
 };
 pub use console::dropped_frames as dropped_log_frames;
 use display::{p4::Graphics, st7102::PORTRAIT_480X854};
@@ -12,45 +13,33 @@ use esp_hal::{
     gpio::{AnyPin, Input, InputConfig, Level, Pull},
     peripherals::{GPIO54, PSRAM, Peripherals, SDHOST},
 };
-pub use onboard::{Audio, Camera, Extras, SdCardPins};
-use onboard::{DsiDisplay, St7123Touch};
+pub use onboard::{Audio, Camera, DsiDisplay, Extras, SdCardPins, St7123Touch as TouchParts};
 
-pub struct P4DevKit;
+/// LED1 is wired to the 3.3 V rail, not a controllable GPIO.
+pub struct P4DevKit {
+    pub boot: Boot,
+    pub debug_rx: DebugRx,
+    pub io: Header<AnyPin<'static>, 12>,
+    pub network: WirelessParts,
+    pub psram: PSRAM<'static>,
+    pub display: DsiDisplay,
+    pub touch: TouchParts,
+    pub graphics: Graphics,
+    pub extras: Extras,
+}
 
 impl Model for P4DevKit {
     type Peripherals = Peripherals;
     type Soc = Soc;
-    type Button = GpioButton;
-    type Indicator = GpioLed;
-    type Console = DebugRx;
-    type Io = Header<AnyPin<'static>, 12>;
-    type Network = WirelessParts;
-    type Psram = PSRAM<'static>;
-    type Display = DsiDisplay;
-    type Touch = St7123Touch;
-    type Graphics = Graphics;
-
-    type Extras = Extras;
 
     /// Only UART-DEBUG and BOOT are configured here. All other tokens stay idle.
     fn map(p: Peripherals) -> Board<Self> {
         let debug_rx = console::init(p.UART0, p.GPIO37, p.GPIO38);
         let boot = Input::new(p.GPIO35, InputConfig::default().with_pull(Pull::Up));
-        Board {
-            boot: GpioButton::new(boot, Level::Low),
-            // LED1 is wired to the 3.3 V rail.
-            led: None,
+        let soc = board_core::take_p4_soc!(p);
+        let devices = Self {
+            boot: Boot::new(boot, Level::Low),
             debug_rx,
-            soc: Soc {
-                runtime: RuntimeParts {
-                    timg0: p.TIMG0,
-                    timg1: p.TIMG1,
-                },
-                entropy: Entropy::new(p.RNG, p.ADC1),
-                tsens: p.TSENS,
-                flash: p.FLASH,
-                sha: p.SHA,
-            },
             // Logical order is part of the BSP API. See docs/board.md for JP2 positions.
             io: Header::new([
                 p.GPIO0.into(),
@@ -94,7 +83,7 @@ impl Model for P4DevKit {
                 foreground: p.DMA2D_TX_CH1,
                 rx: p.DMA2D_RX_CH0,
             },
-            touch: St7123Touch {
+            touch: TouchParts {
                 i2c: p.I2C1,
                 sda: p.GPIO49,
                 scl: p.GPIO48,
@@ -132,7 +121,8 @@ impl Model for P4DevKit {
                 },
                 usb_hs: p.USB_HS,
             },
-        }
+        };
+        Board { soc, devices }
     }
 }
 

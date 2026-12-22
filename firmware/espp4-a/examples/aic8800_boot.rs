@@ -9,7 +9,11 @@ mod ipv4;
 #[path = "aic8800_boot/session.rs"]
 mod session;
 
-use board::{Board, Button, Console, Model, p4::Entropy, smartarduino::P4DevKit};
+use board::{
+    Board, Button, Console,
+    p4::Entropy,
+    smartarduino::{Boot, DebugRx, P4DevKit, WirelessParts},
+};
 use esp_hal::sdmmc::{Config, DelayPhase, SlotConfig};
 use firmware_common as _;
 use p4_runtime as runtime;
@@ -22,7 +26,7 @@ use wireless::{aic8800::boot::U02c, provision};
 static RX: ConstStaticCell<RxBuffer> = ConstStaticCell::new(RxBuffer::empty());
 
 struct Provisioning {
-    rx: <P4DevKit as Model>::Console,
+    rx: DebugRx,
     entropy: Entropy,
 }
 
@@ -96,15 +100,16 @@ async fn read_frame(
 
 #[esp_hal::main]
 fn main() -> ! {
-    let parts = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
+    let Board { soc, devices } = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
     let images = wireless::include_u02c!().expect("invalid U02C firmware");
     let input = Provisioning {
-        rx: parts.debug_rx,
-        entropy: parts.soc.entropy,
+        rx: devices.debug_rx,
+        entropy: soc.entropy,
     };
-    runtime::run(parts.soc.runtime, |spawner, timers| {
+    runtime::run(soc.runtime, |spawner, timers| {
         spawner.spawn(
-            boot(parts.network, timers, images, parts.boot, input).expect("boot already spawned"),
+            boot(devices.network, timers, images, devices.boot, input)
+                .expect("boot already spawned"),
         );
     })
 }
@@ -147,10 +152,10 @@ async fn recover_sdio(mut host: WirelessHost, mut delay: OneShot, timeout: OneSh
 
 #[embassy_executor::task]
 async fn boot(
-    network: <P4DevKit as Model>::Network,
+    network: WirelessParts,
     timers: Timers,
     images: U02c<'static>,
-    mut button: <P4DevKit as Model>::Button,
+    mut button: Boot,
     mut input: Provisioning,
 ) {
     let (mut delay, timeout) = timers.into_one_shots();

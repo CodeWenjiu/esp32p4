@@ -2,7 +2,10 @@
 #![no_std]
 #![no_main]
 
-use board::{Board, Button, Model, smartarduino::P4DevKit};
+use board::{
+    Board, Button,
+    smartarduino::{Boot, P4DevKit},
+};
 use p4_runtime as runtime;
 use p4_wifi::sdio::{RxBuffer, WirelessHost, link::Speed};
 use static_cell::ConstStaticCell;
@@ -11,25 +14,21 @@ static RX: ConstStaticCell<RxBuffer> = ConstStaticCell::new(RxBuffer::empty());
 
 #[esp_hal::main]
 fn main() -> ! {
-    let parts = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
-    let host = match WirelessHost::new(parts.network) {
+    let Board { soc, devices } = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
+    let host = match WirelessHost::new(devices.network) {
         Ok(host) => host,
         Err(err) => {
             defmt::error!("HCI: SDHOST setup: {}", defmt::Debug2Format(&err));
-            firmware_common::monitor_boot(parts.boot)
+            firmware_common::monitor_boot(devices.boot)
         }
     };
-    runtime::run(parts.soc.runtime, |spawner, timers| {
-        spawner.spawn(probe(host, timers, parts.boot).expect("probe already spawned"));
+    runtime::run(soc.runtime, |spawner, timers| {
+        spawner.spawn(probe(host, timers, devices.boot).expect("probe already spawned"));
     })
 }
 
 #[embassy_executor::task]
-async fn probe(
-    mut host: WirelessHost,
-    timers: runtime::Timers,
-    mut button: <P4DevKit as Model>::Button,
-) {
+async fn probe(mut host: WirelessHost, timers: runtime::Timers, mut button: Boot) {
     defmt::info!(
         "HCI: press BOOT only with an idle SDIO BT combo image already running; no firmware upload"
     );

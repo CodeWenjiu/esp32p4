@@ -1,12 +1,12 @@
 //! Sequenced UART H4 link to the Bumble peer. No SDIO access here.
 use bluetooth::{H4, TransportError};
-use board::{Console, Model, smartarduino::P4DevKit};
+use board::{Console, smartarduino::DebugRx};
 use core::cell::{Cell, RefCell};
 use p4_runtime::time::Timer;
 use wireless::provision::virtual_hci::{Direction::*, HEADER, MAX};
 
 struct Reader {
-    serial: <P4DevKit as Model>::Console,
+    serial: DebugRx,
     buf: [u8; MAX],
     used: usize,
     sequence: u16,
@@ -67,7 +67,7 @@ impl H4 for Link {
 }
 
 impl Link {
-    pub fn new(serial: <P4DevKit as Model>::Console) -> Self {
+    pub fn new(serial: DebugRx) -> Self {
         Self {
             rx: RefCell::new(Reader {
                 serial,
