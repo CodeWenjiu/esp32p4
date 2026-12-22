@@ -32,6 +32,23 @@ pub struct Soc {
     pub sha: SHA<'static>,
 }
 
+/// Move only the `Soc` tokens so the caller can still map the remaining HAL peripherals.
+#[macro_export]
+macro_rules! take_p4_soc {
+    ($p:ident) => {
+        $crate::p4::Soc {
+            runtime: $crate::p4::RuntimeParts {
+                timg0: $p.TIMG0,
+                timg1: $p.TIMG1,
+            },
+            entropy: $crate::p4::Entropy::new($p.RNG, $p.ADC1),
+            tsens: $p.TSENS,
+            flash: $p.FLASH,
+            sha: $p.SHA,
+        }
+    };
+}
+
 pub struct DieTemperature(TemperatureSensor<'static>);
 
 impl DieTemperature {

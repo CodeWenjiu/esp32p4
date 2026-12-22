@@ -1,34 +1,10 @@
 //! Ordered mailbox between foreground tasks. Only the consumer calls Slint.
+use crate::Sample;
 use embassy_sync::{blocking_mutex::raw::RawMutex, channel::Channel};
 use slint::ComponentHandle;
 use touch::Report;
 
 pub type Mailbox<M> = Channel<M, Event, 16>;
-
-/// Poll time per thousand wall-clock units, in UI, touch, alarm, button, monitor, Wi-Fi order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TaskLoad(pub(super) [u16; 6]);
-
-impl TaskLoad {
-    pub fn between(previous: [u32; 6], current: [u32; 6], elapsed_us: u64) -> Option<Self> {
-        if elapsed_us == 0 || elapsed_us > u64::from(u32::MAX) {
-            return None;
-        }
-        Some(Self(core::array::from_fn(|i| {
-            let us = u64::from(current[i].wrapping_sub(previous[i])).min(elapsed_us);
-            ((us * 1000 + elapsed_us / 2) / elapsed_us) as u16
-        })))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Sample {
-    pub at_ms: u64,
-    pub mhz: u32,
-    pub cpu_percent: Option<u8>,
-    pub tasks: Option<TaskLoad>,
-    pub celsius: Option<f32>,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {

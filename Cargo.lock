@@ -1488,6 +1488,7 @@ dependencies = [
 name = "demo-ui"
 version = "0.1.0"
 dependencies = [
+ "board-core",
  "display",
  "embassy-sync 0.9.0",
  "slint",
@@ -2548,6 +2549,19 @@ dependencies = [
  "touch",
  "wireless",
  "zeroize",
+]
+
+[[package]]
+name = "firmware-p4-monitor"
+version = "0.1.0"
+dependencies = [
+ "defmt 1.2.0",
+ "embassy-executor",
+ "esp-hal",
+ "esp-log",
+ "firmware-common",
+ "p4-system",
+ "static_cell",
 ]
 
 [[package]]
@@ -4865,6 +4879,17 @@ dependencies = [
  "esp-hal",
  "riscv",
  "static_cell",
+]
+
+[[package]]
+name = "p4-system"
+version = "0.1.0"
+dependencies = [
+ "board-core",
+ "embassy-executor",
+ "esp-hal",
+ "p4-runtime",
+ "power-management",
 ]
 
 [[package]]

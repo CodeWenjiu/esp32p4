@@ -8,7 +8,7 @@ pub mod p4;
 #[cfg(any(target_os = "none", test))]
 mod plan;
 
-pub use manager::{BusLock, CpuRequest, Driver, PowerManager};
+pub use manager::{BusLock, CpuRequest, Driver, PowerManager, PowerPolicy};
 
 /// One of 32 operating points, in units of 10 MHz.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

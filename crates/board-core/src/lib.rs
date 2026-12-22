@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod metrics;
+
 #[cfg(target_os = "none")]
 pub mod p4;
 

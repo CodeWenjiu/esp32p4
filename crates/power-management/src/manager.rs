@@ -8,6 +8,14 @@ pub trait Driver {
     fn apply(&mut self, target: Speed);
 }
 
+/// Fixed clocks ignore load and minimum requests, including requests above the fixed rate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PowerPolicy {
+    #[default]
+    Dynamic,
+    Fixed(Speed),
+}
+
 /// Share by reference between tasks on one foreground executor only. The
 /// shared handle is not `Send` or `Sync`; no borrow spans a yield.
 pub struct PowerManager<D> {
@@ -18,6 +26,7 @@ const SPEED_COUNT: usize = (Speed::MAX.0 - Speed::MIN.0 + 1) as usize;
 
 struct State<D> {
     driver: D,
+    policy: PowerPolicy,
     governor: Governor,
     requests: [u16; SPEED_COUNT],
     floor: Speed,
@@ -26,9 +35,22 @@ struct State<D> {
 
 impl<D: Driver> PowerManager<D> {
     pub fn new(driver: D) -> Self {
+        Self::with_policy(driver, PowerPolicy::default())
+    }
+
+    /// Set a fixed rate before giving out handles or starting bus transactions.
+    pub fn with_policy(mut driver: D, policy: PowerPolicy) -> Self {
+        let mut governor = Governor::new(driver.activity());
+        if let PowerPolicy::Fixed(speed) = policy
+            && speed != governor.speed
+        {
+            driver.apply(speed);
+            governor.speed = speed;
+        }
         Self {
             state: RefCell::new(State {
-                governor: Governor::new(driver.activity()),
+                governor,
+                policy,
                 driver,
                 requests: [0; SPEED_COUNT],
                 floor: Speed::MIN,
@@ -50,7 +72,7 @@ impl<D: Driver> PowerManager<D> {
         }
     }
 
-    /// Raise the clock synchronously unless a bus lock is active. In that case
+    /// With dynamic clocks, raise synchronously unless a bus lock is active. In that case
     /// the request is pending until the last lock drops (see [`CpuRequest::is_satisfied`]).
     pub fn request_min_cpu(&self, floor: Speed) -> CpuRequest<'_, D> {
         let mut request = CpuRequest {
@@ -78,7 +100,9 @@ impl<D: Driver> PowerManager<D> {
 
 impl<D: Driver> State<D> {
     fn update(&mut self) {
-        if let Some(speed) = self.governor.update(self.driver.activity(), self.floor) {
+        if self.policy == PowerPolicy::Dynamic
+            && let Some(speed) = self.governor.update(self.driver.activity(), self.floor)
+        {
             self.driver.apply(speed);
         }
     }

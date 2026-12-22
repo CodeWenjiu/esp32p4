@@ -12,28 +12,18 @@ mod home;
 mod input;
 pub mod wifi;
 
+pub use board_core::metrics::SystemMemory;
 use embassy_sync::blocking_mutex::raw::RawMutex;
-pub use events::{Contact, Event, Mailbox, Sample, TaskLoad};
+pub use events::{Contact, Event, Mailbox};
 use slint::{ComponentHandle, Model, VecModel};
 use slint_backend::{Slide, Ui, Update};
 
-slint::include_modules!();
+/// Poll time per thousand wall-clock units, in UI, touch, alarm, button, monitor, Wi-Fi order.
+pub type TaskLoad = board_core::metrics::TaskLoad<6>;
+/// System telemetry sample using the UI's six task loads.
+pub type Sample = board_core::metrics::Sample<6>;
 
-/// System-wide memory values supplied by the firmware that owns allocation.
-#[derive(Clone, Copy)]
-pub struct SystemMemory {
-    /// Linker-visible SRAM, excluding cache and ROM reservations.
-    pub sram_capacity_bytes: usize,
-    /// Sampled stack usage and reservation, in bytes. The stack grows down.
-    pub stack_usage: fn() -> (usize, usize),
-    /// Current usage of the global application heap, including all its clients.
-    pub heap_used_bytes: fn() -> usize,
-    pub heap_capacity_bytes: usize,
-    /// Physical capacity, including space the HAL has already claimed.
-    pub psram_capacity_bytes: usize,
-    /// Final boot reservations across all clients, not a dynamic allocation count.
-    pub psram_reserved_bytes: usize,
-}
+slint::include_modules!();
 
 /// Board-provided information for the System page.
 pub struct Config {

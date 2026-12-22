@@ -329,3 +329,52 @@ fn lock_blocks_service_and_withdrawn_request_is_not_backfilled() {
     assert_eq!(fake.applied.get(), speed(340));
     assert_eq!(fake.applies.get(), applies);
 }
+
+#[test]
+fn fixed_policy_applies_once_unless_already_booting() {
+    let boot = Fixture::new();
+    let _manager = PowerManager::with_policy(&boot, PowerPolicy::Fixed(Speed::BOOT));
+    assert_eq!(boot.applied.get(), Speed::BOOT);
+    assert_eq!(boot.applies.get(), 0);
+
+    let fake = Fixture::new();
+    let _manager = PowerManager::with_policy(&fake, PowerPolicy::Fixed(speed(300)));
+    assert_eq!(fake.applied.get(), speed(300));
+    assert_eq!(fake.applies.get(), 1);
+}
+
+#[test]
+fn fixed_policy_ignores_service_requests_and_lock_release() {
+    let fake = Fixture::new();
+    let manager = PowerManager::with_policy(&fake, PowerPolicy::Fixed(speed(300)));
+    assert_eq!(fake.applies.get(), 1);
+
+    fake.advance(100, 100);
+    manager.service();
+    assert_eq!(fake.applied.get(), speed(300));
+    assert_eq!(fake.applies.get(), 1);
+
+    let mut low = manager.request_min_cpu(speed(200));
+    assert!(low.is_satisfied());
+    let high = manager.request_min_cpu(speed(400));
+    assert!(!high.is_satisfied());
+    low.set_min(Speed::BOOT);
+    assert!(low.is_satisfied());
+    low.set_min(speed(350));
+    assert!(!low.is_satisfied());
+    assert_eq!(fake.applied.get(), speed(300));
+    assert_eq!(fake.applies.get(), 1);
+
+    let lock = manager.lock_bus();
+    drop(lock);
+    assert_eq!(fake.applied.get(), speed(300));
+    assert_eq!(fake.applies.get(), 1);
+    drop(high);
+    assert!(!low.is_satisfied());
+    drop(low);
+
+    fake.advance(750, 0);
+    manager.service();
+    assert_eq!(fake.applied.get(), speed(300));
+    assert_eq!(fake.applies.get(), 1);
+}

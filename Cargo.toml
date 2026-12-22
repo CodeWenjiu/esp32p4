@@ -24,6 +24,7 @@ firmware-common = { path = "crates/firmware-common" }
 i-slint-renderer-software = { version = "=1.19.1", default-features = false, features = ["experimental"] }
 network = { path = "crates/network" }
 p4-runtime = { path = "crates/p4-runtime" }
+p4-system = { path = "crates/p4-system" }
 p4-wifi = { path = "crates/p4-wifi" }
 power-management = { path = "crates/power-management" }
 ram-hot = { path = "crates/ram-hot" }
