@@ -1,6 +1,6 @@
 # 自研协处理器控制协议
 
-[协议库](../crates/coprocessor/src/lib.rs)与[从端服务](../firmware/coprocessor/src/lib.rs)均为无堆 `no_std`。这是本项目定义的协议，不是 AIC ROM、AIC 原生程序、FullMAC、BLE 射频、HCI 或 ESP-Hosted。当前拓扑是电脑作主控、ESP32-P4 作从端；没有把 P4 镜像加载到 AIC。AIC 的执行环境仍需[芯片资料确认](wireless.md#aic-原生程序已知入口与尚缺的资料)。
+[协议库](../crates/connectivity/coprocessor/src/lib.rs)与[从端服务](../firmware/coprocessor/src/lib.rs)均为无堆 `no_std`。这是本项目定义的协议，不是 AIC ROM、AIC 原生程序、FullMAC、BLE 射频、HCI 或 ESP-Hosted。当前拓扑是电脑作主控、ESP32-P4 作从端；没有把 P4 镜像加载到 AIC。AIC 的执行环境仍需[芯片资料确认](wireless.md#aic-原生程序已知入口与尚缺的资料)。
 
 [P4 实板验证记录](../README.md#运行协处理器验证-coprocessor)包括纯 UART 回环与 `--survey` 热态被动 Wi-Fi 统计。后者仅通过已有 SDIO 主机驱动访问配套的 AIC Wi-Fi 固件。
 

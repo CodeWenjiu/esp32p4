@@ -4,14 +4,14 @@
 
 - 固件使用 stable Rust、官方预编译目标 `riscv32imafc-unknown-none-elf` 和 `#![no_std]`，不依赖 ESP-IDF SDK 或 FreeRTOS。`esp-bootloader-esp-idf` 仅提供应用描述符。
 - 默认不依赖堆。仅 Slint UI 应用允许使用容量有上限的分配器；帧缓冲独立预留，BSP、执行器、网络及无线协议库保持无堆。
-- 全仓库统一使用根 Cargo 工作区，共享 `Cargo.lock` 和 `target/`。成员为 `firmware/*`、`crates/*`（库）和 `tools/*`（主机工具）。除非有明确的独立发布或版本管理需求，不创建嵌套工作区。
+- 全仓库统一使用根 Cargo 工作区，共享 `Cargo.lock` 和 `target/`。成员为 `firmware/*`、`crates/*/*`（库）和 `tools/*`（主机工具）。除非有明确的独立发布或版本管理需求，不创建嵌套工作区。
 - 板型由工作区成员包的 `package.metadata.board` 声明，不从目录名或 `default-members` 推断。单板兼容 `[package.metadata.board]`，多板用 `[[package.metadata.board]]`；一个板型可跨多个包，一个包也可声明多个板型，同一包不能重复声明同一板型。
 - 各包显式声明依赖，不让固件依赖主机工具。不为尚未实现的功能建立空 crate、占位驱动或引入执行器。
-- `firmware/*` 负责启动和应用策略，通过 `package.metadata.board` 声明板型、`targets` 可见子集、`aliases` 和可选 `default`。单项硬件验证写在该包的 `examples/`，跨板逻辑放在 `crates/firmware-common/`，不要用 Cargo feature 切换板卡或应用行为。`esp-hal/unstable` 用于访问 SDMMC API，不要求 nightly。
+- `firmware/*` 负责启动和应用策略，通过 `package.metadata.board` 声明板型、`targets` 可见子集、`aliases` 和可选 `default`。单项硬件验证写在该包的 `examples/`，跨板逻辑放在 `crates/support/firmware-common/`，不要用 Cargo feature 切换板卡或应用行为。`esp-hal/unstable` 用于访问 SDMMC API，不要求 nightly。
 - 目标选择器为 `bin:<目标名>` 或 `example:<目标名>`；`targets` 缺省暴露包内全部可执行目标，显式给出时须为非空子集。`default` 缺省回落包的 `default-run`（`bin:<名称>`），否则无默认；整板最多一个默认，别名键不得重复、含 `:` 或使用保留名 `firmware`，默认和别名都必须指向对应贡献的可见目标，非空 `description` 不得冲突。
 - 解析出的目标所属包决定 cargo `-p`，多包板型无需额外选包。不同包不得贡献同名可执行目标；同包跨板复用同一 ELF 仅在接线、BSP 假设和运行行为确实兼容时才安全。元数据格式与占位 TOML 示例见 `docs/board.md`。
 - `async_probe` 在单核上验证独立 Embassy 执行器。任务调度放在 `firmware`，BSP 和协议库不依赖执行器。不要在协作式任务里直接调用阻塞式 SDIO 探测。
-- `crates/board/` 统一板级支持（BSP）：按 `Model` 组合引脚、外设所有权和驱动，SmartArduino ESPP4-A 在 `src/smartarduino/`。只需通用能力或 P4 基础资源的库依赖 `crates/board-core/`，不依赖具体板型。`crates/wireless/` 等协议库应独立于 HAL 和具体引脚，可在主机测试。优先复用现有依赖。
+- `crates/bsp/board/` 统一板级支持（BSP）：按 `Model` 组合引脚、外设所有权和驱动，SmartArduino ESPP4-A 在 `src/smartarduino/`。只需通用能力或 P4 基础资源的库依赖 `crates/bsp/board-core/`，不依赖具体板型。`crates/connectivity/wireless/` 等协议库应独立于 HAL 和具体引脚，可在主机测试。优先复用现有依赖。
 
 ## API 和资源生命周期
 

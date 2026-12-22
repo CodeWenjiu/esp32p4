@@ -44,7 +44,7 @@ SDIO 诊断与无线传输位于 `p4_wifi::sdio`，通过 `board_core::p4::SdioS
 
 ### `sdio_probe`：只读枚举
 
-[`crates/p4-wifi/src/sdio.rs`](../crates/p4-wifi/src/sdio.rs)（`p4_wifi::sdio`，含 [`sdio/radio.rs`](../crates/p4-wifi/src/sdio/radio.rs)）使用 BSP 传入的四根数据线（[ESPP4-A 接线](https://github.com/SmartArduino/ESPP4-A/tree/main/components/p4_wireless)），在 400 kHz、1 位模式发初始化时钟。`wireless::sdio::blocking_probe` 用 CMD0、CMD5、CMD3、CMD7 完成空闲、3.3 V 协商、取相对地址和选卡，再用 CMD52 只读 Function 0；不切高速或四位，不加载固件。探测一次后仍监听 BOOT。
+[`crates/connectivity/p4-wifi/src/sdio.rs`](../crates/connectivity/p4-wifi/src/sdio.rs)（`p4_wifi::sdio`，含 [`sdio/radio.rs`](../crates/connectivity/p4-wifi/src/sdio/radio.rs)）使用 BSP 传入的四根数据线（[ESPP4-A 接线](https://github.com/SmartArduino/ESPP4-A/tree/main/components/p4_wireless)），在 400 kHz、1 位模式发初始化时钟。`wireless::sdio::blocking_probe` 用 CMD0、CMD5、CMD3、CMD7 完成空闲、3.3 V 协商、取相对地址和选卡，再用 CMD52 只读 Function 0；不切高速或四位，不加载固件。探测一次后仍监听 BOOT。
 
 接口命名：`p4_wifi::sdio::blocking_probe` 提供只读枚举；`wireless::sdio` 的旧同步 `probe` 改为 `blocking_probe`，原 `probe_async` 改为 `probe(&mut impl CommandBus, delay_async)`。`read_card_id` 为异步入口，旧同步入口为 `blocking_read_card_id`。`CommandBus::command` 只发送带超时的命令，R1/R5 等响应检查由协议层完成；`link::Bus` 提供链路协商所需的能力扩展，AIC 控制路径直接接收 `&mut` 总线。
 
@@ -52,7 +52,7 @@ SDIO 诊断与无线传输位于 `p4_wifi::sdio`，通过 `board_core::p4::SdioS
 
 ### `aic8800_probe`：异步配置 Function 1、状态采样与身份查询
 
-`aic8800_probe` 和 `aic8800_boot` 直接使用 [`p4_runtime::run`](../crates/p4-runtime/src/lib.rs)，将 `soc.runtime` 交给运行时，并用 `timers.into_one_shots()` 保留两个独占通道做延时和总线超时控制；默认 `beat` 共享运行时 timer0 的 `Delay`。SDIO/AIC8800 驱动按 `embedded_hal_async::delay::DelayNs` 接收延时和超时。先读标准 CCCR 和公共 CIS FUNCE，以 1 位 400 kHz 开始，再按卡能力尝试 4 位 400 kHz 及 10/20 MHz。`aic8800_probe`、`just p4 sdio espp4-a timing --mhz 40` 和 `just p4 net ... --sdio 40` 自检继续测试 40 MHz；`aic8800_boot` 正常启动上限为 20 MHz，显式 F1 恢复固定 1 位 400 kHz。后两者在热启动时若卡保留了高速选择，先清除并回读确认。每档做 3 轮只读校验：F0 CMD53 字节模式按 `max_block` 分段读取 FUNCE 前 4 个数据字节，与 CMD52 结果逐字节比对。元组缺失、过短、子类型错误或 `max_block=0` 时停止；低速卡或无效速率不提频；40 MHz 需支持高速且 EHS 回读成功，首次失败即停止。保留 `F1 ready, block_size=512` 日志。
+`aic8800_probe` 和 `aic8800_boot` 直接使用 [`p4_runtime::run`](../crates/platform/p4-runtime/src/lib.rs)，将 `soc.runtime` 交给运行时，并用 `timers.into_one_shots()` 保留两个独占通道做延时和总线超时控制；默认 `beat` 共享运行时 timer0 的 `Delay`。SDIO/AIC8800 驱动按 `embedded_hal_async::delay::DelayNs` 接收延时和超时。先读标准 CCCR 和公共 CIS FUNCE，以 1 位 400 kHz 开始，再按卡能力尝试 4 位 400 kHz 及 10/20 MHz。`aic8800_probe`、`just p4 sdio espp4-a timing --mhz 40` 和 `just p4 net ... --sdio 40` 自检继续测试 40 MHz；`aic8800_boot` 正常启动上限为 20 MHz，显式 F1 恢复固定 1 位 400 kHz。后两者在热启动时若卡保留了高速选择，先清除并回读确认。每档做 3 轮只读校验：F0 CMD53 字节模式按 `max_block` 分段读取 FUNCE 前 4 个数据字节，与 CMD52 结果逐字节比对。元组缺失、过短、子类型错误或 `max_block=0` 时停止；低速卡或无效速率不提频；40 MHz 需支持高速且 EHS 回读成功，首次失败即停止。保留 `F1 ready, block_size=512` 日志。
 
 P4 复位不保证无线芯片复位。仅在首次 `CMD5(0)` 超时时，驱动用 CMD52 只读核对 D40LN 身份、F1 使能及就绪位和 512 字节块长，全部匹配才恢复已有会话，不假定 OCR 或 RCA。`resumed D40LN via CMD52` 表示成功。`sdio_probe` 流程不变。
 
@@ -81,7 +81,7 @@ just p4 check espp4-a hci
 - 先以 `MM_VERSION` 确认 FullMAC 已运行，再经 SDIO BT 邮箱读取本地版本（`0x1001`）与特性（`0x1003`）。只有控制器声明支持 LE 才读取支持的命令位图（`0x1002`），检查传统扫描的参数设置与启停命令是否齐全，以及是否支持传统建连命令。位图只表示命令可用，不证明射频或连接正常。
 - 根据命令位图选择性读取 LE 特性（`0x2003`）与 LE 缓冲区大小 v1（`0x2002`）。专用 ACL 缓冲区按每包字节数和包数报告；两者均为零表示共享，若支持 `0x1005` 再读取共享 ACL 容量。`None` 表示对应信息未查询，不等于零。命令位与响应长度可对照 Bluetooth Core Vol 4 Part E §6.27、§7.4、§7.8 和 [BlueZ 命令表](https://github.com/bluez/bluez/blob/master/monitor/packet.c)。
 - 每次只发一条命令，下一条发送前检查控制器命令额度。不发 HCI Reset、`MM_RESET`、扫描或建连命令，不上传固件。日志 `CFM` 是厂商 `SEND_CFM` 原始字节，不是 HCI 状态；第二行依次对应命令位图、LE 特性、LE 缓冲区、共享缓冲区。
-- [`hci.rs`](../crates/wireless/src/aic8800/hci.rs) 按 `0x0c10` 请求、`0x0c11` 确认、`0x0c12` 接收指示处理消息。长度字段为小端 `u32`，后接最多 1024 字节的 H4 帧（含类型字节）。须同时收到 `SEND_CFM` 确认和匹配操作码的 HCI Command Complete，超时不重发。
+- [`hci.rs`](../crates/connectivity/wireless/src/aic8800/hci.rs) 按 `0x0c10` 请求、`0x0c11` 确认、`0x0c12` 接收指示处理消息。长度字段为小端 `u32`，后接最多 1024 字节的 H4 帧（含类型字节）。须同时收到 `SEND_CFM` 确认和匹配操作码的 HCI Command Complete，超时不重发。
 - 板商 [p4_wireless README](https://github.com/SmartArduino/ESPP4-A/blob/a334d413d67fd724c596d2cd00c99387ee6e9d4a/components/p4_wireless/README.md) 与 [`nimble_shim.c`](https://github.com/SmartArduino/ESPP4-A/blob/a334d413d67fd724c596d2cd00c99387ee6e9d4a/components/p4_wireless/src/nimble_shim.c) 说明其 BLE 依赖预编译库和 NimBLE H4 适配，且须先 `esp_wifi_init()`；库内部封装不公开。
 - 邮箱 ABI 参考 D-Robotics/x5-kernel 提交 [`b2edb450`](https://github.com/D-Robotics/x5-kernel/tree/b2edb450c6eaef1c7277885d49f74efb6088b634/drivers/net/wireless/aic8800) 下 `aic8800_fdrv/lmac_msg.h` [L2005-2011](https://github.com/D-Robotics/x5-kernel/blob/b2edb450c6eaef1c7277885d49f74efb6088b634/drivers/net/wireless/aic8800/aic8800_fdrv/lmac_msg.h#L2005-L2011)、[L2373-2384](https://github.com/D-Robotics/x5-kernel/blob/b2edb450c6eaef1c7277885d49f74efb6088b634/drivers/net/wireless/aic8800/aic8800_fdrv/lmac_msg.h#L2373-L2384)、[L3296-3300](https://github.com/D-Robotics/x5-kernel/blob/b2edb450c6eaef1c7277885d49f74efb6088b634/drivers/net/wireless/aic8800/aic8800_fdrv/lmac_msg.h#L3296-L3300)，`btsdio.c` [L85-96](https://github.com/D-Robotics/x5-kernel/blob/b2edb450c6eaef1c7277885d49f74efb6088b634/drivers/net/wireless/aic8800/aic8800_fdrv/btsdio.c#L85-L96)，`rwnx_msg_tx.c` [L2213-2240](https://github.com/D-Robotics/x5-kernel/blob/b2edb450c6eaef1c7277885d49f74efb6088b634/drivers/net/wireless/aic8800/aic8800_fdrv/rwnx_msg_tx.c#L2213-L2240)。
 - U02C 蓝牙文件名（`fw_adid_8800d80n_u02c.bin`、`fw_patch_8800d80n_u02c.bin`、`fw_patch_table_8800d80n_u02c.bin`，可能还有扩展段）及 CINIT → BT → Wi-Fi 顺序见 `aic8800_bsp/aic_bsp_main.c` [L246-254](https://github.com/D-Robotics/x5-kernel/blob/b2edb450c6eaef1c7277885d49f74efb6088b634/drivers/net/wireless/aic8800/aic8800_bsp/aic_bsp_main.c#L246-L254) 与 `aic_bsp_driver.c` [L2227-2246](https://github.com/D-Robotics/x5-kernel/blob/b2edb450c6eaef1c7277885d49f74efb6088b634/drivers/net/wireless/aic8800/aic8800_bsp/aic_bsp_driver.c#L2227-L2246)。
@@ -98,7 +98,7 @@ just p4 ble espp4-a --app ui --release --inspect  # 已安装 release UI
 
 `--inspect` 与 `--peer`、`--cold-combo` 和 `--sdio-coant-base` 互斥。只读指不修改芯片内存和共存设置；仍有 SDIO 建链、唤醒与排空旧接收队列。Q1 为零、没有合格的 `MM_VERSION` 回复、身份不符、地址回显或尾包异常都会停止，不尝试冷启动或重发。
 
-[`combo::inspect`](../crates/wireless/src/aic8800/boot/combo.rs) 核对 U02C 两个身份字后，按 [D80N BSP](https://github.com/D-Robotics/x5-kernel/blob/b2edb450c6eaef1c7277885d49f74efb6088b634/drivers/net/wireless/aic8800/aic8800_bsp/aic8800d80n_compat.c#L268-L315) 读取 `0x00010170` 配置槽。只有运行时读数等于本板预检曾见的 `0x00110178`，才读取固定地址 `0x001101c4`（偏移 `0x4c`）；其他值只记录，不解引用。这个只读白名单不用于冷启动写入，也不能把诊断值直接用作 `--sdio-coant-base`。
+[`combo::inspect`](../crates/connectivity/wireless/src/aic8800/boot/combo.rs) 核对 U02C 两个身份字后，按 [D80N BSP](https://github.com/D-Robotics/x5-kernel/blob/b2edb450c6eaef1c7277885d49f74efb6088b634/drivers/net/wireless/aic8800/aic8800_bsp/aic8800d80n_compat.c#L268-L315) 读取 `0x00010170` 配置槽。只有运行时读数等于本板预检曾见的 `0x00110178`，才读取固定地址 `0x001101c4`（偏移 `0x4c`）；其他值只记录，不解引用。这个只读白名单不用于冷启动写入，也不能把诊断值直接用作 `--sdio-coant-base`。
 
 - `SDIO reference match=true`：共存字与 [Linux `CONFIG_SDIO_BT` 参考值](https://github.com/D-Robotics/x5-kernel/blob/b2edb450c6eaef1c7277885d49f74efb6088b634/drivers/net/wireless/aic8800/aic8800_bsp/aic8800d80n_compat.c#L34-L41) `0x02000101` 一致，不能证明 BT 补丁运行或 HCI 正常。
 - `false`：当前配置与该参考不一致；`unknown layout`：没有读取共存字。两者都不能靠改写一个字段来补齐蓝牙固件。
@@ -106,7 +106,7 @@ just p4 ble espp4-a --app ui --release --inspect  # 已安装 release UI
 
 ### BLE 中心设备
 
-默认应用 `beat` 的 `蓝牙 BLE` 应用与独立 [`ble`](../firmware/espp4-a/examples/ble.rs) 示例共用 [`bluetooth`](../crates/bluetooth/src/lib.rs) 和 `ble_boot`。默认 UI 的 `radio::task` 仅在经 HCI 确认的兼容组合固件（含显式授权 bundle 冷启动）上通过 `mux` 以两个虚拟端口并发运行 Wi-Fi 与 BLE，共用单一 SDHOST 且物理传输逐一串行；未确认时只走 Wi-Fi 单路径并提示未启用 BLE。独立 `ble` 示例与 `--inspect`、`hci_probe` 等诊断仍独占 SDHOST，不进入 `mux`。默认 UI 不下载或内嵌蓝牙补丁，**无真实板载射频或双无线成功记录**；以下均须显式选择并在授权下使用，冷启动见[组合冷启动](#d80n-u02c-蓝牙组合冷启动)。
+默认应用 `beat` 的 `蓝牙 BLE` 应用与独立 [`ble`](../firmware/espp4-a/examples/ble.rs) 示例共用 [`bluetooth`](../crates/connectivity/bluetooth/src/lib.rs) 和 `ble_boot`。默认 UI 的 `radio::task` 仅在经 HCI 确认的兼容组合固件（含显式授权 bundle 冷启动）上通过 `mux` 以两个虚拟端口并发运行 Wi-Fi 与 BLE，共用单一 SDHOST 且物理传输逐一串行；未确认时只走 Wi-Fi 单路径并提示未启用 BLE。独立 `ble` 示例与 `--inspect`、`hci_probe` 等诊断仍独占 SDHOST，不进入 `mux`。默认 UI 不下载或内嵌蓝牙补丁，**无真实板载射频或双无线成功记录**；以下均须显式选择并在授权下使用，冷启动见[组合冷启动](#d80n-u02c-蓝牙组合冷启动)。
 
 `ble` 是独立 BLE Central 诊断示例，不是 `beat` 中的 Wi-Fi/BLE 应用，独占 SDHOST，不进入 `mux`。默认热接管要求可信的原主机已启动兼容 SDIO HCI 的组合固件，并完全让出控制器和 SDHOST；**当前板普通 Wi-Fi 加载器没有启用 HCI，不满足此前提。** 没有 UART 指令时，示例等待 5 秒就退出，不接触无线模块。`just p4 ble` 默认选已安装的 `ble` 示例，先验证芯片、分区表、应用镜像与本机绑定，再复位 P4，收到匹配的 defmt 就绪标记后才发一次带校验的请求；不会烧录、修改设置或要求按 BOOT。`--app ui` 显式选默认 UI（`bin:espp4-a-beat`；`--release` 须与已安装 UI 一致），默认 UI 的 `radio::task` 在经 HCI 确认的兼容组合固件上通过 `mux` 与 Wi-Fi 双虚拟端口共用单一 SDHOST（物理传输串行），热态同样只尝试接管已运行且空闲的兼容 SDIO combo；当前普通 Wi-Fi 固件未启用 HCI，不支持该路径。若默认 UI 提示“当前固件未启用 BLE”，可返回应用列表点 Wi-Fi，不需要重启。
 
@@ -122,7 +122,7 @@ just p4 ble espp4-a --app ui --release
 - 独立 `ble` 示例的 `--peer` 地址须用 `public:` 或 `random:` 加六对十六进制数，顺序与扫描日志一致。仅匹配地址类型与全部字节的可连接广播会触发一次连接；可解析私有地址会轮换，不是长期设备身份。仅连接自己或获准测试的外设。
 - 热接管 `route_ble` 先检查 F1 状态。空闲 ROM 条件成立时不发 HCI；运行态须完成 `MM_VERSION` 与上述只读检查，只有精确匹配 `0x02000101` 才沿用当前会话查询 HCI 能力，不重复排空，查询成功返回 `Route::Bluetooth` 并交给 `mux`（默认 UI 与 Wi-Fi 双虚拟端口并发，独立示例独占）。实测的 `0x02000001` 和空闲链路都不发 HCI，默认 UI 回退单 Wi-Fi 路径并提示未启用 BLE（独立示例停止）；若默认 UI 先选 BLE，则保留同一传输等待手动 Wi-Fi 请求（不自动重连）。届时运行态只走 `Radio::attach`，空闲态须重新核对空闲和芯片身份才可加载 Wi-Fi。未知布局、其他共存值、传输错误、进入 HCI 或组合冷启动后均不回退。当前普通 Wi-Fi 固件未启用 HCI，不会进入 `mux`；`--inspect` 仍是独占诊断，不进入上述分流。
 - 与只读的 `hci` 示例不同，BLE 主机初始化会发送 **HCI Reset**、设置随机静态本机地址和事件掩码。未启用配对、绑定或密钥存储。不支持经典蓝牙或扩展扫描；在经 HCI 确认的兼容组合固件上可由 `mux` 与 Wi-Fi 虚拟端口共用单一 SDIO（物理传输串行），当前普通 Wi-Fi 固件未启用 HCI，不能据此宣称实板双无线。
-- [`bluetooth`](../crates/bluetooth/src/lib.rs) 使用 `trouble-host` 0.8、`bt-hci` 0.10 和共享 Embassy 定时器。每个 BLE 端口由单个任务串行处理 AIC 确认，两个有界队列分别传递 H4 命令/ACL 和事件/ACL；经 `mux` 时与其他端口的物理传输仍逐一串行。队列溢出、异常帧或确认超时会终止会话。只支持单链路；当前 GATT 连接需要专用 LE ACL 缓冲区，不能把共享池报告的零额度直接交给协议栈。
+- [`bluetooth`](../crates/connectivity/bluetooth/src/lib.rs) 使用 `trouble-host` 0.8、`bt-hci` 0.10 和共享 Embassy 定时器。每个 BLE 端口由单个任务串行处理 AIC 确认，两个有界队列分别传递 H4 命令/ACL 和事件/ACL；经 `mux` 时与其他端口的物理传输仍逐一串行。队列溢出、异常帧或确认超时会终止会话。只支持单链路；当前 GATT 连接需要专用 LE ACL 缓冲区，不能把共享池报告的零额度直接交给协议栈。
 - `bluetooth::interactive::run` 提供 UI 使用的长期会话：按外部命令扫描、按完成扫描时的索引连接或断开，扫描结果在命令间不可变；最多 24 条，按地址+类型去重和更新，优先可连接、再按 RSSI（不可用 RSSI 排后），名称取自已收到的广播。无配对、绑定、持久化记忆或经典蓝牙。
 - `bluetooth::with_gatt` 管理单连接的扫描、建连、ATT MTU、事件和断开流程。异步回调借用 `Client`，可在同一条连接上发现服务、读写特征、订阅和退订通知，无需自己启动 runner。回调时限包含 MTU 交换；超时会请求断连并等待事件，外设先断开时会中止等待中的回调。请用接口传入的时限，不要在外层直接取消正在操作 SDIO 的 future。`bluetooth::with_controller` 适合需要自行配置整个 Trouble 栈的场合；回调返回时仅等待已提交传输的确认，不会继续发送队列中未提交的请求，队列非空会报错。
 - 扫描停止后，指定设备的流程为建连 → 交换 ATT MTU → 发现 GAP `0x1800` → 读取设备名 `0x2a00` → 断开。名称按字节记录，避免原样输出不可信终端控制字符。只有读到名称并收到断开事件才报告完整成功。外设不开放该特征时，已建立链路不等于 GATT 读取通过。
@@ -137,7 +137,7 @@ nix develop -c uv run --no-project --with bumble==0.0.236 cargo test -p bluetoot
 
 #### P4 实板主机栈 + 虚拟控制器
 
-[`ble_virtual`](../firmware/espp4-a/examples/ble_virtual.rs) 使用 `bluetooth::with_gatt_h4`，与真实邮箱入口共用中心设备流程。Rust 主机栈与定时器运行在 P4，两个控制器和 GATT 外设在电脑的 [Bumble 内存链路](../crates/bluetooth/tests/peer.py) 中运行。无需按键、系统蓝牙适配器或 AIC 固件。首条命令会更新应用，先按 README 核对板卡与备份；第二条只复位，不烧录。若使用 `--release`，两条命令都要加。
+[`ble_virtual`](../firmware/espp4-a/examples/ble_virtual.rs) 使用 `bluetooth::with_gatt_h4`，与真实邮箱入口共用中心设备流程。Rust 主机栈与定时器运行在 P4，两个控制器和 GATT 外设在电脑的 [Bumble 内存链路](../crates/connectivity/bluetooth/tests/peer.py) 中运行。无需按键、系统蓝牙适配器或 AIC 固件。首条命令会更新应用，先按 README 核对板卡与备份；第二条只复位，不烧录。若使用 `--release`，两条命令都要加。
 
 ```sh
 just p4 flash espp4-a ble-virtual
@@ -194,7 +194,7 @@ P4 v3.2 实测已通过新枚举预检，配置槽原始值 `0x00110178`。这�
 
 ### AIC 原生程序：已知入口与尚缺的资料
 
-本板可以通过 SDIO 启动配套的 U02C 初始化程序。这不等于有公开的用户程序 ABI，也不能由补丁大小推断 ROM 中有可直接调用的 BLE 控制器。下表来自 [D80N BSP 的 CINIT 和 CALIB](https://github.com/D-Robotics/x5-kernel/blob/b2edb450c6eaef1c7277885d49f74efb6088b634/drivers/net/wireless/aic8800/aic8800_bsp/aic8800d80n_compat.c#L380-L466) 与[普通模式的 FullMAC 启动](https://github.com/D-Robotics/x5-kernel/blob/b2edb450c6eaef1c7277885d49f74efb6088b634/drivers/net/wireless/aic8800/aic8800_bsp/aic_bsp_driver.c#L1740-L1776)，描述的是[现有加载器](../crates/wireless/src/aic8800/boot.rs)如何判断各阶段成功，不是空闲 RAM 布局。
+本板可以通过 SDIO 启动配套的 U02C 初始化程序。这不等于有公开的用户程序 ABI，也不能由补丁大小推断 ROM 中有可直接调用的 BLE 控制器。下表来自 [D80N BSP 的 CINIT 和 CALIB](https://github.com/D-Robotics/x5-kernel/blob/b2edb450c6eaef1c7277885d49f74efb6088b634/drivers/net/wireless/aic8800/aic8800_bsp/aic8800d80n_compat.c#L380-L466) 与[普通模式的 FullMAC 启动](https://github.com/D-Robotics/x5-kernel/blob/b2edb450c6eaef1c7277885d49f74efb6088b634/drivers/net/wireless/aic8800/aic8800_bsp/aic_bsp_driver.c#L1740-L1776)，描述的是[现有加载器](../crates/connectivity/wireless/src/aic8800/boot.rs)如何判断各阶段成功，不是空闲 RAM 布局。
 
 | 阶段 | BSP 指定的启动方式 | 本项目继续执行的依据 |
 | --- | --- | --- |
@@ -222,7 +222,7 @@ just p4 ble espp4-a --app ui --release --cold-combo <八段配套文件的目录
 
 - 这两个选项必须一起使用。`--sdio-coant-base` 同时声明适用模式 5、邮箱端口 1、功率字 `0x6f2f` 的固定参考配置。基址是独立资料确认的期望值，不是直接写地址。`just p4 ble` 会复位 P4，不会给 AIC 断电、不烧录；热接管失败不会降级为冷启动。`--app ui` 时 `--release` 须与已安装 UI 匹配。
 - 工具先对本地八段文件执行完整版本校验，再核对板卡、分区、应用镜像与本机绑定。只有两次匹配的 defmt 握手后，才经可信 UART0 发送 105700 字节（约 9.2 秒）。默认 UI 在启动期预留的单一 142336 字节 radio workspace 中接收 bundle（`max(BUNDLE_SIZE=105700, mux::WORKSPACE_BYTES=142336)`，HCI 确认后复用为 `mux` 两虚拟端口缓冲，不复制第二份）；独立 `ble` 示例独立预留 105700 字节静态 RAM。16 秒内必须完整接收，并在访问无线模块前再次核对固定长度、整套 SHA-256 和表结构。没有写入 Flash，校验和不能代替授权或对串口的信任。
-- [`WirelessHost::boot_combo`](../crates/p4-wifi/src/sdio/radio.rs) 只走新枚举，不恢复已选卡。`Images::boot` 先检查 ROM 身份、PATCH 和 CINIT，再按下述次序启动。只在补丁后读出的配置槽与独立期望值完全一致时写共存项，并重新读取核对。此时 BT 补丁可能已经启动；任何失败都不自动重试或回退。`MM_VERSION` 确认后直接检查 HCI 能力、命令额度和待处理尾包，返回 HCI Mailbox：默认 UI 将其交给 `mux` 与 Wi-Fi 双虚拟端口并发（独立 `ble` 示例独占使用），不清队列、不再次热接管。
+- [`WirelessHost::boot_combo`](../crates/connectivity/p4-wifi/src/sdio/radio.rs) 只走新枚举，不恢复已选卡。`Images::boot` 先检查 ROM 身份、PATCH 和 CINIT，再按下述次序启动。只在补丁后读出的配置槽与独立期望值完全一致时写共存项，并重新读取核对。此时 BT 补丁可能已经启动；任何失败都不自动重试或回退。`MM_VERSION` 确认后直接检查 HCI 能力、命令额度和待处理尾包，返回 HCI Mailbox：默认 UI 将其交给 `mux` 与 Wi-Fi 双虚拟端口并发（独立 `ble` 示例独占使用），不清队列、不再次热接管。
 
 #### 参考版本与配置
 
@@ -243,7 +243,7 @@ just p4 ble espp4-a --app ui --release --cold-combo <八段配套文件的目录
 
 #### 离线复演组合启动
 
-`just p4 combo-check DIR` 通过指纹校验后，用[独立组合加载器](../crates/wireless/src/aic8800/boot/combo.rs)与[内存模拟端](../crates/wireless/src/aic8800/boot/combo/simulation.rs)交换真实协议帧。`rehearse` 只使用内存传输，调用与实板入口相同的 `Images::boot`。没有烧录、复位、射频操作，也不执行载荷。普通 `Radio::boot` 仍只加载原有 Wi-Fi 版本。
+`just p4 combo-check DIR` 通过指纹校验后，用[独立组合加载器](../crates/connectivity/wireless/src/aic8800/boot/combo.rs)与[内存模拟端](../crates/connectivity/wireless/src/aic8800/boot/combo/simulation.rs)交换真实协议帧。`rehearse` 只使用内存传输，调用与实板入口相同的 `Images::boot`。没有烧录、复位、射频操作，也不执行载荷。普通 `Radio::boot` 仍只加载原有 Wi-Fi 版本。
 
 1. 按冷预检核对身份、补丁标记和 CINIT 状态。运行 CINIT 后按顺序传输 BT ADID、补丁和 `ext0`。按 [D80N BSP](https://github.com/D-Robotics/x5-kernel/blob/b2edb450c6eaef1c7277885d49f74efb6088b634/drivers/net/wireless/aic8800/aic8800_bsp/aic_bsp_driver.c#L1411-L1580) 处理扩展段；`PINF` 只写前四对，不把扩展段数与 ID 当作地址。
 2. 顺序处理 TRAP、TB4、MODE、POWER_ON 和 TAF。MODE 的前三项模拟 Linux BSP 默认 `hwinfo=-1`、普通 D80N 路径，即 `1, 0xffffffff, 0`，其后六项采用上述 SiFli 参考配置，不改源数组。MODE 全部写完后，加载器只读回表中已核对地址的九个 RAM 配置字，不读回任意寄存器。写确认仅为回显，读回不符时在 POWER_ON 前停止，不继续上传 Wi-Fi 补丁，也不重试。POWER_ON 后虚拟等待 100 ms，再写 TAF，跳过版本文字。
@@ -256,7 +256,7 @@ just p4 ble espp4-a --app ui --release --cold-combo <八段配套文件的目录
 - **配套版本与总线**：SDK 同目录四段 U02C Wi-Fi 数组与各自 `.bin` 逐字节一致，但四个 SHA-256 均不同于 [`flake.nix`](../flake.nix) 锁定的 `g06c0dce`。[`SConscript`](https://github.com/OpenSiFli/SiFli-SDK/blob/af8bdb4a1c31833103483a8d45b0703dda8e9b97/customer/peripherals/wifi/aic8800d40-n/SConscript#L74-L75) 定义了 `AIC_HCI_OVER_SDIO`，也注明未构建 BT 代码。需确认 D40LN 上支持 SDIO HCI 的 Wi-Fi/BT 配套版本和启动配置，不能仅凭后缀混装。
 - **授权范围**：[SDK 根许可](https://github.com/OpenSiFli/SiFli-SDK/blob/af8bdb4a1c31833103483a8d45b0703dda8e9b97/LICENSE)及加载源码标注 Apache-2.0，四个固件数组未单列许可。SiFli [许可证扫描配置](https://github.com/OpenSiFli/SiFli-SDK/blob/af8bdb4a1c31833103483a8d45b0703dda8e9b97/tools/scancode/license_config.yml) 对整个 `platform/fmac/fw` 目录设置 `ignore_license` 和 `ignore_copyright`，说明数组从 `.bin` 生成；跳过检查不是独立授权，也不是对使用权的明确否定。[linux-firmware !1380](https://gitlab.com/kernel-firmware/linux-firmware/-/merge_requests/1380) 明确列入 `LICENSE.aic` 的是 Wi-Fi 和配置文件。需确认上述蓝牙载荷能否独立用于 ESPP4-A，以及能否随应用镜像原样再分发。
 
-向板商或 AIC 确认时，需要的是 **D40LN / D80N U02C、普通模式、HCI over SDIO** 的配套固件（CINIT、Wi-Fi patch / table、calib、BT ADID / patch / table 和所需扩展段），以及在 ESPP4-A 上由独立主机驱动加载的许可、版本与校验值、板级天线/功率及共存参数、补丁后的配置槽布局。仅有整机应用或 D80 U02 文件不能替代。板商 [PXA v0.13.0](https://github.com/SmartArduino/pxa-workspace/releases/tag/v0.13.0) 的 ESPP4-A 数据区始于 `0x710000`，与本仓库 [factory 布局](../crates/firmware-common/src/flash_layout.rs) 不同；不能因为应用起点同为 `0x10000` 就直接刷入其 app 镜像。
+向板商或 AIC 确认时，需要的是 **D40LN / D80N U02C、普通模式、HCI over SDIO** 的配套固件（CINIT、Wi-Fi patch / table、calib、BT ADID / patch / table 和所需扩展段），以及在 ESPP4-A 上由独立主机驱动加载的许可、版本与校验值、板级天线/功率及共存参数、补丁后的配置槽布局。仅有整机应用或 D80 U02 文件不能替代。板商 [PXA v0.13.0](https://github.com/SmartArduino/pxa-workspace/releases/tag/v0.13.0) 的 ESPP4-A 数据区始于 `0x710000`，与本仓库 [factory 布局](../crates/support/firmware-common/src/flash_layout.rs) 不同；不能因为应用起点同为 `0x10000` 就直接刷入其 app 镜像。
 
 ## 加载固件、扫描与联网
 
@@ -299,7 +299,7 @@ just p4 monitor espp4-a --elf target/riscv32imafc-unknown-none-elf/debug/example
 
 ### 默认应用 beat 的蓝牙 BLE 应用
 
-默认 `beat` 的 `蓝牙 BLE` 卡片与 Wi-Fi 共用 `radio::task` 和单一 SDHOST。热接管和授权 bundle 冷启动都须通过 HCI 检查才能启用 [`mux`](../crates/wireless/src/aic8800/mux.rs)。两个虚拟端口各有发送槽和双接收缓冲区，按完整传输轮换，聚合包按帧分流。只有一个未确认的 HCI 发送，`SEND_CFM` 与 HCI 事件可先后到达；意外确认、队列溢出或物理传输错误会结束共享会话。当前板普通 Wi-Fi 固件未启用 HCI，只走 Wi-Fi 单路径。若显示“当前固件未启用 BLE”，可直接返回点 Wi-Fi；其他错误不尝试恢复。独立 `ble` 示例与 `--inspect` 等诊断仍独占 SDHOST，不进入 `mux`。默认 UI 不下载或内嵌蓝牙补丁；冷启动需已授权 bundle 与已确认基址，命令和前提见[组合冷启动](#d80n-u02c-蓝牙组合冷启动)（对默认 UI 用 `--app ui`，`--release` 须匹配已安装 UI，仅支持 `Scan`、不支持 `--peer`，主机工具校验镜像后复位、不烧录）。热态也可用 `just p4 ble espp4-a --app ui --release` 显式选 BLE。
+默认 `beat` 的 `蓝牙 BLE` 卡片与 Wi-Fi 共用 `radio::task` 和单一 SDHOST。热接管和授权 bundle 冷启动都须通过 HCI 检查才能启用 [`mux`](../crates/connectivity/wireless/src/aic8800/mux.rs)。两个虚拟端口各有发送槽和双接收缓冲区，按完整传输轮换，聚合包按帧分流。只有一个未确认的 HCI 发送，`SEND_CFM` 与 HCI 事件可先后到达；意外确认、队列溢出或物理传输错误会结束共享会话。当前板普通 Wi-Fi 固件未启用 HCI，只走 Wi-Fi 单路径。若显示“当前固件未启用 BLE”，可直接返回点 Wi-Fi；其他错误不尝试恢复。独立 `ble` 示例与 `--inspect` 等诊断仍独占 SDHOST，不进入 `mux`。默认 UI 不下载或内嵌蓝牙补丁；冷启动需已授权 bundle 与已确认基址，命令和前提见[组合冷启动](#d80n-u02c-蓝牙组合冷启动)（对默认 UI 用 `--app ui`，`--release` 须匹配已安装 UI，仅支持 `Scan`、不支持 `--peer`，主机工具校验镜像后复位、不烧录）。热态也可用 `just p4 ble espp4-a --app ui --release` 显式选 BLE。
 
 - 打开蓝牙应用（未就绪或列表为空）或点“重新搜索”会发起约 5 秒被动扫描，最多显示 24 条；按地址+类型去重，优先可连接、再按 RSSI（不可用 RSSI 排后）。选择可连接条目按完成扫描时的索引建立单连接，可手动断开；对端失联后停止该连接并提示重新搜索，不自动重连。
 - 返回或 BOOT 只离开面板，不主动断开；重新打开保留当前连接/列表状态。无配对、绑定、设备记忆或经典蓝牙；列表名称取自已收到的广播，不读取 GATT 设备名。
@@ -452,15 +452,15 @@ just p4 sdio espp4-a reset
 - `SDIO F1 re-enabled` 不代表无线固件正常。只有排空旧队列、验证 `MM_VERSION`、完成 FullMAC 管理复位并再次得到有效版本后才打印 `AIC: SDIO recovery verified`，工具才成功退出。`VersionTimeout` 中 `Attach` 表示首次查询超时，`AfterManagementReset` 表示管理复位后的查询超时。失败不强覆盖补丁。
 - P4 v3.2 实测：一次大块 RX 错误后，原整卡 `RES` 方案反复在 `CMD5(0)` 超时；独立 F1 停用/启用在 4 位 20 MHz 和 1 位 400 kHz 下均能恢复到链路校验通过，但 FullMAC 仍未回复版本。若 `Attach` 持续超时，需完全断电，不要循环重试。
 
-## IP 协议栈与异步应用（`crates/network`）
+## IP 协议栈与异步应用（`crates/connectivity/network`）
 
-[`network::run_with`](../crates/network/src/runner.rs) 驱动实现 `network::Device` 的异步以太网设备，并在同一任务中轮询应用 future；不需要额外执行器任务或堆分配。`smoltcp` 仍通过同步 `Port` 处理不含 FCS 的帧，设备 I/O 在 `poll` 之外等待。
+[`network::run_with`](../crates/connectivity/network/src/runner.rs) 驱动实现 `network::Device` 的异步以太网设备，并在同一任务中轮询应用 future；不需要额外执行器任务或堆分配。`smoltcp` 仍通过同步 `Port` 处理不含 FCS 的帧，设备 I/O 在 `poll` 之外等待。
 
 已关联后的数据通道连续 16 次读空时，将 SDIO 轮询间隔从 1 ms 延长到 4 ms，收到聚合或尝试发送时恢复。管理请求和握手仍按 1 ms 轮询，未处理的聚合尾部不额外等待。此策略减少空闲时的轮询次数，可能增加首包延迟；不是无线芯片睡眠或中断唤醒，未测量功耗。
 
 ### 使用 `Wifi::run`
 
-[`p4_wifi::Wifi`](../crates/p4-wifi/src/lib.rs) 接管一个已授权的 `network::Session`，默认用 DHCPv4 驱动一个 `Network` 应用，可用 `Wifi::with_config(config)` 改为 `Config::Static { … }` 等配置（同时作用于 `run` 和 `run_raw`）。调用方须为每个会话提供新的不可预测 `seed` 和可复用的 `Resources<TCP, UDP>` 存储，`Buffers` 是默认的 `Resources<1, 1>` 别名。`run` 消费 link，应用正常返回后清理会话。AIC8800 的 `S` 由 [`p4_wifi::aic8800::SessionAdapter`](../crates/p4-wifi/src/aic8800.rs) 的 `SessionAdapter::new(association)` 创建，默认 `beat` 与 `aic8800_boot` 均从该路径导入。假设已取得 `link`、`seed`、`storage`。
+[`p4_wifi::Wifi`](../crates/connectivity/p4-wifi/src/lib.rs) 接管一个已授权的 `network::Session`，默认用 DHCPv4 驱动一个 `Network` 应用，可用 `Wifi::with_config(config)` 改为 `Config::Static { … }` 等配置（同时作用于 `run` 和 `run_raw`）。调用方须为每个会话提供新的不可预测 `seed` 和可复用的 `Resources<TCP, UDP>` 存储，`Buffers` 是默认的 `Resources<1, 1>` 别名。`run` 消费 link，应用正常返回后清理会话。AIC8800 的 `S` 由 [`p4_wifi::aic8800::SessionAdapter`](../crates/connectivity/p4-wifi/src/aic8800.rs) 的 `SessionAdapter::new(association)` 创建，默认 `beat` 与 `aic8800_boot` 均从该路径导入。假设已取得 `link`、`seed`、`storage`。
 
 ```rust
 use p4_wifi::Wifi;

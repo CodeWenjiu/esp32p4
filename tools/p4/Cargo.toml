@@ -7,7 +7,7 @@ publish.workspace = true
 [dependencies]
 coprocessor.workspace = true
 firmware-common.workspace = true
-wireless = { path = "../../crates/wireless" }
+wireless.workspace = true
 console = "0.16"
 pbkdf2 = "0.12"
 sha1 = "0.10"

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["firmware/*", "crates/*", "tools/*"]
+members = ["firmware/*", "crates/*/*", "tools/*"]
 default-members = ["firmware/*"]
 
 [workspace.package]
@@ -9,30 +9,36 @@ version = "0.1.0"
 publish = false
 
 [workspace.dependencies]
-bluetooth = { path = "crates/bluetooth" }
-board = { path = "crates/board" }
-board-core = { path = "crates/board-core" }
-coprocessor = { path = "crates/coprocessor" }
+p4-runtime = { path = "crates/platform/p4-runtime" }
+p4-system = { path = "crates/platform/p4-system" }
+power-management = { path = "crates/platform/power-management" }
+
+board = { path = "crates/bsp/board" }
+board-core = { path = "crates/bsp/board-core" }
+
+display = { path = "crates/drivers/display" }
+touch = { path = "crates/drivers/touch" }
+
+bluetooth = { path = "crates/connectivity/bluetooth" }
+coprocessor = { path = "crates/connectivity/coprocessor" }
+network = { path = "crates/connectivity/network" }
+p4-wifi = { path = "crates/connectivity/p4-wifi" }
+wireless = { path = "crates/connectivity/wireless" }
+
+demo-ui = { path = "crates/ui/demo-ui" }
+slint-backend = { path = "crates/ui/slint-backend" }
+
+firmware-common = { path = "crates/support/firmware-common" }
+ram-hot = { path = "crates/support/ram-hot" }
+settings = { path = "crates/support/settings" }
+
 crc32fast = { version = "1", default-features = false }
 defmt = "1"
-demo-ui = { path = "crates/demo-ui" }
-display = { path = "crates/display" }
 embassy-executor = "0.10"
 esp-hal = { version = "1.3", features = ["esp32p4"] }
-firmware-common = { path = "crates/firmware-common" }
 # The experimental RGB565 hooks must match Slint's software renderer.
 i-slint-renderer-software = { version = "=1.19.1", default-features = false, features = ["experimental"] }
-network = { path = "crates/network" }
-p4-runtime = { path = "crates/p4-runtime" }
-p4-system = { path = "crates/p4-system" }
-p4-wifi = { path = "crates/p4-wifi" }
-power-management = { path = "crates/power-management" }
-ram-hot = { path = "crates/ram-hot" }
-settings = { path = "crates/settings" }
 slint = { version = "=1.19.1", default-features = false, features = ["compat-1-18", "unsafe-single-threaded", "libm", "renderer-software"] }
-slint-backend = { path = "crates/slint-backend" }
-touch = { path = "crates/touch" }
-wireless = { path = "crates/wireless" }
 
 [profile.dev]
 opt-level = 2

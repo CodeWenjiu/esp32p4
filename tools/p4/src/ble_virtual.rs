@@ -31,7 +31,7 @@ impl Peer {
         let mut child = Command::new("python3")
             .args([
                 "-c",
-                include_str!("../../../crates/bluetooth/tests/peer.py"),
+                include_str!("../../../crates/connectivity/bluetooth/tests/peer.py"),
                 "--stream",
             ])
             .stdin(Stdio::piped())
