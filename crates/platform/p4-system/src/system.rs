@@ -1,4 +1,4 @@
-use crate::{Config, PowerPolicy, Sample, SystemMemory, sampling::Window};
+use crate::{Config, PowerPolicy, Sample, SystemMemory, runtime, sampling::Window};
 use embassy_executor::Spawner;
 use esp_hal::{
     peripherals::{Peripherals, TIMG1, TSENS},
@@ -11,8 +11,9 @@ pub use board_core::{
     p4::{DieTemperature, RuntimeParts, Soc},
     take_p4_soc,
 };
-pub use p4_runtime::{TaskTime, stack_usage, time};
+pub use embassy_time as time;
 pub use power_management::p4::{PSRAM_TIMING, Power, cpu_mhz};
+pub use runtime::{TaskTime, stack_usage};
 
 /// Exclusive startup handle. The HAL tokens are returned separately so that
 /// mapping a board never requires stealing or duplicating a peripheral.
@@ -26,7 +27,7 @@ impl System {
     /// This does not select any pins, start an executor or initialize TSENS.
     pub fn init(config: Config) -> (Self, Peripherals) {
         let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(boot_clocks()));
-        let power = Power::take_with_policy(p4_runtime::idle_micros, config.power)
+        let power = Power::take_with_policy(runtime::idle_micros, config.power)
             .expect("power manager already taken");
         (
             Self {
@@ -41,8 +42,8 @@ impl System {
     /// dynamic mode services the governor between polls and after WFI.
     pub fn run(self, parts: RuntimeParts, init: impl FnOnce(Context)) -> ! {
         let power = self.power;
-        let start = |spawner, timers: p4_runtime::Timers| {
-            let alarm_time = p4_runtime::start_time(spawner, timers.timer0);
+        let start = |spawner, timers: runtime::Timers| {
+            let alarm_time = runtime::start_time(spawner, timers.timer0);
             init(Context {
                 spawner,
                 power,
@@ -52,8 +53,8 @@ impl System {
             });
         };
         match self.policy {
-            PowerPolicy::Dynamic => p4_runtime::run_with_hook(parts, start, |_| power.service()),
-            PowerPolicy::Fixed(_) => p4_runtime::run(parts, start),
+            PowerPolicy::Dynamic => runtime::run_with_hook(parts, start, |_| power.service()),
+            PowerPolicy::Fixed(_) => runtime::run(parts, start),
         }
     }
 }

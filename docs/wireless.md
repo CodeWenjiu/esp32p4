@@ -52,7 +52,7 @@ SDIO 诊断与无线传输位于 `p4_wifi::sdio`，通过 `board_core::p4::SdioS
 
 ### `aic8800_probe`：异步配置 Function 1、状态采样与身份查询
 
-`aic8800_probe` 和 `aic8800_boot` 直接使用 [`p4_runtime::run`](../crates/platform/p4-runtime/src/lib.rs)，将 `soc.runtime` 交给运行时，并用 `timers.into_one_shots()` 保留两个独占通道做延时和总线超时控制；默认 `beat` 共享运行时 timer0 的 `Delay`。SDIO/AIC8800 驱动按 `embedded_hal_async::delay::DelayNs` 接收延时和超时。先读标准 CCCR 和公共 CIS FUNCE，以 1 位 400 kHz 开始，再按卡能力尝试 4 位 400 kHz 及 10/20 MHz。`aic8800_probe`、`just p4 sdio espp4-a timing --mhz 40` 和 `just p4 net ... --sdio 40` 自检继续测试 40 MHz；`aic8800_boot` 正常启动上限为 20 MHz，显式 F1 恢复固定 1 位 400 kHz。后两者在热启动时若卡保留了高速选择，先清除并回读确认。每档做 3 轮只读校验：F0 CMD53 字节模式按 `max_block` 分段读取 FUNCE 前 4 个数据字节，与 CMD52 结果逐字节比对。元组缺失、过短、子类型错误或 `max_block=0` 时停止；低速卡或无效速率不提频；40 MHz 需支持高速且 EHS 回读成功，首次失败即停止。保留 `F1 ready, block_size=512` 日志。
+`aic8800_probe` 和 `aic8800_boot` 直接使用 [`p4_system::runtime::run`](../crates/platform/p4-system/src/runtime.rs)，将 `soc.runtime` 交给运行时，并用 `timers.into_one_shots()` 保留两个独占通道做延时和总线超时控制；默认 `beat` 共享运行时 timer0 的 `Delay`。v3 的 HAL 定时器、`run`/`run_with_idle_hook`/`run_with_hook`、`start_time`、`Timers`、`OneShot` 与 [`runtime/alarm.rs`](../crates/platform/p4-system/src/runtime/alarm.rs) 由 `p4_system::runtime` 提供；底层是两代共享的无 HAL [`p4-runtime`](../crates/platform/p4-runtime/src/lib.rs) 执行器（统一 `__pender`、前台轮询与 WFI 计时，注入睡前准备和等待函数；v1.3 SYSTIMER 仍在 Mini 包），`p4_system::time` 等外部接口不变。SDIO/AIC8800 驱动按 `embedded_hal_async::delay::DelayNs` 接收延时和超时。先读标准 CCCR 和公共 CIS FUNCE，以 1 位 400 kHz 开始，再按卡能力尝试 4 位 400 kHz 及 10/20 MHz。`aic8800_probe`、`just p4 sdio espp4-a timing --mhz 40` 和 `just p4 net ... --sdio 40` 自检继续测试 40 MHz；`aic8800_boot` 正常启动上限为 20 MHz，显式 F1 恢复固定 1 位 400 kHz。后两者在热启动时若卡保留了高速选择，先清除并回读确认。每档做 3 轮只读校验：F0 CMD53 字节模式按 `max_block` 分段读取 FUNCE 前 4 个数据字节，与 CMD52 结果逐字节比对。元组缺失、过短、子类型错误或 `max_block=0` 时停止；低速卡或无效速率不提频；40 MHz 需支持高速且 EHS 回读成功，首次失败即停止。保留 `F1 ready, block_size=512` 日志。
 
 P4 复位不保证无线芯片复位。仅在首次 `CMD5(0)` 超时时，驱动用 CMD52 只读核对 D40LN 身份、F1 使能及就绪位和 512 字节块长，全部匹配才恢复已有会话，不假定 OCR 或 RCA。`resumed D40LN via CMD52` 表示成功。`sdio_probe` 流程不变。
 
@@ -182,7 +182,7 @@ just p4 probe espp4-a bt-rom --capture-ms 5000 --expect 'BT ROM: PASS' # 已烧�
 
 ### `bt_preflight`：新枚举冷启动预检
 
-[`bt_preflight`](../firmware/espp4-a/examples/bt_preflight.rs)（别名 `bt-preflight`，Cargo target/ELF `espp4-a-bt_preflight`）是异步 `p4-runtime` 示例，只做冷启动 ROM 预检；与[温机 HCI 探测](#蓝牙-hci-热探测)严格分开，不做热恢复、不接管热会话、不发 HCI。启动后自动执行一次，无需按 BOOT，每 3 秒重打缓存的成功或失败结果，不重发 SDIO 请求。可在断电重连后使用 `just p4 monitor espp4-a bt-preflight` 监听，不要用会复位 P4 的 `just p4 probe` 代替断电验证。本地镜像检查：
+[`bt_preflight`](../firmware/espp4-a/examples/bt_preflight.rs)（别名 `bt-preflight`，Cargo target/ELF `espp4-a-bt_preflight`）是异步 `p4_system::runtime` 示例，只做冷启动 ROM 预检；与[温机 HCI 探测](#蓝牙-hci-热探测)严格分开，不做热恢复、不接管热会话、不发 HCI。启动后自动执行一次，无需按 BOOT，每 3 秒重打缓存的成功或失败结果，不重发 SDIO 请求。可在断电重连后使用 `just p4 monitor espp4-a bt-preflight` 监听，不要用会复位 P4 的 `just p4 probe` 代替断电验证。本地镜像检查：
 
 ```sh
 just p4 check espp4-a bt-preflight
@@ -604,7 +604,7 @@ just test
 
 **诊断入口**：使用随机不存在的 SSID 分别运行 `just stress` 和 `just bench`，两者均完成串口握手、热接管和扫描，收到 `no matching AP` 后按预期非零退出。完整通过 30 轮的连续自检、HTTP 重试、基准收发、GTK 更新、资源池与 TCP 监听器、重连策略仅有主机测试或模拟覆盖，尚未在本版实板验证。
 
-以下“实板已验证”记录采集于抽取 `p4-runtime` 和合并 `aic8800_identity` 示例之前，不属于上述 `69f62f2` 基线。
+以下“实板已验证”记录采集于拆分共享 `p4-runtime` 执行器/`p4_system::runtime` 并合并 `aic8800_identity` 示例之前，不属于上述 `69f62f2` 基线。
 
 - **实板已验证**：P4 v3.2 上主机烧录工具曾以 `p4flash` 名称验证 `async_probe`、`sdio_probe`；当前统一由 `just p4 flash` / `just p4 run` 调用该工具。`sdio_probe` 只读枚举正常；`aic8800_probe` 的正常枚举与 P4 热恢复均通过 4 位 40 MHz 链路和 F1 状态读取，实测 `CCCR rev=3 caps=0x1f`、`speed=0x01/0x03`、F0 FUNCE `[0,1,0,90]`、`pending=0x10 Q1=0x00 misc=0x00`；独立身份查询两次读到 `chip_word=0x67038819 sub_word=0x88190002`；`aic8800_boot` 收到 CINIT、PATCH、54 条表项确认，热恢复 `LMAC=0x06090101`、`features=0x01e877d7`、32 个 STA、4 个 VIF，多次被动扫描返回 40–41 条。
 - **主机测试覆盖**：见[协议与主机测试](#协议与主机测试)，包含 `mux` 双虚拟端口主机测试；模拟设备和对端不能验证真实网络、硬件时序或实板双无线并发。

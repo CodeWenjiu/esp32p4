@@ -1,6 +1,7 @@
-//! Shared contract for the 16 MiB factory layout used by the firmware and p4.
-//! Settings occupy the first 64 KiB after factory, not NVS or an app sector.
-pub const CAPACITY: usize = 16 * 1024 * 1024;
+//! espflash 4.7 caps the default factory partition at 0xfa0000 bytes on
+//! both 16 and 32 MiB flash. Never extend it based on physical capacity.
+//! Only ESPP4-A currently writes settings in the first 64 KiB after factory.
+pub const MIN_CAPACITY: usize = 16 * 1024 * 1024;
 pub const TABLE: u32 = 0x8000;
 pub const FACTORY: u32 = 0x10000;
 pub const FACTORY_SIZE: usize = 0xfa0000;
@@ -8,7 +9,7 @@ pub const SETTINGS: u32 = 0xfb0000;
 pub const SETTINGS_SIZE: usize = 0x10000;
 
 const _: () = assert!(FACTORY as usize + FACTORY_SIZE == SETTINGS as usize);
-const _: () = assert!(SETTINGS as usize + SETTINGS_SIZE <= CAPACITY);
+const _: () = assert!(SETTINGS as usize + SETTINGS_SIZE <= MIN_CAPACITY);
 
 /// Translate a nonempty region-relative access without allowing wraparound.
 pub fn settings_address(offset: usize, len: usize) -> Option<u32> {

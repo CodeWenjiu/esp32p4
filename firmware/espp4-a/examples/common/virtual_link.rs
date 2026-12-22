@@ -2,7 +2,7 @@
 use bluetooth::{H4, TransportError};
 use board::{Console, smartarduino::DebugRx};
 use core::cell::{Cell, RefCell};
-use p4_runtime::time::Timer;
+use p4_system::time::Timer;
 use wireless::provision::virtual_hci::{Direction::*, HEADER, MAX};
 
 struct Reader {

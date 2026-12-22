@@ -1,11 +1,13 @@
 //! Shared image layout, boot diagnostics and memory reservations.
-//! Applications choose their executor and network drivers independently.
+//! Board entry points provide the console and select which services to start.
 #![no_std]
 
 #[cfg(target_os = "none")]
 use core::hint::spin_loop;
 
 pub mod flash_layout;
+#[cfg(target_os = "none")]
+pub mod monitor;
 pub mod psram;
 
 #[cfg(target_os = "none")]

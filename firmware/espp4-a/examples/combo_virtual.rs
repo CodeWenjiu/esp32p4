@@ -14,10 +14,8 @@ use board::{
 use core::cell::Cell;
 use embassy_futures::join::join;
 use firmware_common::psram::{FutureSlot, Psram};
-use p4_runtime::{
-    self as runtime,
-    time::{Delay, Timer},
-};
+use p4_system::runtime::{run, start_time};
+use p4_system::time::{Delay, Timer};
 use p4_wifi::sdio::{Channel, RxBuffer, WirelessHost, link::Speed};
 use wireless::aic8800::{
     fullmac::{Radio, Transport},
@@ -44,8 +42,8 @@ fn main() -> ! {
         host: psram.reserve_future().expect("BLE host"),
     };
     let host = WirelessHost::new(devices.network).expect("SDHOST");
-    runtime::run(soc.runtime, |spawner, timers| {
-        runtime::start_time(spawner, timers.timer0);
+    run(soc.runtime, |spawner, timers| {
+        start_time(spawner, timers.timer0);
         spawner.spawn(session(host, devices.debug_rx, buffers).expect("combo task"));
     })
 }

@@ -10,7 +10,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_futures::select::{Either, select};
 use esp_hal::timer::{OneShotTimer, timg::Timer};
 use firmware_common as _;
-use p4_runtime::{self as runtime, time};
+use p4_system::runtime::{run_with_idle_hook, start_time};
+use p4_system::time;
 
 static IDLE_RETURNS: AtomicU32 = AtomicU32::new(0);
 
@@ -18,10 +19,10 @@ static IDLE_RETURNS: AtomicU32 = AtomicU32::new(0);
 fn main() -> ! {
     let peripherals = esp_hal::init(Default::default());
     let Board { soc, devices } = Board::<P4DevKit>::new(peripherals);
-    runtime::run_with_idle_hook(
+    run_with_idle_hook(
         soc.runtime,
         |spawner, timers| {
-            runtime::start_time(spawner, timers.timer0);
+            start_time(spawner, timers.timer0);
             spawner.spawn(heartbeat(timers.timer1).expect("heartbeat already spawned"));
             spawner.spawn(monitor_boot(devices.boot).expect("BOOT monitor already spawned"));
         },

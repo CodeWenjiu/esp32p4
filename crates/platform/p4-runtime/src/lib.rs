@@ -1,85 +1,72 @@
-//! Single-core ESP32-P4 runtime. This crate supplies the binary's only Embassy
-//! pender. Do not enable another executor platform or start the second core.
+//! One Embassy executor on the boot hart, independent of the P4 revision.
 #![no_std]
-
-mod alarm;
-mod executor;
-mod metrics;
-
-pub use alarm::start_time;
-pub use embassy_time as time;
-pub use metrics::{TaskTime, stack_usage};
-
-use embassy_executor::Spawner;
-use esp_hal::{
-    Async,
-    peripherals::TIMG1,
-    timer::{
-        OneShotTimer,
-        timg::{Timer, TimerGroup},
-    },
+use core::{
+    ptr,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
+use embassy_executor::{Spawner, raw};
+use embassy_time::Instant;
+use static_cell::StaticCell;
 
-use board_core::p4::RuntimeParts;
+static READY: AtomicBool = AtomicBool::new(false);
+static IDLE_US: AtomicU32 = AtomicU32::new(0);
 
-pub use executor::{Step, idle_micros};
-
-pub type OneShot = OneShotTimer<'static, Async>;
-
-/// Exclusive TIMG0 channels. TIMG1 stays unconfigured for two-channel applications.
-pub struct Timers {
-    pub timer0: Timer<'static>,
-    pub timer1: Timer<'static>,
-    pub timg1: TIMG1<'static>,
+/// Cumulative boot-hart WFI time. Use wrapping subtraction between samples
+/// less than 2^32 microseconds apart. Interrupt handlers are not idle time.
+pub fn idle_micros() -> u32 {
+    IDLE_US.load(Ordering::Relaxed)
 }
 
-impl Timers {
-    pub fn into_four_one_shots(self) -> [OneShot; 4] {
-        let extra = TimerGroup::new(self.timg1);
-        [self.timer0, self.timer1, extra.timer0, extra.timer1]
-            .map(|timer| OneShotTimer::new(timer).into_async())
-    }
-
-    pub fn into_one_shots(self) -> (OneShot, OneShot) {
-        (
-            OneShotTimer::new(self.timer0).into_async(),
-            OneShotTimer::new(self.timer1).into_async(),
-        )
-    }
+// SAFETY: this is the binary's sole Embassy platform. An interrupt can enqueue
+// work but must never poll the executor or touch thread-local UI state.
+#[unsafe(export_name = "__pender")]
+fn pend(_: *mut ()) {
+    READY.store(true, Ordering::Release);
 }
 
-/// Spawn tasks once, then poll them cooperatively on the boot hart after
-/// `init` returns. Complete blocking peripheral setup before entering the loop.
-pub fn run(parts: RuntimeParts, init: impl FnOnce(Spawner, Timers)) -> ! {
-    run_with_hook(parts, init, |_| {})
+/// Foreground boundaries outside the executor poll and the masked WFI section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    PollComplete,
+    IdleReturn,
 }
 
-/// Like [`run`], with a diagnostic hook after each return from WFI. This is
-/// not a task poll or a timer tick; multiple tasks can run per wakeup.
-pub fn run_with_idle_hook(
-    parts: RuntimeParts,
-    init: impl FnOnce(Spawner, Timers),
-    mut on_idle_return: impl FnMut(),
+/// Run once on the boot hart. `prepare_sleep` services deadlines with MIE
+/// masked and may wake tasks. `wait` must not unmask interrupts. `on_step`
+/// runs outside the masked region, including when a task keeps rescheduling.
+pub fn run(
+    init: impl FnOnce(Spawner),
+    mut prepare_sleep: impl FnMut(),
+    mut wait: impl FnMut(),
+    mut on_step: impl FnMut(Step),
 ) -> ! {
-    run_with_hook(parts, init, |step| {
-        if step == Step::IdleReturn {
-            on_idle_return();
+    static EXECUTOR: StaticCell<raw::Executor> = StaticCell::new();
+    let executor = EXECUTOR.init(raw::Executor::new(ptr::null_mut()));
+    init(executor.spawner());
+    loop {
+        // Clear before polling so a self-wake schedules the next pass.
+        if READY.swap(false, Ordering::Acquire) {
+            // SAFETY: the only poll site is this non-reentrant foreground loop
+            // on the same hart that created the static executor.
+            unsafe { executor.poll() };
+            // A runnable task may keep requeueing itself without ever entering WFI.
+            on_step(Step::PollComplete);
         }
-    })
-}
-
-/// Service short, synchronous foreground work after every executor poll and
-/// after each WFI. The hook must not block, poll tasks or assume an idle bus.
-pub fn run_with_hook(
-    parts: RuntimeParts,
-    init: impl FnOnce(Spawner, Timers),
-    on_step: impl FnMut(Step),
-) -> ! {
-    let group = TimerGroup::new(parts.timg0);
-    let timers = Timers {
-        timer0: group.timer0,
-        timer1: group.timer1,
-        timg1: parts.timg1,
-    };
-    executor::run(|spawner| init(spawner, timers), on_step)
+        // Mask MIE only: a pending enabled interrupt still wakes WFI. A P4
+        // critical section may raise the interrupt threshold and prevent wakeup.
+        let slept = riscv::interrupt::machine::free(|| {
+            prepare_sleep();
+            if READY.load(Ordering::Acquire) {
+                return false;
+            }
+            let start = Instant::now().as_micros() as u32;
+            wait();
+            let end = Instant::now().as_micros() as u32;
+            IDLE_US.fetch_add(end.wrapping_sub(start), Ordering::Relaxed);
+            true
+        });
+        if slept {
+            on_step(Step::IdleReturn);
+        }
+    }
 }

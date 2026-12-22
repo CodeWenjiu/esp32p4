@@ -5,6 +5,8 @@ use super::*;
 const MAC: &str = "02:aa:bb:cc:dd:01";
 const VID: u16 = 0x1a86;
 const PID: u16 = 0x7523;
+const JTAG_VID: u16 = 0x303a;
+const JTAG_PID: u16 = 0x1001;
 
 fn port(name: &str, serial: Option<&str>, location: Option<&str>) -> Port {
     Port {
@@ -164,31 +166,66 @@ fn listen_finds_split_banner_and_rejects_partial_banner() {
 }
 
 #[test]
-fn choose_auto_selects_unique_ch340x() {
-    let ports = [port("/dev/ttyUSB0", None, None)];
-    assert_eq!(choose(&ports, None, None).unwrap().name, "/dev/ttyUSB0");
+fn choose_auto_selects_unique_matching_console() {
+    let uart = [port("/dev/ttyUSB0", None, None)];
+    assert_eq!(
+        choose(&uart, None, Console::Uart, None).unwrap().name,
+        "/dev/ttyUSB0"
+    );
+    let jtag = [usb_port("/dev/ttyACM0", JTAG_VID, JTAG_PID, None, None)];
+    assert_eq!(
+        choose(&jtag, None, Console::UsbSerialJtag, None)
+            .unwrap()
+            .name,
+        "/dev/ttyACM0"
+    );
 }
 
 #[test]
 fn choose_rejects_without_terminal_when_selection_is_needed() {
     let empty: [Port; 0] = [];
-    let error = choose(&empty, None, None).unwrap_err().to_string();
-    assert!(error.contains("no USB UART found"), "{error}");
+    let error = choose(&empty, None, Console::Uart, None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no USB serial port found"), "{error}");
 
     let unknown = [usb_port("/dev/ttyACM0", VID, PID + 1, None, None)];
-    let error = choose(&unknown, None, None).unwrap_err().to_string();
+    let error = choose(&unknown, None, Console::Uart, None)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("cannot select"), "{error}");
 
-    let multiple = [
-        port("/dev/ttyUSB0", Some("SER-1"), None),
-        port("/dev/ttyUSB1", Some("SER-2"), None),
-    ];
-    let error = choose(&multiple, None, None).unwrap_err().to_string();
-    assert!(error.contains("cannot select"), "{error}");
+    for (ports, console) in [
+        (
+            vec![usb_port("/dev/ttyACM0", JTAG_VID, JTAG_PID, None, None)],
+            Console::Uart,
+        ),
+        (
+            vec![port("/dev/ttyUSB0", None, None)],
+            Console::UsbSerialJtag,
+        ),
+        (
+            vec![
+                port("/dev/ttyUSB0", Some("SER-1"), None),
+                port("/dev/ttyUSB1", Some("SER-2"), None),
+            ],
+            Console::Uart,
+        ),
+        (
+            vec![
+                usb_port("/dev/ttyACM0", JTAG_VID, JTAG_PID, Some("SER-1"), None),
+                usb_port("/dev/ttyACM1", JTAG_VID, JTAG_PID, Some("SER-2"), None),
+            ],
+            Console::UsbSerialJtag,
+        ),
+    ] {
+        let error = choose(&ports, None, console, None).unwrap_err().to_string();
+        assert!(error.contains("cannot select"), "{error}");
+    }
 
     let ports = [port("/dev/ttyUSB0", Some("SER-1"), None)];
     let missing = binding(Some("SER-9"), None);
-    let error = choose(&ports, Some(&missing), None)
+    let error = choose(&ports, Some(&missing), Console::Uart, None)
         .unwrap_err()
         .to_string();
     assert!(error.contains("cannot select"), "{error}");
@@ -198,7 +235,7 @@ fn choose_rejects_without_terminal_when_selection_is_needed() {
         port("/dev/ttyUSB0", Some("SER-1"), None),
         port("/dev/ttyUSB1", Some("SER-1"), None),
     ];
-    let error = choose(&duplicates, Some(&ambiguous), None)
+    let error = choose(&duplicates, Some(&ambiguous), Console::Uart, None)
         .unwrap_err()
         .to_string();
     assert!(error.contains("cannot select"), "{error}");
@@ -211,7 +248,7 @@ fn choose_retries_until_valid_number() {
         usb_port("/dev/ttyUSB1", 0x10, 0x21, Some("SER-2"), None),
     ];
     let mut input = io::Cursor::new(b"junk\n0\n3\n 2 \n");
-    let chosen = choose(&ports, None, Some(&mut input)).unwrap();
+    let chosen = choose(&ports, None, Console::Uart, Some(&mut input)).unwrap();
     assert_eq!(chosen.name, "/dev/ttyUSB1");
 }
 
@@ -223,7 +260,7 @@ fn choose_cancels_on_empty_line_or_eof() {
     ];
     for text in [&b"\n"[..], &b"   \n"[..], &b"0\n\n"[..], &b""[..]] {
         let mut input = io::Cursor::new(text);
-        let error = choose(&ports, None, Some(&mut input))
+        let error = choose(&ports, None, Console::Uart, Some(&mut input))
             .unwrap_err()
             .to_string();
         assert!(error.contains("cancelled"), "{error}");
@@ -237,7 +274,7 @@ fn choose_binding_unique_match_skips_prompt() {
         port("/dev/ttyUSB1", Some("SER-1"), Some("pci-0:1")),
     ];
     let bound = binding(Some("SER-1"), Some("pci-0:1"));
-    let chosen = choose(&ports, Some(&bound), None).unwrap();
+    let chosen = choose(&ports, Some(&bound), Console::Uart, None).unwrap();
     assert_eq!(chosen.name, "/dev/ttyUSB1");
 }
 

@@ -11,12 +11,14 @@ wireless.workspace = true
 console = "0.16"
 pbkdf2 = "0.12"
 sha1 = "0.10"
+sha2 = "0.11"
 zeroize = "1.8"
 clap = { version = "4", features = ["derive", "env"] }
 # The interactive monitor is not covered by espflash's semver guarantees.
 espflash = { version = "=4.7.0", default-features = false, features = ["cli"] }
 md-5 = "0.11"
 miette = "7"
+object = { version = "0.40", default-features = false, features = ["read_core", "elf", "std"] }
 serialport = { version = "4", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -10,6 +10,7 @@ name = "espp4-a"
 description = "SmartArduino ESPP4-A DevKit v1.1"
 
 [package.metadata.board.aliases]
+system = "example:p4-monitor"
 ui = "bin:espp4-a-beat"
 beat = "bin:espp4-a-beat"
 async = "example:espp4-a-async_probe"
@@ -31,6 +32,10 @@ name = "espp4-a-beat"
 path = "src/main.rs"
 bench = false
 test = false
+
+[[example]]
+name = "p4-monitor"
+path = "examples/monitor.rs"
 
 [[example]]
 name = "espp4-a-async_probe"
@@ -114,6 +119,6 @@ display.workspace = true
 firmware-coprocessor = { path = "../coprocessor" }
 libm = "0.2"
 micromath = "2.2"
-p4-runtime.workspace = true
+
 power-management.workspace = true
 static_cell = "2"

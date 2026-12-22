@@ -2,6 +2,8 @@
 #![no_std]
 
 #[cfg(target_os = "none")]
+pub mod runtime;
+#[cfg(target_os = "none")]
 mod system;
 #[cfg(target_os = "none")]
 pub use system::*;

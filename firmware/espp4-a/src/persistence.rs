@@ -64,7 +64,7 @@ pub fn init(token: FLASH<'static>, spawner: Spawner, power: &'static Power) -> u
         return fallback;
     };
     let mut table = [0u32; 1024];
-    if flash.capacity() != layout::CAPACITY
+    if flash.capacity() != board::smartarduino::P4DevKit::FLASH_BYTES
         || efuse::flash_encryption()
         || flash.read(layout::TABLE, &mut table).is_err()
         || !layout::matches_table(bytemuck::cast_slice(&table))

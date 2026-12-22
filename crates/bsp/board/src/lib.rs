@@ -2,10 +2,16 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "none")]
+mod console;
+#[cfg(target_os = "none")]
+pub use console::dropped_frames as dropped_log_frames;
 #[cfg(any(target_os = "none", test))]
 mod log_queue;
 #[cfg(target_os = "none")]
 pub mod smartarduino;
+#[cfg(target_os = "none")]
+pub mod spotpear;
 
 #[cfg(target_os = "none")]
 pub use board_core::p4;

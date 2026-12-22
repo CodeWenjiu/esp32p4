@@ -12,12 +12,13 @@ mod combo;
 mod coprocessor_probe;
 mod devices;
 mod flash;
+mod ram;
 #[cfg(test)]
 mod tests;
 mod wifi;
 mod workspace;
 
-use cli::{Action, Cli, FlashMode, Provision, Request};
+use cli::{Action, Cli, Provision, Request};
 use flash::image::{FACTORY, image};
 use flash::{Progress, preflight, transport, write_app};
 
@@ -25,36 +26,31 @@ fn main() -> Result<()> {
     Cli::parse().run()
 }
 
-pub(crate) fn check_local(elf: Vec<u8>, mode: FlashMode) -> Result<()> {
-    let image = image(&elf)?;
-    let progress = Progress::new();
-    progress.log(format_args!(
-        "ESP32-P4 app: {} bytes at {FACTORY:#x}, minimum revision {}.{}",
-        image.app.size(),
-        image.min_rev / 100,
-        image.min_rev % 100
-    ));
-    progress.log(format_args!(
-        "flash transport: {}",
-        if image.use_stub(mode) {
-            "RAM stub"
-        } else {
-            "ROM"
-        }
-    ));
-    Ok(())
-}
-
 pub(crate) fn execute(request: Request, port: Option<String>, baud: u32) -> Result<()> {
-    let (elf_path, binding_path) = request.source.resolve()?;
+    let (elf_path, binding_path, hardware) = request.source.resolve()?;
     let elf = fs::read(&elf_path)
         .into_diagnostic()
         .wrap_err_with(|| format!("read firmware ELF {}", elf_path.display()))?;
-    let image = image(&elf)?;
+    if let Some(early) = flash::mini_v1::image(&elf)? {
+        return early.execute(&request, port.as_deref(), binding_path.as_deref(), hardware);
+    }
+    // Reject unmarked v1.3/legacy ELFs here rather than treating them as normal
+    // applications: the generic path requires esp-hal metadata and an app descriptor.
+    miette::ensure!(
+        request.action != Action::Ram,
+        "not a v1.3 Mini application; refusing to reset"
+    );
+    let image = image(&elf, hardware.flash_mib)?;
     let mut progress = Progress::new();
     progress.log(format_args!(
-        "ESP32-P4 app: {} bytes at {FACTORY:#x}, minimum revision {}.{}",
+        "ESP32-P4 app: {} bytes at {FACTORY:#x}, {} MiB flash{}, minimum revision {}.{}",
         image.app.size(),
+        hardware.flash_mib,
+        if binding_path.is_none() {
+            " (default for boardless --elf)"
+        } else {
+            ""
+        },
         image.min_rev / 100,
         image.min_rev % 100
     ));
@@ -74,7 +70,7 @@ pub(crate) fn execute(request: Request, port: Option<String>, baud: u32) -> Resu
         })
         .transpose()?;
     let binding = devices::Binding::load(binding_path.as_deref())?;
-    let (port, adapter) = devices::select(port.as_deref(), binding.as_ref())?;
+    let (port, adapter) = devices::select(port.as_deref(), binding.as_ref(), hardware.console)?;
     if request.action == Action::Monitor {
         let (mut parser, duration) =
             capture.ok_or_else(|| miette::miette!("missing capture duration"))?;

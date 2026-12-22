@@ -2,11 +2,10 @@
 #![no_std]
 #![no_main]
 
-use board::{
-    Board, Button,
-    smartarduino::{Boot, P4DevKit},
-};
-use p4_runtime as runtime;
+#[path = "common/radio_probe.rs"]
+mod radio_probe;
+use board::{Button, smartarduino::Boot};
+use p4_system::runtime::Timers;
 use p4_wifi::sdio::{
     Progress, WirelessHost,
     link::{Event, Speed},
@@ -14,21 +13,11 @@ use p4_wifi::sdio::{
 
 #[esp_hal::main]
 fn main() -> ! {
-    let Board { soc, devices } = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
-    let host = match WirelessHost::new(devices.network) {
-        Ok(host) => host,
-        Err(err) => {
-            defmt::error!("AIC: SDHOST setup: {}", defmt::Debug2Format(&err));
-            firmware_common::monitor_boot(devices.boot)
-        }
-    };
-    runtime::run(soc.runtime, |spawner, timers| {
-        spawner.spawn(probe(host, timers, devices.boot).expect("probe already spawned"));
-    })
+    radio_probe::run("AIC", probe)
 }
 
 #[embassy_executor::task]
-async fn probe(mut host: WirelessHost, timers: runtime::Timers, mut button: Boot) {
+async fn probe(mut host: WirelessHost, timers: Timers, mut button: Boot) {
     let (mut delay, timeout) = timers.into_one_shots();
     defmt::info!("AIC: async SDIO slot 1, 400 kHz, 1-bit");
     let mut device = match host

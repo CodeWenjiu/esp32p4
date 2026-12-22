@@ -1,0 +1,104 @@
+//! A single integrated Embassy queue and one 16 MHz SYSTIMER comparator.
+use core::{cell::RefCell, task::Waker};
+use critical_section::Mutex;
+use embassy_time_driver::Driver;
+use embassy_time_queue_utils::queue_integrated::Queue;
+use esp32p4::{HP_SYS_CLKRST, SYSTIMER, systimer::RegisterBlock};
+
+struct Clock(Mutex<RefCell<Queue>>);
+embassy_time_driver::time_driver_impl!(static CLOCK: Clock = Clock(Mutex::new(RefCell::new(Queue::new()))));
+
+fn timer() -> &'static RegisterBlock {
+    // SAFETY: only the foreground accesses the counter and comparator. The
+    // assembly handler masks and acknowledges TARGET0 but never latches time.
+    unsafe { &*SYSTIMER::PTR }
+}
+
+pub fn init() {
+    // SAFETY: only called at startup, before unmasking the CLIC.
+    let clocks = unsafe { HP_SYS_CLKRST::steal() };
+    clocks
+        .soc_clk_ctrl2()
+        .modify(|_, w| w.systimer_apb_clk_en().set_bit());
+    clocks.peri_clk_ctrl21().modify(|_, w| {
+        w.systimer_clk_src_sel()
+            .clear_bit()
+            .systimer_clk_en()
+            .set_bit()
+    });
+    clocks
+        .hp_rst_en1()
+        .modify(|_, w| w.rst_en_stimer().clear_bit());
+    let t = timer();
+    t.int_ena().reset();
+    t.conf().write(|w| {
+        w.timer_unit0_work_en()
+            .clear_bit()
+            .target0_work_en()
+            .clear_bit()
+    });
+    t.unit0load().hi().write(|w| w.load_hi().set(0));
+    t.unit0load().lo().write(|w| w.load_lo().set(0));
+    t.unit_load(0).write(|w| w.load().set_bit());
+    t.target0_conf().reset(); // one shot, unit 0
+    t.int_clr().write(|w| w.target(0).clear_bit_by_one());
+    t.conf().modify(|_, w| {
+        w.timer_unit0_core0_stall_en()
+            .clear_bit()
+            .timer_unit0_core1_stall_en()
+            .clear_bit()
+            .timer_unit0_work_en()
+            .set_bit()
+    });
+}
+
+pub fn micros() -> u64 {
+    let t = timer();
+    t.unit0_op().write(|w| w.update().set_bit());
+    while !t.unit0_op().read().value_valid().bit() {}
+    let value = t.unit0_value();
+    let hi = value.hi().read().bits();
+    let lo = value.lo().read().bits();
+    // 40 MHz XTAL / 2.5, independent of the bootloader's CPU clock.
+    ((u64::from(hi) << 32) | u64::from(lo)) >> 4
+}
+
+impl Driver for Clock {
+    fn now(&self) -> u64 {
+        micros()
+    }
+
+    fn schedule_wake(&self, at: u64, waker: &Waker) {
+        // All tasks run on the foreground executor. Recompute the earliest
+        // deadline at the next idle boundary, not once per insertion.
+        critical_section::with(|cs| {
+            self.0.borrow_ref_mut(cs).schedule_wake(at, waker);
+        });
+    }
+}
+
+/// Called with MIE masked. Expiration wakes tasks via __pender, never in the ISR.
+pub fn prepare_sleep() {
+    let t = timer();
+    t.int_ena().reset();
+    t.conf().modify(|_, w| w.target0_work_en().clear_bit());
+    t.int_clr().write(|w| w.target(0).clear_bit_by_one());
+    loop {
+        let at = critical_section::with(|cs| CLOCK.0.borrow_ref_mut(cs).next_expiration(micros()));
+        if at == u64::MAX {
+            return;
+        }
+        let ticks = at << 4;
+        t.trgt(0).hi().write(|w| w.hi().set((ticks >> 32) as u32));
+        t.trgt(0).lo().write(|w| w.lo().set(ticks as u32));
+        t.comp_load(0).write(|w| w.load().set_bit());
+        t.conf().modify(|_, w| w.target0_work_en().set_bit());
+        if at > micros() {
+            t.int_ena().write(|w| w.target(0).set_bit());
+            return;
+        }
+        // The deadline elapsed while programming the comparator.
+        t.conf().modify(|_, w| w.target0_work_en().clear_bit());
+        t.int_clr().write(|w| w.target(0).clear_bit_by_one());
+    }
+}

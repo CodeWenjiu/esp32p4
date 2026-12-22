@@ -416,3 +416,82 @@ fn accepts_real_cargo_metadata_null_and_lists_boards() {
     );
     assert!(parse(ws(vec![invalid])).is_err());
 }
+
+#[test]
+fn hardware_defaults_validates_and_merges() {
+    let hw_default = parse(ws(vec![one()])).unwrap().hardware("one").unwrap();
+    assert_eq!(
+        hw_default,
+        Hardware {
+            flash_mib: 16,
+            console: Console::Uart
+        }
+    );
+    assert!(parse(ws(vec![one()])).unwrap().hardware("missing").is_err());
+
+    let explicit = pkg(
+        "w/hw",
+        "firmware-hw",
+        json!({"name": "hw", "flash_mib": 32, "console": "usb-serial-jtag"}),
+        vec![exe("firmware-hw", "bin")],
+    );
+    let hw = Hardware {
+        flash_mib: 32,
+        console: Console::UsbSerialJtag,
+    };
+    assert_eq!(
+        parse(ws(vec![explicit])).unwrap().hardware("hw").unwrap(),
+        hw
+    );
+
+    let single = |field: &str, value: Value, ok: bool| {
+        let mut meta = json!({"name": "t"});
+        meta[field] = value.clone();
+        let board = pkg("w/t", "firmware-t", meta, vec![exe("firmware-t", "bin")]);
+        assert_eq!(parse(ws(vec![board])).is_ok(), ok, "{field}={value}");
+    };
+    for (value, ok) in [
+        (json!(16), true),
+        (json!(32), true),
+        (json!(8), false),
+        (json!(64), false),
+        (json!("32"), false),
+        (json!(16.0), false),
+    ] {
+        single("flash_mib", value, ok);
+    }
+    for (value, ok) in [
+        (json!("uart"), true),
+        (json!("usb-serial-jtag"), true),
+        (json!("usb"), false),
+        (json!(1), false),
+    ] {
+        single("console", value, ok);
+    }
+
+    let flash = pkg(
+        "w/a",
+        "firmware-a",
+        json!({"name": "hw", "flash_mib": 32}),
+        vec![exe("firmware-a", "bin")],
+    );
+    let console = pkg(
+        "w/b",
+        "firmware-b",
+        json!({"name": "hw", "console": "usb-serial-jtag"}),
+        vec![exe("firmware-b", "bin")],
+    );
+    assert_eq!(
+        parse(ws(vec![flash.clone(), console.clone()]))
+            .unwrap()
+            .hardware("hw")
+            .unwrap(),
+        hw
+    );
+    let mut bad_flash = console.clone();
+    bad_flash["metadata"]["board"]["flash_mib"] = json!(16);
+    assert!(parse(ws(vec![flash.clone(), bad_flash])).is_err());
+    let mut bad_console = flash;
+    bad_console["metadata"]["board"]["console"] = json!("uart");
+    assert!(parse(ws(vec![bad_console, console])).is_err());
+}

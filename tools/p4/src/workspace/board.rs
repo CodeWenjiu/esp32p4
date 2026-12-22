@@ -25,6 +25,29 @@ impl Target {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Console {
+    #[default]
+    Uart,
+    UsbSerialJtag,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Hardware {
+    pub flash_mib: u8,
+    pub console: Console,
+}
+
+impl Default for Hardware {
+    fn default() -> Self {
+        Self {
+            flash_mib: 16,
+            console: Console::Uart,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Catalog {
     pub root: PathBuf,
@@ -38,6 +61,8 @@ struct Board {
     aliases: BTreeMap<String, String>,
     default: Option<String>,
     targets: BTreeMap<String, Target>,
+    flash_mib: Option<u8>,
+    console: Option<Console>,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +101,8 @@ struct Declaration {
     aliases: BTreeMap<String, String>,
     default: Option<String>,
     targets: Option<Vec<String>>,
+    flash_mib: Option<u8>,
+    console: Option<Console>,
 }
 
 pub(crate) fn valid_board_name(name: &str) -> bool {
@@ -129,6 +156,19 @@ impl Board {
         if !d.is_empty() && !self.description.is_empty() && self.description != d {
             bail!("{}: conflicting descriptions", decl.name);
         }
+        if let Some(flash_mib) = decl.flash_mib {
+            if !matches!(flash_mib, 16 | 32) {
+                bail!("{context}: flash_mib must be 16 or 32 (got {flash_mib})");
+            }
+            if self.flash_mib.is_some_and(|current| current != flash_mib) {
+                bail!("{}: conflicting flash_mib", decl.name);
+            }
+        }
+        if let Some(console) = decl.console
+            && self.console.is_some_and(|current| current != console)
+        {
+            bail!("{}: conflicting console", decl.name);
+        }
         if !self.packages.insert(package.name.clone()) {
             bail!("{}: declared twice in one package", decl.name);
         }
@@ -137,6 +177,12 @@ impl Board {
         }
         if self.description.is_empty() {
             self.description = d.to_owned();
+        }
+        if let Some(flash_mib) = decl.flash_mib {
+            self.flash_mib = Some(flash_mib);
+        }
+        if let Some(console) = decl.console {
+            self.console = Some(console);
         }
         self.aliases.extend(decl.aliases.clone());
         for (target, selector) in exes.iter().zip(&available) {
@@ -213,6 +259,15 @@ impl Catalog {
             join_keys(self.boards.keys())
         );
         Ok(())
+    }
+
+    pub(crate) fn hardware(&self, name: &str) -> Result<Hardware> {
+        self.require_board(name)?;
+        let board = &self.boards[name];
+        Ok(Hardware {
+            flash_mib: board.flash_mib.unwrap_or(16),
+            console: board.console.unwrap_or_default(),
+        })
     }
 
     pub fn resolve(&self, board: &str, selector: &str) -> Result<&Target> {

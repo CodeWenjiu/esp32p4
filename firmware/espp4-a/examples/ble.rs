@@ -11,10 +11,8 @@ use board::{
     smartarduino::{DebugRx, P4DevKit},
 };
 use firmware_common as _;
-use p4_runtime::{
-    self as runtime,
-    time::{Duration, with_timeout},
-};
+use p4_system::runtime::{run, start_time};
+use p4_system::time::{Duration, with_timeout};
 use p4_wifi::sdio::{RxBuffer, WirelessHost};
 use static_cell::ConstStaticCell;
 use wireless::{
@@ -36,8 +34,8 @@ fn main() -> ! {
             firmware_common::monitor_boot(devices.boot)
         }
     };
-    runtime::run(soc.runtime, |spawner, timers| {
-        runtime::start_time(spawner, timers.timer0);
+    run(soc.runtime, |spawner, timers| {
+        start_time(spawner, timers.timer0);
         spawner
             .spawn(session(host, devices.debug_rx, soc.entropy).expect("BLE task already spawned"));
     })

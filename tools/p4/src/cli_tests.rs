@@ -70,6 +70,24 @@ fn ble_frame(r: &Request) -> &Frame {
 }
 
 #[test]
+fn ram_requires_a_named_target_and_never_accepts_an_external_elf() {
+    let cli = parse(&words(
+        "ram spotpear-mini mini-v1 --release --port /dev/ttyACM0",
+    ))
+    .unwrap();
+    assert_eq!(cli.port.as_deref(), Some("/dev/ttyACM0"));
+    let request = cli.command.request().unwrap();
+    assert_eq!(request.action, Action::Ram);
+    assert!(request.source.is_workspace_build("spotpear-mini"));
+    assert_eq!(request.source.app.as_deref(), Some("mini-v1"));
+    assert!(request.source.release);
+    assert!(!request.use_stub(256 * 1024));
+    reject_words("ram spotpear-mini");
+    reject_words("ram spotpear-mini mini-v1 --elf arbitrary.elf");
+    reject_words("ram spotpear-mini mini-v1 --stub");
+}
+
+#[test]
 fn clap_and_device_boundaries() {
     Cli::command().debug_assert();
     let c = parse(&[

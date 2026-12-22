@@ -1,13 +1,12 @@
 //! SmartArduino ESPP4-A DevKit v1.1.
-mod console;
 mod onboard;
 
+pub use crate::dropped_log_frames;
 pub use crate::p4::{DebugRx, GpioButton as Boot};
 use crate::{
     Board, Header, Model,
     p4::{SdioPins, SdioSlot1, Soc},
 };
-pub use console::dropped_frames as dropped_log_frames;
 use display::{p4::Graphics, st7102::PORTRAIT_480X854};
 use esp_hal::{
     gpio::{AnyPin, Input, InputConfig, Level, Pull},
@@ -28,13 +27,17 @@ pub struct P4DevKit {
     pub extras: Extras,
 }
 
+impl P4DevKit {
+    pub const FLASH_BYTES: usize = 16 * 1024 * 1024;
+}
+
 impl Model for P4DevKit {
     type Peripherals = Peripherals;
     type Soc = Soc;
 
     /// Only UART-DEBUG and BOOT are configured here. All other tokens stay idle.
     fn map(p: Peripherals) -> Board<Self> {
-        let debug_rx = console::init(p.UART0, p.GPIO37, p.GPIO38);
+        let debug_rx = crate::console::uart(p.UART0, p.GPIO37, p.GPIO38);
         let boot = Input::new(p.GPIO35, InputConfig::default().with_pull(Pull::Up));
         let soc = board_core::take_p4_soc!(p);
         let devices = Self {

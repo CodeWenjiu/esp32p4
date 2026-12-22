@@ -6,7 +6,7 @@ use board::{Board, Display, smartarduino::P4DevKit};
 use display::p4::{Error, Panel};
 use esp_hal::time::Instant;
 use firmware_common::psram::Psram;
-use p4_runtime as runtime;
+use p4_system::runtime::{Timers, run};
 
 #[esp_hal::main]
 fn main() -> ! {
@@ -41,19 +41,19 @@ fn main() -> ! {
     for pixels in panel.frames_mut() {
         pattern(pixels, width, height);
     }
-    runtime::run(soc.runtime, |spawner, timers| {
+    run(soc.runtime, |spawner, timers| {
         spawner.spawn(show(panel, timers).expect("display task already spawned"));
     })
 }
 
 #[embassy_executor::task]
-async fn show(panel: Panel, timers: runtime::Timers) {
+async fn show(panel: Panel, timers: Timers) {
     if let Err(err) = animate(panel, timers).await {
         defmt::error!("LCD: display failed: {}", defmt::Debug2Format(&err));
     }
 }
 
-async fn animate(panel: Panel, timers: runtime::Timers) -> Result<(), Error> {
+async fn animate(panel: Panel, timers: Timers) -> Result<(), Error> {
     let (mut timer, mut pace) = timers.into_one_shots();
     let (width, height) = panel.size();
     let mut display = panel.start(&mut timer, 100).await?;

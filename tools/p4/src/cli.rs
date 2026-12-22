@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use miette::{Result, ensure};
 use wireless::provision::{self, Frame, SdioTiming};
 
-use crate::{combo, devices, wifi::Check, workspace};
+use crate::{combo, devices, wifi::Check, workspace, workspace::board::Hardware};
 
 #[cfg(test)]
 #[path = "cli_tests.rs"]
@@ -18,7 +18,7 @@ mod tests;
 pub struct Cli {
     #[command(subcommand)]
     command: Command,
-    /// Trusted UART-DEBUG port. Does not bypass MAC verification.
+    /// Trusted serial port (UART bridge or native USB). Does not bypass MAC verification.
     #[arg(long, global = true, env = "ESPFLASH_PORT", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub port: Option<String>,
     /// Download baud; the application UART stays at 115200.
@@ -30,9 +30,9 @@ pub struct Cli {
 pub(crate) enum Command {
     /// List boards, packages, visible applications and aliases.
     Boards,
-    /// List USB UARTs without opening them unless explicitly requested.
+    /// List USB serial ports without opening them unless explicitly requested.
     Devices {
-        /// Reset the selected UART into ROM and read chip identity (requires --port).
+        /// Reset the selected device into ROM and read chip identity (requires --port).
         #[arg(long, conflicts_with = "listen_ms")]
         identify: bool,
         /// Listen for a boot banner without requesting reset (requires --port).
@@ -48,11 +48,18 @@ pub(crate) enum Command {
     },
     /// Build one firmware target or report an existing ELF.
     Build(BuildCommand),
-    /// Check the local image and preview the flash transport. No hardware access.
+    /// Check the local image without touching hardware.
     Check(CheckCommand),
+    /// Reset a v1.3 P4, run the verified Mini v1 SRAM target, then reset back to Flash (requires --port).
+    Ram {
+        board: String,
+        app: String,
+        #[arg(long)]
+        release: bool,
+    },
     /// Write the factory application, verify and reset, without monitoring.
     Flash(FlashCommand),
-    /// Flash and monitor defmt. Without --capture-ms the monitor is interactive.
+    /// Flash and monitor. Without --capture-ms: interactive defmt, or a 10 s boot test for mini-v1.
     Run {
         #[command(flatten)]
         flash: FlashCommand,
@@ -66,7 +73,7 @@ pub(crate) enum Command {
         #[command(flatten)]
         capture: Capture,
     },
-    /// Listen for defmt without requesting reset (default 15000 ms).
+    /// Listen for defmt or mini-v1 USB text without requesting reset (default 15000 ms).
     Monitor {
         #[command(flatten)]
         device: Device,
@@ -172,7 +179,7 @@ impl BuildCommand {
 pub(crate) struct CheckCommand {
     #[command(flatten)]
     source: LocalSource,
-    /// Auto uses a RAM stub for applications of at least 128 KiB.
+    /// Auto uses a RAM stub for mini-v1 (required) or apps of at least 128 KiB.
     #[arg(long, value_enum, env = "P4FLASH_MODE", default_value = "auto")]
     flash_mode: FlashMode,
 }
@@ -180,19 +187,6 @@ pub(crate) struct CheckCommand {
 impl CheckCommand {
     pub fn source(self) -> (Source, FlashMode) {
         (self.source.into(), self.flash_mode)
-    }
-
-    pub fn run(self, port: Option<String>, baud: u32) -> Result<()> {
-        let (source, mode) = self.source();
-        if source.local() {
-            let elf_path = source.build()?;
-            crate::check_local(
-                std::fs::read(elf_path).map_err(|e| miette::miette!("read firmware ELF: {e}"))?,
-                mode,
-            )
-        } else {
-            crate::execute(Request::check(source, mode), port, baud)
-        }
     }
 }
 
@@ -240,7 +234,7 @@ impl Device {
 pub(crate) struct FlashCommand {
     #[command(flatten)]
     source: SourceArgs,
-    /// Auto uses a RAM stub for applications of at least 128 KiB.
+    /// Auto uses a RAM stub for mini-v1 (required) or apps of at least 128 KiB.
     #[arg(long, value_enum, env = "P4FLASH_MODE", default_value = "auto")]
     flash_mode: FlashMode,
 }
@@ -259,35 +253,35 @@ impl FlashCommand {
 }
 
 impl Source {
-    pub fn resolve(&self) -> Result<(PathBuf, Option<PathBuf>)> {
+    pub fn is_workspace_build(&self, board: &str) -> bool {
+        self.elf.is_none() && self.board.as_deref() == Some(board)
+    }
+
+    pub fn resolve(&self) -> Result<(PathBuf, Option<PathBuf>, Hardware)> {
         let Some(board) = &self.board else {
             let elf = self
                 .elf
                 .clone()
                 .ok_or_else(|| miette::miette!("specify a board or --elf"))?;
-            return Ok((elf, None));
+            return Ok((elf, None, Hardware::default()));
         };
         let catalog = workspace::catalog()?;
+        let hardware = catalog.hardware(board)?;
         let elf = if let Some(path) = &self.elf {
-            catalog.require_board(board)?;
             path.clone()
         } else {
             let target = catalog.resolve(board, self.app.as_deref().unwrap_or("firmware"))?;
             workspace::build(target, self.release)?
         };
-        Ok((elf, Some(devices::binding_path(&catalog.root, board)?)))
-    }
-
-    pub fn local(&self) -> bool {
-        self.board.is_none()
+        Ok((
+            elf,
+            Some(devices::binding_path(&catalog.root, board)?),
+            hardware,
+        ))
     }
 
     pub fn build(&self) -> Result<PathBuf> {
-        Ok(match (&self.board, &self.elf) {
-            (Some(_), _) => self.resolve()?.0,
-            (None, Some(elf)) => elf.clone(),
-            (None, None) => return Err(miette::miette!("specify a board or --elf")),
-        })
+        Ok(self.resolve()?.0)
     }
 }
 
@@ -406,6 +400,7 @@ pub(crate) enum Sdio {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     Check,
+    Ram,
     Flash,
     Run,
     Probe,
@@ -486,12 +481,8 @@ pub(crate) struct Request {
 impl Request {
     pub fn check(source: Source, mode: FlashMode) -> Self {
         Self {
-            source,
-            action: Action::Check,
             mode,
-            duration: None,
-            expect: None,
-            provision: None,
+            ..Self::new(Action::Check, source)
         }
     }
 
@@ -591,6 +582,19 @@ impl Command {
                 let (source, mode) = command.source();
                 Ok(Request::check(source, mode))
             }
+            Self::Ram {
+                board,
+                app,
+                release,
+            } => Ok(Request::new(
+                Action::Ram,
+                Source {
+                    board: Some(board),
+                    app: Some(app),
+                    elf: None,
+                    release,
+                },
+            )),
             Self::Flash(command) => command.request(Action::Flash, None),
             Self::Run { flash, capture } => flash.request(Action::Run, Some(capture)),
             Self::Probe { device, capture } => device.request(Action::Probe, Some(capture)),
@@ -685,7 +689,9 @@ impl Cli {
             Command::Unbind { board } => devices::unbind(&workspace::catalog()?.root, &board),
             Command::ComboCheck { dir } => combo::run(&dir),
             Command::Build(build) => build.run(),
-            Command::Check(check) => check.run(self.port, self.baud),
+            Command::Ram { .. } if self.port.is_none() => Err(miette::miette!(
+                "ram requires an explicit --port or ESPFLASH_PORT"
+            )),
             command => crate::execute(command.request()?, self.port, self.baud),
         }
     }

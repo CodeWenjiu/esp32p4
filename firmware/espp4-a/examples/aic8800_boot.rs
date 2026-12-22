@@ -16,8 +16,7 @@ use board::{
 };
 use esp_hal::sdmmc::{Config, DelayPhase, SlotConfig};
 use firmware_common as _;
-use p4_runtime as runtime;
-use p4_runtime::{OneShot, Timers};
+use p4_system::runtime::{OneShot, Timers, run};
 use p4_wifi::sdio::{RxBuffer, WirelessHost, link::Speed};
 use session::Target;
 use static_cell::ConstStaticCell;
@@ -106,7 +105,7 @@ fn main() -> ! {
         rx: devices.debug_rx,
         entropy: soc.entropy,
     };
-    runtime::run(soc.runtime, |spawner, timers| {
+    run(soc.runtime, |spawner, timers| {
         spawner.spawn(
             boot(devices.network, timers, images, devices.boot, input)
                 .expect("boot already spawned"),

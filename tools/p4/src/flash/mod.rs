@@ -14,8 +14,9 @@ use md5::{Digest, Md5};
 use miette::{IntoDiagnostic, Result, ensure};
 
 pub(crate) mod image;
+pub(crate) mod mini_v1;
 
-use self::image::{FLASH, Image, TABLE};
+use self::image::{Image, TABLE};
 use crate::devices;
 
 // Build espflash's non-exhaustive argument types without exposing its erase,
@@ -37,24 +38,31 @@ pub(crate) fn check_security(flags: u32, crypt_count: u8) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn preflight(
-    device: &mut Flasher,
-    image: &Image<'_>,
-    progress: &Progress,
-    binding: Option<&devices::Binding>,
-) -> Result<String> {
+fn check_device(device: &mut Flasher) -> Result<()> {
     ensure!(
         !device.secure_download_mode(),
         "secure download mode is not supported"
     );
     let security = device.security_info()?;
     devices::check_chip(security.chip_id)?;
-    check_security(security.flags, security.flash_crypt_cnt)?;
+    check_security(security.flags, security.flash_crypt_cnt)
+}
+
+pub(crate) fn preflight(
+    device: &mut Flasher,
+    image: &Image<'_>,
+    progress: &Progress,
+    binding: Option<&devices::Binding>,
+) -> Result<String> {
+    check_device(device)?;
     device.verify_minimum_revision(image.min_rev)?;
     let info = device.device_info()?;
+    let mib = image.flash.size() / (1024 * 1024);
     ensure!(
-        info.chip == Chip::Esp32p4 && info.flash_size == FLASH,
-        "expected ESP32-P4 with 16 MiB flash"
+        info.chip == Chip::Esp32p4 && info.flash_size == image.flash,
+        "expected ESP32-P4 with {mib} MiB flash, found {} with {} MiB; refusing to write",
+        info.chip,
+        info.flash_size.size() / (1024 * 1024)
     );
     let mac = info
         .mac_address
@@ -64,13 +72,13 @@ pub(crate) fn preflight(
     }
     if let Some((major, minor)) = info.revision {
         progress.log(format_args!(
-            "ESP32-P4 v{major}.{minor}, MAC {mac}, 16 MiB flash; checking partition table"
+            "ESP32-P4 v{major}.{minor}, MAC {mac}, {mib} MiB flash; checking partition table"
         ));
     }
     let actual = device.checksum_md5(TABLE, image.table.size())?;
     ensure!(
         Md5::digest(image.table.data())[..] == actual.to_be_bytes(),
-        "partition table differs from the expected 16 MiB factory layout; refusing to write"
+        "partition table differs from the expected {mib} MiB factory layout; refusing to write"
     );
     Ok(mac)
 }

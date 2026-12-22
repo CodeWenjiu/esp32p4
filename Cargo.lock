@@ -2507,8 +2507,10 @@ version = "0.1.0"
 dependencies = [
  "board-core",
  "defmt 1.2.0",
+ "embassy-executor",
  "esp-bootloader-esp-idf",
  "esp-hal",
+ "p4-system",
 ]
 
 [[package]]
@@ -2540,7 +2542,6 @@ dependencies = [
  "libm",
  "micromath",
  "network",
- "p4-runtime",
  "p4-system",
  "p4-wifi",
  "pbkdf2",
@@ -2555,16 +2556,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "firmware-p4-monitor"
+name = "firmware-spotpear-mini"
 version = "0.1.0"
 dependencies = [
+ "board",
+ "critical-section",
  "defmt 1.2.0",
  "embassy-executor",
+ "embassy-time",
+ "embassy-time-driver",
+ "embassy-time-queue-utils",
  "esp-hal",
- "esp-log",
+ "esp32p4",
  "firmware-common",
+ "p4-runtime",
  "p4-system",
- "static_cell",
+ "riscv",
 ]
 
 [[package]]
@@ -4864,11 +4871,13 @@ dependencies = [
  "firmware-common",
  "md-5 0.11.0",
  "miette",
+ "object 0.40.0",
  "pbkdf2",
  "serde",
  "serde_json",
  "serialport",
  "sha1",
+ "sha2",
  "toml",
  "wireless",
  "zeroize",
@@ -4878,14 +4887,8 @@ dependencies = [
 name = "p4-runtime"
 version = "0.1.0"
 dependencies = [
- "board-core",
  "embassy-executor",
- "embassy-futures",
- "embassy-sync 0.9.0",
  "embassy-time",
- "embassy-time-driver",
- "embassy-time-queue-utils",
- "esp-hal",
  "riscv",
  "static_cell",
 ]
@@ -4896,6 +4899,11 @@ version = "0.1.0"
 dependencies = [
  "board-core",
  "embassy-executor",
+ "embassy-futures",
+ "embassy-sync 0.9.0",
+ "embassy-time",
+ "embassy-time-driver",
+ "embassy-time-queue-utils",
  "esp-hal",
  "p4-runtime",
  "power-management",

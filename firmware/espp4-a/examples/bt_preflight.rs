@@ -2,27 +2,18 @@
 #![no_std]
 #![no_main]
 
-use board::{Board, smartarduino::P4DevKit};
-use p4_runtime as runtime;
+#[path = "common/radio_probe.rs"]
+mod radio_probe;
+use p4_system::runtime::Timers;
 use p4_wifi::sdio::WirelessHost;
 
 #[esp_hal::main]
 fn main() -> ! {
-    let Board { soc, devices } = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
-    let host = match WirelessHost::new(devices.network) {
-        Ok(host) => host,
-        Err(err) => {
-            defmt::error!("BT preflight: SDHOST setup: {}", defmt::Debug2Format(&err));
-            firmware_common::monitor_boot(devices.boot)
-        }
-    };
-    runtime::run(soc.runtime, |spawner, timers| {
-        spawner.spawn(probe(host, timers).expect("probe already spawned"));
-    })
+    radio_probe::run("BT preflight", |host, timers, _| probe(host, timers))
 }
 
 #[embassy_executor::task]
-async fn probe(mut host: WirelessHost, timers: runtime::Timers) {
+async fn probe(mut host: WirelessHost, timers: Timers) {
     let (mut delay, mut timeout) = timers.into_one_shots();
     defmt::info!("BT preflight: fresh SDIO enumeration; power cycle not inferred");
     let result = host.preflight_combo(&mut delay, &mut timeout).await;

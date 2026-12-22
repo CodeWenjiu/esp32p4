@@ -10,13 +10,14 @@ use board::{
 #[path = "common/virtual_link.rs"]
 mod virtual_link;
 use firmware_common as _;
-use p4_runtime as runtime;
+use p4_system::runtime::{run, start_time};
+use p4_system::time::Duration;
 
 #[esp_hal::main]
 fn main() -> ! {
     let Board { soc, devices } = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
-    runtime::run(soc.runtime, |spawner, timers| {
-        runtime::start_time(spawner, timers.timer0);
+    run(soc.runtime, |spawner, timers| {
+        start_time(spawner, timers.timer0);
         spawner.spawn(session(devices.debug_rx).expect("virtual BLE task already spawned"));
     })
 }
@@ -31,7 +32,7 @@ async fn session(serial: DebugRx) {
         link,
         [1, 2, 3, 4, 5, 6],
         target,
-        runtime::time::Duration::from_secs(8),
+        Duration::from_secs(8),
         |event| match event {
             Event::Advertisement {
                 address,

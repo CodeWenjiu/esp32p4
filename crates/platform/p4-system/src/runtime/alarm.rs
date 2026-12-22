@@ -1,5 +1,5 @@
 //! One hardware alarm, one queue entry per Embassy task (including `select`).
-use crate::{OneShot, TaskTime};
+use super::{OneShot, TaskTime};
 use core::{cell::RefCell, task::Waker};
 use embassy_executor::Spawner;
 use embassy_futures::select::select;

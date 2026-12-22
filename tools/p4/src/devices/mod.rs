@@ -8,13 +8,14 @@ use std::{
 
 use espflash::{
     connection::{Connection, ResetAfterOperation, ResetBeforeOperation},
+    flasher::Flasher,
     target::Chip,
 };
 use miette::{Context, IntoDiagnostic, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serialport::{SerialPortType, UsbPortInfo};
 
-use crate::workspace::board::valid_board_name;
+use crate::workspace::board::{Console, valid_board_name};
 
 #[cfg(test)]
 mod tests;
@@ -97,26 +98,35 @@ impl std::fmt::Display for Port {
 fn choose<'a>(
     ports: &'a [Port],
     binding: Option<&Binding>,
+    console: Console,
     input: Option<&mut dyn io::BufRead>,
 ) -> Result<&'a Port> {
+    let label = match console {
+        Console::Uart => "UART-DEBUG",
+        Console::UsbSerialJtag => "USB Serial/JTAG",
+    };
     ensure!(
         !ports.is_empty(),
-        "no USB UART found; connect UART-DEBUG or specify --port"
+        "no USB serial port found; connect {label} or specify --port"
     );
     if let Some(bound) = binding {
         match bound.locate(ports) {
             Ok(port) => return Ok(port),
             Err(err) => eprintln!("{err}"),
         }
-    } else if let [port] = ports
-        && (port.usb.vid, port.usb.pid) == (0x1a86, 0x7523)
-    {
-        return Ok(port);
+    } else if let [port] = ports {
+        let expected = match console {
+            Console::Uart => (0x1a86, 0x7523),
+            Console::UsbSerialJtag => (0x303a, 0x1001),
+        };
+        if (port.usb.vid, port.usb.pid) == expected {
+            return Ok(port);
+        }
     }
     let input = input.ok_or_else(|| {
-        miette::miette!("cannot select UART-DEBUG automatically; use --port or ESPFLASH_PORT")
+        miette::miette!("cannot select {label} automatically; use --port or ESPFLASH_PORT")
     })?;
-    eprintln!("Select a trusted UART-DEBUG port (unverified; flash/probe will reset it):");
+    eprintln!("Select a trusted {label} port (unverified; flash/probe will reset it):");
     for (index, port) in ports.iter().enumerate() {
         eprintln!("  {}) {port}", index + 1);
     }
@@ -125,7 +135,7 @@ fn choose<'a>(
         let mut line = String::new();
         input.read_line(&mut line).into_diagnostic()?;
         let line = line.trim();
-        ensure!(!line.is_empty(), "UART selection cancelled");
+        ensure!(!line.is_empty(), "port selection cancelled");
         if let Ok(index) = line.parse::<usize>()
             && (1..=ports.len()).contains(&index)
         {
@@ -137,6 +147,7 @@ fn choose<'a>(
 pub(super) fn select(
     explicit: Option<&str>,
     binding: Option<&Binding>,
+    console: Console,
 ) -> Result<(String, Option<Port>)> {
     if let Some(name) = explicit {
         // An explicitly selected UART may have no USB metadata at all.
@@ -148,7 +159,7 @@ pub(super) fn select(
     let ports = ports()?;
     let mut stdin = io::stdin().lock();
     let interactive = stdin.is_terminal() && io::stderr().is_terminal();
-    let port = choose(&ports, binding, interactive.then_some(&mut stdin))?;
+    let port = choose(&ports, binding, console, interactive.then_some(&mut stdin))?;
     Ok((port.name.clone(), Some(port.clone())))
 }
 
@@ -342,30 +353,129 @@ pub(super) fn read_identity(rom: &mut Connection) -> Result<((u32, u32), String)
     let info = rom.security_info(false)?;
     check_chip(info.chip_id)?;
     crate::flash::check_security(info.flags, info.flash_crypt_cnt)?;
-    let chip = Chip::Esp32p4;
-    Ok((chip.revision(rom)?, chip.mac_address(rom)?))
+    read_revision_and_mac(rom)
 }
 
-// No stub, SPI initialization or partition access is necessary to identify a P4.
-fn identify(port: &Port) -> Result<()> {
+// Call after verifying the chip ID and security state with the active loader.
+// Read both fields again, rather than using Flasher's cached revision.
+pub(super) fn read_revision_and_mac(connection: &mut Connection) -> Result<((u32, u32), String)> {
+    let chip = Chip::Esp32p4;
+    Ok((chip.revision(connection)?, chip.mac_address(connection)?))
+}
+
+// Keep one physical port open from ROM identification through reset.
+fn open_rom(port: &Port) -> Result<(Connection, impl Read)> {
     eprintln!("{}: resetting into ROM download mode", port.name);
     let serial = serialport::new(&port.name, 115200)
+        .timeout(Duration::from_millis(50))
         .open_native()
         .into_diagnostic()?;
-    let mut rom = Connection::new(
-        serial,
+    let rom = Connection::new(
+        serial.try_clone_native().into_diagnostic()?,
         port.usb.clone(),
         ResetAfterOperation::HardReset,
         ResetBeforeOperation::DefaultReset,
         115200,
     );
-    rom.begin()?;
-    let identity = read_identity(&mut rom);
-    let reset = rom.reset();
-    let ((major, minor), mac) = identity?;
-    reset?;
+    Ok((rom, serial))
+}
+
+fn reset_after_probe<T>(mut rom: Connection, result: Result<T>) -> Result<T> {
+    match rom.reset() {
+        Ok(()) => result,
+        Err(err) => match result {
+            Ok(_) => Err(err.into()),
+            Err(cause) => Err(cause).wrap_err(format!("reset also failed: {err}")),
+        },
+    }
+}
+
+// Identity and SRAM probes do not need SPI initialization or a stub.
+fn with_rom<T>(
+    port: &Port,
+    action: impl FnOnce(&mut Connection, &mut dyn Read) -> Result<T>,
+) -> Result<T> {
+    let (mut rom, mut serial) = open_rom(port)?;
+    let result = (|| {
+        rom.begin()?;
+        rom.set_timeout(Duration::from_secs(2))?;
+        action(&mut rom, &mut serial)
+    })();
+    reset_after_probe(rom, result)
+}
+
+fn identify(port: &Port) -> Result<()> {
+    let ((major, minor), mac) = with_rom(port, |rom, _| read_identity(rom))?;
     println!("{}: ESP32-P4 v{major}.{minor} MAC {mac}", port.name);
     Ok(())
+}
+
+fn native_usb(name: &str) -> Result<Port> {
+    let port = lookup(&ports()?, name)?.clone();
+    ensure!(
+        (port.usb.vid, port.usb.pid) == (0x303a, 0x1001),
+        "expected native USB Serial/JTAG (303a:1001)"
+    );
+    Ok(port)
+}
+
+pub(super) fn with_usb_rom(
+    name: &str,
+    action: impl FnOnce(&mut Connection, &mut dyn Read) -> Result<()>,
+) -> Result<()> {
+    with_rom(&native_usb(name)?, action)
+}
+
+fn bound_usb(name: &str, binding: Option<&Binding>) -> Result<(Port, String)> {
+    let port = native_usb(name)?;
+    let serial = port
+        .usb
+        .serial_number
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| miette::miette!("missing native USB serial number"))?
+        .to_ascii_lowercase();
+    if let Some(binding) = binding {
+        binding.verify(&serial)?;
+    }
+    Ok((port, serial))
+}
+
+pub(super) fn listen_usb(
+    name: &str,
+    binding: Option<&Binding>,
+) -> Result<impl serialport::SerialPort> {
+    let (port, _) = bound_usb(name, binding)?;
+    serialport::new(port.name, 115200)
+        .preserve_dtr_on_open()
+        .open_native()
+        .into_diagnostic()
+}
+
+// A failed preflight must leave download mode. After preflight the caller owns
+// the connection and must not request a boot if a write or verification fails.
+pub(super) fn checked_usb_flash<T>(
+    name: &str,
+    binding: Option<&Binding>,
+    use_stub: bool,
+    check: impl FnOnce(&mut Flasher, &str, &Port) -> Result<T>,
+) -> Result<(Flasher, T)> {
+    let (port, serial) = bound_usb(name, binding)?;
+    // try_connect performs ROM sync and SPI detection itself. Keep the
+    // connection even on failure so the board can leave download mode.
+    let (rom, _reader) = open_rom(&port)?;
+    let mut device =
+        match Flasher::try_connect(rom, use_stub, false, false, Some(Chip::Esp32p4), None) {
+            Ok(device) => device,
+            Err(failure) => {
+                let (err, rom) = *failure;
+                return reset_after_probe(rom, Err(err.into()));
+            }
+        };
+    match check(&mut device, &serial, &port) {
+        Ok(value) => Ok((device, value)),
+        Err(err) => reset_after_probe(device.into_connection(), Err(err)),
+    }
 }
 
 pub(super) fn unbind(root: &Path, board: &str) -> Result<()> {

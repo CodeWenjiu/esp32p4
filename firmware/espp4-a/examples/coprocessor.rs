@@ -10,10 +10,8 @@ use coprocessor::packet::{BulkLink, MTU, SURVEY_PORT, SURVEY_REQUEST};
 use esp_hal::time::Instant;
 use firmware_common as _;
 use firmware_coprocessor::{Buffers, Echo, Frame, Link, Processor, serve_packets};
-use p4_runtime::{
-    self as runtime,
-    time::{Delay, Timer},
-};
+use p4_system::runtime::{run, start_time};
+use p4_system::time::{Delay, Timer};
 use p4_wifi::sdio::{RxBuffer, WirelessHost, link::Speed};
 use static_cell::ConstStaticCell;
 use wireless::aic8800::fullmac::Radio;
@@ -23,8 +21,8 @@ fn main() -> ! {
     let Board { soc, devices } = Board::<P4DevKit>::new(esp_hal::init(Default::default()));
     // Only reset the local peripheral here. Do not select Slot 1 until requested.
     let host = WirelessHost::new(devices.network).expect("SDHOST");
-    runtime::run(soc.runtime, |spawner, timers| {
-        runtime::start_time(spawner, timers.timer0);
+    run(soc.runtime, |spawner, timers| {
+        start_time(spawner, timers.timer0);
         spawner.spawn(session(devices.debug_rx, host).expect("coprocessor task already spawned"));
     })
 }

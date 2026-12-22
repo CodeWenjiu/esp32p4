@@ -8,30 +8,27 @@ use espflash::{
 };
 use miette::{Result, ensure};
 
-pub(crate) use crate::cli::FlashMode;
-
-pub(crate) const STUB_THRESHOLD: u32 = 128 * 1024;
 pub(crate) const MIN_REV: u16 = 300;
-pub(crate) const FLASH: FlashSize = FlashSize::_16Mb;
+
 pub(crate) use firmware_common::flash_layout::{FACTORY, FACTORY_SIZE, TABLE};
 
 pub(crate) struct Image<'a> {
     pub(crate) app: Segment<'a>,
     pub(crate) table: Segment<'a>,
     pub(crate) min_rev: u16,
+    pub(crate) flash: FlashSize,
 }
 
-impl Image<'_> {
-    pub(crate) fn use_stub(&self, mode: FlashMode) -> bool {
-        match mode {
-            FlashMode::Auto => self.app.size() >= STUB_THRESHOLD,
-            FlashMode::Rom => false,
-            FlashMode::Stub => true,
+pub(crate) fn image(elf: &Vec<u8>, flash_mib: u8) -> Result<Image<'_>> {
+    let flash = match flash_mib {
+        16 => FlashSize::_16Mb,
+        32 => FlashSize::_32Mb,
+        _ => {
+            return Err(miette::miette!(
+                "unsupported flash capacity: {flash_mib} MiB"
+            ));
         }
-    }
-}
-
-pub(crate) fn image(elf: &Vec<u8>) -> Result<Image<'_>> {
+    };
     let metadata = Metadata::from_bytes(Some(elf));
     ensure!(
         metadata.chip_name() == Some("esp32p4"),
@@ -39,7 +36,7 @@ pub(crate) fn image(elf: &Vec<u8>) -> Result<Image<'_>> {
     );
     check_idf_bootloader(elf)?;
     let min_rev = metadata.min_chip_revision().unwrap_or(0).max(MIN_REV);
-    let settings = FlashSettings::new(None, Some(FLASH), None);
+    let settings = FlashSettings::new(None, Some(flash), None);
     let data = FlashData::new(
         settings,
         min_rev,
@@ -61,6 +58,7 @@ pub(crate) fn image(elf: &Vec<u8>) -> Result<Image<'_>> {
         app,
         table,
         min_rev,
+        flash,
     })
 }
 

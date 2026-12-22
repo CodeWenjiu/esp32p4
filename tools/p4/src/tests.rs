@@ -196,6 +196,8 @@ fn image_rejects_invalid_elf() {
         truncated_elf.to_vec(),
         vec![0; 64],
     ] {
-        assert!(image(&elf).is_err());
+        for mib in [16, 32] {
+            assert!(image(&elf, mib).is_err());
+        }
     }
 }
