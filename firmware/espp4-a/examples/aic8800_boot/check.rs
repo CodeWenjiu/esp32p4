@@ -1,4 +1,4 @@
-//! Opt-in responder for `just net`. No arbitrary echo and no heap or extra sockets.
+//! Opt-in responder for `just p4 net`. No arbitrary echo and no heap or extra sockets.
 use core::net::Ipv4Addr;
 use network::{Config, Instant, Progress, Stack, State, tcp};
 use wireless::provision::BENCH_SIZE;

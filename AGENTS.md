@@ -25,11 +25,11 @@
 
 ## 硬件与安全
 
-- [SmartArduino ESPP4-A](https://github.com/SmartArduino/ESPP4-A)：16 MB Flash，BOOT 为 GPIO35，低电平有效。`UART-DEBUG` 通过 CH340X 连接 UART0（GPIO37/38，115200），用 `just monitor` 和匹配的 ELF 解码 `defmt`，不用 probe-rs。独立的 `espflash` CLI 按需通过 `nix shell nixpkgs#espflash` 获取。
+- [SmartArduino ESPP4-A](https://github.com/SmartArduino/ESPP4-A)：16 MB Flash，BOOT 为 GPIO35，低电平有效。`UART-DEBUG` 通过 CH340X 连接 UART0（GPIO37/38，115200），用 `just p4 monitor` 和匹配的 ELF 解码 `defmt`，不用 probe-rs。独立的 `espflash` CLI 按需通过 `nix shell nixpkgs#espflash` 获取。
 - 无线芯片使用 SDMMC Slot 1（D0–D3：GPIO14–17，CLK：GPIO18，CMD：GPIO19），与 TF 卡 Slot 0 共享 SDHOST。不要让两个驱动同时独占控制器。GPIO54 的复位极性和时序未确认，不要主动驱动。
 - SDIO 枚举不等于 Wi-Fi 连接。未确认芯片和协议前，不猜测私有寄存器，不修改厂商二进制或绕过授权。禁止写入 eFuse `BLOCK_KEY5`。
-- `cargo run`（含示例）默认通过 `just run --elf` **烧录设备**，未经用户明确许可不要执行。烧录前用 `nix shell nixpkgs#espflash -c espflash board-info` 确认芯片 revision ≥ v3.0（不是板卡丝印版本），提醒备份原固件和数据。`p4` 只更新已部署兼容引导程序和默认分区表的板卡，不负责首次部署；默认分区布局可能与厂商不同。
-- `tools/p4` 是内部主机工具，统一通过 `just` 调用。`just check` 做全工程本地验证，`just check <板型> [应用]` 检查本地镜像；`just devices` 默认只枚举。`just probe`、`just wifi`、`just net`、`just sdio`、`just devices --identify` 会复位设备，`just flash` 和 `just run` 会更新应用，均须用户明确许可。
+- 裸机 `cargo run`（含示例）的 runner 是 `just p4 check --elf`，只检查镜像，不烧录。烧录须显式使用 `just p4 flash` 或 `just p4 run`。烧录前用 `nix shell nixpkgs#espflash -c espflash board-info` 确认芯片 revision ≥ v3.0（不是板卡丝印版本），提醒备份原固件和数据。`p4` 只更新已部署兼容引导程序和默认分区表的板卡，不负责首次部署；默认分区布局可能与厂商不同。
+- `just build`、`just check` 只面向全工程。内部主机工具 `tools/p4` 统一通过 `just p4 <子命令>` 调用，不为各子命令新增 recipe。`just p4 check <板型> [应用]` 检查本地镜像；`just p4 devices` 默认只枚举。会复位设备的操作（含 `probe`、`wifi`、`net`、`ble`、`ble-virtual`、`coprocessor`、`sdio`、`devices --identify`）及更新应用的 `flash`、`run` 均须用户明确许可。
 
 ## 代理协作
 

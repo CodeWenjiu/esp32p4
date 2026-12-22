@@ -2,7 +2,7 @@
 target = "riscv32imafc-unknown-none-elf"
 
 [target.riscv32imafc-unknown-none-elf]
-runner = ["just", "check", "--elf"]
+runner = ["just", "p4", "check", "--elf"]
 
 [env]
 DEFMT_LOG = "info"

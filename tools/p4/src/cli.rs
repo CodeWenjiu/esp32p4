@@ -12,7 +12,7 @@ mod tests;
 
 #[derive(Parser)]
 #[command(
-    bin_name = "just",
+    bin_name = "just p4",
     about = "Build, inspect and deploy ESP32-P4 firmware"
 )]
 pub struct Cli {
