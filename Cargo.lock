@@ -2537,6 +2537,8 @@ dependencies = [
  "esp-hal",
  "firmware-common",
  "firmware-coprocessor",
+ "libm",
+ "micromath",
  "network",
  "p4-runtime",
  "p4-system",
@@ -4113,6 +4115,12 @@ checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
 ]
+
+[[package]]
+name = "micromath"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b8215034f6bc076597465737e237afa33ca92c0f16c76647268a6953a4b7fcf"
 
 [[package]]
 name = "miette"

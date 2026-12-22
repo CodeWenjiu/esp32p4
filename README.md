@@ -19,7 +19,7 @@ just p4 combo-check DIR      # 离线解析本地 SiFli af8bdb4a U02C 八个 .h 
 
 `just` 列出工程任务，`just p4` 列出板型、镜像和设备子命令，`just p4 net --help` 查看具体参数。**`just build` 和 `just check` 只面向整个工程**；单板操作用 `just p4 build espp4-a`、`just p4 check espp4-a wifi`。新增主机子命令只需修改 `tools/p4`，无需添加 recipe。
 
-板型由工作区成员的 `package.metadata.board` 声明，和 Cargo 默认构建成员无关；[一个板型可用多个包，一个包也能为多块板提供目标](docs/board.md#板型与应用声明)。板型 `espp4-a` 的默认且唯一 bin 是 `firmware/espp4-a/src/main.rs`（`bin:espp4-a-beat`；`firmware`、`beat`、`ui` 均选中它）；独立的 `system` 示例在 `firmware/p4-monitor`，其余示例在 `firmware/espp4-a`，可用 `async`、`display`、`sdio`、`aic`、`wifi`、`hci`、`ble`、`ble-virtual`、`combo-virtual`、`coprocessor`、`bt-preflight`、`bt-rom` 或 `example:<原名>` 选择。CLI 默认 debug，推荐 `just p4 run espp4-a --release`。
+板型由工作区成员的 `package.metadata.board` 声明，和 Cargo 默认构建成员无关；[一个板型可用多个包，一个包也能为多块板提供目标](docs/board.md#板型与应用声明)。板型 `espp4-a` 的默认且唯一 bin 是 `firmware/espp4-a/src/main.rs`（`bin:espp4-a-beat`；`firmware`、`beat`、`ui` 均选中它）；独立的 `system` 示例在 `firmware/p4-monitor`，其余示例在 `firmware/espp4-a`，可用 `async`、`display`、`math`、`sdio`、`aic`、`wifi`、`hci`、`ble`、`ble-virtual`、`combo-virtual`、`coprocessor`、`bt-preflight`、`bt-rom` 或 `example:<原名>` 选择。CLI 默认 debug，推荐 `just p4 run espp4-a --release`。
 
 **`just p4 run` 和 `just p4 flash` 都会烧录设备**（`just p4 run` 烧录后继续监视，`just p4 flash` 不监视；`just p4 probe` 复位但不烧录）。操作设备前先完成下节检查。
 
@@ -166,6 +166,7 @@ firmware_common::monitor_boot(devices.boot)
 | [`system`（别名）](firmware/p4-monitor/examples/monitor.rs) | `p4-monitor` | 独立无堆固件，仅用 UART0 TX（GPIO37）输出每秒的 CPU、温度、SRAM 与栈采样；无需 `board`、屏幕、触控、无线或 PSRAM。`just p4 check espp4-a system --release` 可单独构建并检查。 |
 | `async_probe` | `espp4-a-async_probe` | 用独立中断验证共享截止时间的抢先唤醒与取消，再用每秒心跳和 BOOT 按键验证定时器与 GPIO 唤醒。 |
 | `display` | `espp4-a-display` | 4.96 寸 ST7102 配套屏（480×854 RGB565 原生竖屏）的显示硬件验证入口：以 `Psram::new(devices.psram, Default::default())` 配置 PSRAM 并先读回预留的两帧缓冲，再显示白边彩条、渐变和棋盘格，并让底部深色轨道内的白块左右移动。仅验证显示，不含 Slint、堆或触摸驱动。 |
+| `math` | `espp4-a-math` | [单精度数学基准](#单精度数学基准)：比较 `libm`、`micromath`、P4 浮点指令和定点正弦查表。 |
 | `sdio_probe` | `espp4-a-sdio_probe` | 只读 SDIO 枚举（Slot 1、1 位 400 kHz，CMD0/5/3/7 + CMD52 F0），不切高速/四位、不加载固件、不驱动 GPIO54。独占共享 SDHOST，不可与 TF 卡驱动同时初始化。 |
 | `aic8800_probe` | `espp4-a-aic8800_probe` | 自动校验 SDIO 链路并读取 F1 状态。看到提示后按 BOOT，才配置易失传输模式并通过 FIFO 查询 ROM 标识。全程不加载无线固件。 |
 | `hci_probe` | `espp4-a-hci_probe` | [实验性蓝牙 HCI 热探测](docs/wireless.md#蓝牙-hci-热探测)，仅探测已运行且空闲的 SDIO 蓝牙组合固件；诊断独占 SDHOST，不进入 `mux`。当前普通 Wi-Fi 固件未启用 HCI，不满足前提；本地检查用 `just p4 check espp4-a hci`。 |
@@ -194,6 +195,29 @@ just p4 flash espp4-a --release                    # 恢复默认 UI
 ESP32-P4 v3.2 实测：普通和 `--survey` 两种联测均通过。设备拒绝不兼容的版本和能力后，无需复位即协商成功（固件 0.1.0、服务版本 1、支持能力 `0x0f`）。两组 CRC32 分别为 `0xcbf43926` 和 `0xa984a67e`。1、129、1514、1536 字节的数据包按 FIFO 原样回传，队满时拒绝第五个包并仍能查询状态，排空后窗口恢复。`--survey` 一次收到 38 条 Wi-Fi 扫描报告（非去重 AP 数）。自研服务运行在 P4，AIC 使用原有 Wi-Fi 固件；这不是 AIC 原生代码或 BLE 射频验证。
 
 移植时，主控用 `coprocessor::Client::connect` 接收启动事件，从端入口向 [`serve_packets`](firmware/coprocessor/src/packets.rs) 提供 `BulkLink`、单调毫秒时钟、固定缓冲池与包处理器；仅需控制功能时使用 `serve`。帧格式、能力位、统计口径与会话恢复见[自研协处理器控制协议](docs/coprocessor.md)。
+
+### 单精度数学基准
+
+完成[安全前置](#安全前置确认版本备份和分区兼容)后运行。示例只使用串口，不启动 UI 和 DFS；结束时不会自动切回默认应用。
+
+```sh
+just p4 check espp4-a math --release
+just p4 run espp4-a math --release --capture-ms 6000 --expect 'math: done'
+just p4 run espp4-a --release --capture-ms 10000 --expect 'UI: Slint ready'  # 恢复默认 UI
+```
+
+[示例](firmware/espp4-a/examples/math.rs)用 `mcycle` 计时，预热后取 9 批的中位数，每批 1024 个输入。`cycles` 是每次运算的原始周期数，包含循环、间接调用和结果消费（`identity` 对照）；`max_abs` 和 `different` 分别是相对同输入 `libm` 结果的最大绝对差和数值不同的样本数，均在计时外计算。它们不是全域误差界，也不是 UI 帧率。
+
+ESP32-P4 v3.2、200 MHz、release 实测（周期/次，`identity` 18.0）：
+
+| 运算与输入 | `libm` | `micromath` | P4 FPU / 定点查表 |
+| --- | ---: | ---: | ---: |
+| `sqrt`，0 到 2 | 79.7 | 29.0 | 37.0（`fsqrt.s`） |
+| `sin`，0 到 2π | 1363.6 | 94.0 | 72.0（256 项、512 B，定点线性插值） |
+| `floor`，有符号屏幕坐标 | 40.8 | 44.2 | 25.0（`fcvt.w.s rdn`） |
+| `round`，同上，含半像素及相邻浮点数 | 45.1 | 35.0 | 24.0（`fcvt.w.s rmm`） |
+
+三项 FPU 运算在这些样本上与 `libm` 数值一致；取整经 `i32` 转换，只适用于范围内的有限坐标。`micromath` 的 `round` 有两个样本相差 1，`sqrt` 最大绝对差约 0.0858。单周期 `sin` 最大绝对差分别约为 0.00109（`micromath`）和 0.000081（查表，已计入弧度到相位的转换）。默认 UI 保持 Slint 的 `libm` 配置。
 
 ### 验证 ST7102 显示
 

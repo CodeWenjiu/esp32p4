@@ -14,6 +14,7 @@ ui = "bin:espp4-a-beat"
 beat = "bin:espp4-a-beat"
 async = "example:espp4-a-async_probe"
 display = "example:espp4-a-display"
+math = "example:espp4-a-math"
 sdio = "example:espp4-a-sdio_probe"
 aic = "example:espp4-a-aic8800_probe"
 hci = "example:espp4-a-hci_probe"
@@ -38,6 +39,10 @@ path = "examples/async_probe.rs"
 [[example]]
 name = "espp4-a-display"
 path = "examples/display.rs"
+
+[[example]]
+name = "espp4-a-math"
+path = "examples/math.rs"
 
 [[example]]
 name = "espp4-a-sdio_probe"
@@ -107,6 +112,8 @@ zeroize = { version = "1.8", default-features = false }
 coprocessor.workspace = true
 display.workspace = true
 firmware-coprocessor = { path = "../coprocessor" }
+libm = "0.2"
+micromath = "2.2"
 p4-runtime.workspace = true
 power-management.workspace = true
 static_cell = "2"
