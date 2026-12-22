@@ -27,6 +27,8 @@ pub struct Profile {
     pub horizontal: Timing,
     pub vertical: Timing,
     pub low_power_vact: bool,
+    /// Request a bus turnaround for acknowledgement of DCS initialization writes.
+    pub command_ack: bool,
     /// Before, during, and after the active-low reset pulse.
     pub reset_ms: [u32; 3],
     pub init: &'static [Command],

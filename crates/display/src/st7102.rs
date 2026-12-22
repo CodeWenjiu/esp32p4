@@ -32,6 +32,8 @@ pub const PORTRAIT_480X854: Profile = Profile {
         front_porch: 195,
     },
     low_power_vact: true,
+    // On ESPP4-A, requesting ACK can leave lane 0 in RX with DPHY_ERRORS_2.
+    command_ack: false,
     reset_ms: [100, 100, 120],
     init: INIT,
 };

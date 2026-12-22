@@ -60,6 +60,13 @@ pub enum Error {
         cmd: u8,
         source: mipi_dsi::dbi::Error,
     },
+    CommandTimeout {
+        cmd: u8,
+        fifo: u32,
+        phy: u32,
+        host0: u32,
+        host1: u32,
+    },
     CommitTimeout {
         errors: Option<ScanErrors>,
     },
@@ -167,9 +174,30 @@ impl Panel {
         self.pins.reset.set_high();
         timer.delay_ms(after).await;
         let mut dbi = self.bus.dbi(0);
+        let host = MIPI_DSI_HOST::regs();
+        host.cmd_mode_cfg()
+            .modify(|_, w| w.ack_rqst_en().bit(self.profile.command_ack));
         for &(cmd, params, ms) in self.profile.init {
             dbi.write_cmd(cmd, params)
                 .map_err(|source| Error::Command { cmd, source })?;
+            // esp-hal 1.3 spins on a full FIFO. Drain each packet before
+            // submitting another so a stalled panel can't block the executor.
+            for attempt in 0..=50 {
+                let status = host.cmd_pkt_status().read();
+                if status.gen_cmd_empty().bit_is_set() && status.gen_pld_w_empty().bit_is_set() {
+                    break;
+                }
+                if attempt == 50 {
+                    return Err(Error::CommandTimeout {
+                        cmd,
+                        fifo: status.bits(),
+                        phy: host.phy_status().read().bits(),
+                        host0: host.int_st0().read().bits(),
+                        host1: host.int_st1().read().bits(),
+                    });
+                }
+                timer.delay_us(100).await;
+            }
             if ms != 0 {
                 timer.delay_ms(ms).await;
             }
