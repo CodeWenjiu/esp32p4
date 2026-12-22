@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+coprocessor.workspace = true
 firmware-common.workspace = true
 wireless = { path = "../../crates/wireless" }
 console = "0.16"

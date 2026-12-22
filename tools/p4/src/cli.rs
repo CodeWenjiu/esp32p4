@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use miette::{Result, ensure};
 use wireless::provision::{self, Frame, SdioTiming};
 
-use crate::{devices, wifi::Check, workspace};
+use crate::{combo, devices, wifi::Check, workspace};
 
 #[cfg(test)]
 #[path = "cli_tests.rs"]
@@ -41,6 +41,11 @@ pub(crate) enum Command {
     },
     /// Forget a local MAC binding when replacing a board. No hardware access.
     Unbind { board: String },
+    /// Verify local SiFli af8bdb4a U02C files and simulate combo boot offline.
+    ComboCheck {
+        /// Directory containing eight U02C .h files or eight same-named .bin files.
+        dir: PathBuf,
+    },
     /// Build one firmware target or report an existing ELF.
     Build(BuildCommand),
     /// Check the local image and preview the flash transport. No hardware access.
@@ -76,6 +81,33 @@ pub(crate) enum Command {
         credentials: Credentials,
         #[command(flatten)]
         options: Network,
+    },
+    /// Reset into the installed BLE example or UI. Passive scan unless --inspect or --peer is set.
+    Ble {
+        #[command(flatten)]
+        target: Diagnostic,
+        /// Only connect to this exact public:AA:BB:CC:DD:EE:FF or random:... address.
+        #[arg(long)]
+        peer: Option<String>,
+        /// Read the running firmware configuration without scanning or HCI commands.
+        #[arg(long, conflicts_with_all = ["peer", "cold_combo", "sdio_coant_base"])]
+        inspect: bool,
+        /// Cold start only after a module power cycle. Supply the authorized combo-check directory (eight .h or eight .bin files).
+        #[arg(long, requires = "sdio_coant_base")]
+        cold_combo: Option<PathBuf>,
+        /// Confirm SDIO COANT (mode 5, port 1, power 0x6f2f) and known post-patch settings base (0x...); never use a preflight guess.
+        #[arg(long, requires = "cold_combo", value_parser = parse_settings_base)]
+        sdio_coant_base: Option<u32>,
+    },
+    /// Reset into virtual BLE. With --app combo-virtual, also scan real Wi-Fi.
+    BleVirtual(Diagnostic),
+    /// Reset into the installed coprocessor diagnostic example without flashing.
+    Coprocessor {
+        #[command(flatten)]
+        target: Diagnostic,
+        /// Request a single passive channel survey on warm Wi-Fi firmware; no credentials.
+        #[arg(long)]
+        survey: bool,
     },
     /// Reset the P4 and run an SDIO diagnostic without provisioning Wi-Fi.
     Sdio {
@@ -279,7 +311,7 @@ pub(crate) struct Capture {
 #[derive(Args)]
 pub(crate) struct Diagnostic {
     board: String,
-    /// Application hosting the diagnostic protocol (default: wifi).
+    /// Application hosting the diagnostic (ble, ble-virtual, coprocessor, otherwise wifi).
     #[arg(long, global = true)]
     app: Option<String>,
     #[arg(long, global = true, conflicts_with_all = ["app", "release"])]
@@ -388,6 +420,57 @@ pub(crate) enum Provision {
         check: Option<Check>,
     },
     Sdio(Frame),
+    Ble(Frame),
+    BleCold(Frame, PathBuf),
+    BleVirtual,
+    Coprocessor {
+        survey: bool,
+    },
+}
+
+fn parse_settings_base(value: &str) -> Result<u32, String> {
+    let base = value
+        .strip_prefix("0x")
+        .filter(|digits| digits.len() <= 8 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|digits| u32::from_str_radix(digits, 16).ok());
+    use wireless::aic8800::boot::combo::{SDIO_REFERENCE, SdioConfig};
+    base.filter(|&v| SdioConfig::new(v, SDIO_REFERENCE).is_some())
+        .ok_or_else(|| "expected a confirmed, aligned hexadecimal settings base (0x...)".into())
+}
+
+fn ble_frame(inspect: bool, peer: Option<&str>, settings: Option<u32>) -> Result<Frame> {
+    use provision::BleRequest;
+    let invalid =
+        || miette::miette!("expected public:AA:BB:CC:DD:EE:FF or random:AA:BB:CC:DD:EE:FF");
+    let request = if inspect {
+        BleRequest::Inspect
+    } else if let Some(peer) = peer {
+        let mut parts = peer.split(':');
+        let random = match parts.next() {
+            Some("public") => false,
+            Some("random") => true,
+            _ => return Err(invalid()),
+        };
+        let mut address = [0; 6];
+        for byte in &mut address {
+            let part = parts.next().ok_or_else(invalid)?;
+            if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid());
+            }
+            *byte = u8::from_str_radix(part, 16).map_err(|_| invalid())?;
+        }
+        if parts.next().is_some() {
+            return Err(invalid());
+        }
+        BleRequest::Connect { random, address }
+    } else {
+        BleRequest::Scan
+    };
+    match settings {
+        Some(base) => request.encode_combo(base),
+        None => request.encode(),
+    }
+    .ok_or_else(invalid)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -439,7 +522,17 @@ impl Request {
     fn diagnostic(target: Diagnostic, default_ms: u32, provision: Provision) -> Self {
         let source = Source {
             board: Some(target.board),
-            app: target.app.or_else(|| Some("wifi".into())),
+            app: target.app.or_else(|| {
+                Some(
+                    match provision {
+                        Provision::Ble(_) | Provision::BleCold(_, _) => "ble",
+                        Provision::BleVirtual => "ble-virtual",
+                        Provision::Coprocessor { .. } => "coprocessor",
+                        _ => "wifi",
+                    }
+                    .into(),
+                )
+            }),
             elf: target.elf,
             release: target.release,
         };
@@ -512,6 +605,32 @@ impl Command {
                 device.request(Action::Monitor, Some(capture))
             }
             Self::Wifi(credentials) => Request::wifi(credentials, None),
+            Self::Ble {
+                target,
+                peer,
+                inspect,
+                cold_combo,
+                sdio_coant_base,
+            } => {
+                let frame = ble_frame(inspect, peer.as_deref(), sdio_coant_base)?;
+                Ok(match cold_combo {
+                    Some(dir) => {
+                        Request::diagnostic(target, 65_000, Provision::BleCold(frame, dir))
+                    }
+                    None => Request::diagnostic(target, 35_000, Provision::Ble(frame)),
+                })
+            }
+            Self::BleVirtual(target) => {
+                Ok(Request::diagnostic(target, 35_000, Provision::BleVirtual))
+            }
+            Self::Coprocessor { target, survey } => {
+                let ms = if survey { 20_000 } else { 10_000 };
+                Ok(Request::diagnostic(
+                    target,
+                    ms,
+                    Provision::Coprocessor { survey },
+                ))
+            }
             Self::Net {
                 credentials,
                 options,
@@ -564,6 +683,7 @@ impl Cli {
                 listen_ms,
             ),
             Command::Unbind { board } => devices::unbind(&workspace::catalog()?.root, &board),
+            Command::ComboCheck { dir } => combo::run(&dir),
             Command::Build(build) => build.run(),
             Command::Check(check) => check.run(self.port, self.baud),
             command => crate::execute(command.request()?, self.port, self.baud),

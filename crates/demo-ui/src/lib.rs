@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod bluetooth;
 mod events;
 mod home;
 mod input;
@@ -55,7 +56,10 @@ enum Page {
 
 impl Page {
     fn current(ui: &Demo) -> Self {
-        if ui.get_pulse_open() || ui.global::<Wifi>().get_opened() {
+        if ui.get_pulse_open()
+            || ui.global::<Wifi>().get_opened()
+            || ui.global::<Bluetooth>().get_opened()
+        {
             Self::Application
         } else if ui.get_apps_open() {
             Self::Apps

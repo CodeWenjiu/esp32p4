@@ -1,5 +1,43 @@
 //! Boot-time PSRAM reservations shared by all firmware clients, not a heap.
-use core::mem::MaybeUninit;
+use core::{
+    mem::MaybeUninit,
+    pin::Pin,
+    task::{Context, Poll},
+};
+
+/// A single-use reservation for a future which may borrow other task state.
+/// The executor's task header and the peripheral driver can stay in SRAM.
+pub struct FutureSlot<const N: usize>(&'static mut MaybeUninit<[u8; N]>);
+
+impl<const N: usize> FutureSlot<N> {
+    pub fn store<'a, F: Future + 'a>(self, future: F) -> impl Future<Output = F::Output> + 'a {
+        const { assert!(size_of::<F>() <= N && align_of::<F>() <= 128) };
+        // SAFETY: reserve_future consumes an exclusive, permanently mapped,
+        // 128-byte aligned slot. Its original handle never escapes this method.
+        let slot = unsafe { &mut *self.0.as_mut_ptr().cast::<MaybeUninit<F>>() };
+        slot.write(future);
+        Resident(slot)
+    }
+}
+
+struct Resident<'a, F>(&'a mut MaybeUninit<F>);
+
+impl<F: Future> Future for Resident<'_, F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: only the handle moves. The initialized F is never extracted,
+        // reused or accessed after Drop; even forgetting the handle leaks the slot.
+        unsafe { Pin::new_unchecked(self.get_mut().0.assume_init_mut()) }.poll(cx)
+    }
+}
+
+impl<F> Drop for Resident<'_, F> {
+    fn drop(&mut self) {
+        // SAFETY: store initialized exactly once. Drop in place even on cancellation.
+        unsafe { self.0.assume_init_drop() };
+    }
+}
 
 /// Disjoint reservations last until reset. Only the unclaimed suffix is retained.
 pub struct Psram {
@@ -45,6 +83,10 @@ impl Psram {
     /// Includes space withheld by the HAL and cache-line padding.
     pub fn reserved_bytes(&self) -> usize {
         self.capacity - self.free.len()
+    }
+
+    pub fn reserve_future<const N: usize>(&mut self) -> Option<FutureSlot<N>> {
+        self.reserve_slot().map(FutureSlot)
     }
 
     /// Reserve a typed slot for a long-lived buffer. Initialize it with `write`

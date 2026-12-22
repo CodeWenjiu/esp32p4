@@ -1,0 +1,18 @@
+[package]
+name = "bluetooth"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bt-hci = "0.10.1"
+embassy-futures = "0.1"
+embassy-sync = "0.9"
+embassy-time = "0.5"
+embedded-io = "0.7"
+trouble-host = { version = "0.8", default-features = false, features = ["scan", "gatt", "default-packet-pool", "default-packet-pool-size-8", "default-packet-pool-mtu-251"] }
+wireless.workspace = true
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+critical-section = { version = "1", features = ["std"] }
+embassy-time = { version = "0.5", features = ["std", "generic-queue-16"] }

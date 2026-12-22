@@ -15,14 +15,16 @@ SECTIONS {
     /* The offscreen renderer is instantiated in demo_ui, the live Surface in
        the firmware. Do not pull two sets of renderer visitors into SRAM. */
     *(EXCLUDE_FILE (*demo_ui*) .text.*i_slint_core*partial_renderer* EXCLUDE_FILE (*demo_ui*) .text.*i_slint_core*item_rendering*)
-    *(EXCLUDE_FILE (*demo_ui*) .text.*i_slint_core*item_tree*visit* EXCLUDE_FILE (*demo_ui*) .text.*i_slint_core*item_tree*ItemRc*)
+    *(EXCLUDE_FILE (*demo_ui*) .text.*i_slint_core*item_tree*visit*)
+    /* Keep clipping and geometry hot, not keyboard focus traversal or the
+       per-input dispatchers. The radio task now also holds BLE host state. */
+    *(.text.*i_slint_core*item_tree*ItemRc*geometry* .text.*i_slint_core*item_tree*ItemRc*clip*)
+    *(.text.*i_slint_core*item_tree*ItemRc*map_to_window* .text.*i_slint_core*item_tree*ItemRc*parent_item*)
     /* Keep text layout hot, but not the text editor, context menus or drop glue. */
     /* Keep generic property bindings and repeater construction in flash: each
        screen adds specializations, competing with the station task for SRAM. */
     *(.text.*i_slint_core*textlayout* .text.*i_slint_core*items*text_layout_info*)
-    /* Keep the large process_mouse_input dispatchers in flash. Reserve SRAM
-       for the in-flight DMA descriptors, UI task and UART queue instead. */
-    *(.text.*i_slint_core*dispatch_event* .text.*i_slint_core*mouse_event*)
+
     *(EXCLUDE_FILE (*demo_ui*) .text.*i_slint_renderer_software*RenderToBuffer* EXCLUDE_FILE (*demo_ui*) .text.*i_slint_renderer_software*pixelfont*)
     *(.text.*i_slint_renderer_software*PhysicalRegion* .text.*i_slint_renderer_software*region_line_ranges*)
     /* At 200 MHz, keep repeated tree walks and temporary clip allocations in SRAM. */

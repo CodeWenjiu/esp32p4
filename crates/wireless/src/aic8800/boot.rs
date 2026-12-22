@@ -1,7 +1,8 @@
-//! D40LN Wi-Fi only, D80N U02C ROM loader. See [`crate::include_u02c!`].
+//! D40LN / D80N U02C ROM diagnostics and Wi-Fi-only loader. See [`crate::include_u02c!`].
 //! Keep raw memory operations private and never retry an unconfirmed command.
+pub mod combo;
 use super::{
-    control::Identity,
+    control::{Identity, IdentityWord},
     fullmac::{Error, Poll, Radio, Transport},
 };
 use sha2::{Digest, Sha256};
@@ -11,6 +12,8 @@ const PATCH: u32 = 0x0018_8000;
 const CALIB: u32 = 0x0013_8000;
 const FMAC: u32 = 0x0012_0000;
 const CHIP_FLAGS: u32 = 0x4050_0184;
+const PATCH_PRESENT: u32 = 0x5244_4850;
+const CFG_BASE: u32 = 0x0001_0170;
 const CALIB_FLAGS: u32 = PATCH + 8;
 const FNCALL: u32 = 4;
 const DUMMY: u32 = 5;
@@ -70,6 +73,29 @@ fn pairs(table: &[u8]) -> impl Iterator<Item = (u32, u32)> + '_ {
         })
 }
 
+// The jump count differs between releases. The five control pairs and the
+// first terminator are common; a match alone never authorizes a load.
+fn valid_patch_prefix(table: &[u8], jumps: usize, patch_len: usize) -> bool {
+    let mut entries = pairs(table);
+    for (addr, value) in entries.by_ref().take(jumps) {
+        if !(0x0011_0500..0x0011_1000).contains(&addr)
+            || addr & 3 != 0
+            || value & 1 == 0
+            || !(PATCH..PATCH + patch_len as u32).contains(&value)
+        {
+            return false;
+        }
+    }
+    entries.take(6).eq([
+        (0x4003_0084, 0x0018_ff80),
+        (0x4003_0000, 0x0004_90e8),
+        (0x0018_ff80, 0xbf00_bf00),
+        (0x4003_0080, 1),
+        (0x4010_001c, 0),
+        (0, 0),
+    ])
+}
+
 impl<'a> U02c<'a> {
     pub fn new(
         cinit: &'a [u8],
@@ -94,29 +120,8 @@ impl<'a> U02c<'a> {
         {
             return Err(ImageError::Digest);
         }
-        // Jump slots point at Thumb functions in this patch. The final five
-        // vendor entries enable the ROM patch; never accept other MMIO pairs.
-        let mut entries = pairs(table);
-        for (addr, value) in entries.by_ref().take(49) {
-            if !(0x0011_0500..0x0011_1000).contains(&addr)
-                || addr & 3 != 0
-                || value & 1 == 0
-                || !(PATCH..PATCH + patch.len() as u32).contains(&value)
-            {
-                return Err(ImageError::Table);
-            }
-        }
-        for expected in [
-            (0x4003_0084, 0x0018_ff80),
-            (0x4003_0000, 0x0004_90e8),
-            (0x0018_ff80, 0xbf00_bf00),
-            (0x4003_0080, 1),
-            (0x4010_001c, 0),
-            (0, 0),
-        ] {
-            if entries.next() != Some(expected) {
-                return Err(ImageError::Table);
-            }
+        if !valid_patch_prefix(table, 49, patch.len()) {
+            return Err(ImageError::Table);
         }
         Ok(Self {
             cinit,
@@ -168,11 +173,22 @@ impl<T: Transport> Radio<T> {
         Ok(())
     }
 
+    async fn write_word(&mut self, addr: u32, value: u32) -> Result<(), Error<T::Error>> {
+        let mut args = [0; 8];
+        args[..4].copy_from_slice(&addr.to_le_bytes());
+        args[4..].copy_from_slice(&value.to_le_bytes());
+        if self.request::<8>(0x402, &args).await? != args {
+            return Err(Error::Readback(addr));
+        }
+        Ok(())
+    }
+
     async fn start_app(&mut self, addr: u32, mode: u32) -> Result<u32, Error<T::Error>> {
         let mut args = [0; 8];
         args[..4].copy_from_slice(&addr.to_le_bytes());
         args[4..].copy_from_slice(&mode.to_le_bytes());
-        // START_APP may run calibration synchronously. Its status is opaque.
+        // START_APP_CFM can precede execution. Its bootstatus is not a
+        // function result; run_once waits for the image-specific DONE flag.
         let mut status = [0; 4];
         self.request_into(0x40d, &args, &mut status, 6000, Poll::Active)
             .await?;
@@ -211,6 +227,27 @@ impl<T: Transport> Radio<T> {
         Ok(())
     }
 
+    async fn identify_u02c(&mut self) -> Result<(), Error<T::Error>> {
+        Self::check_identity(Identity {
+            chip_word: self.read_word(IdentityWord::Chip as u32).await?,
+            sub_word: self.read_word(IdentityWord::Sub as u32).await?,
+        })
+    }
+
+    pub(super) async fn check_combo(&mut self) -> Result<u32, Error<T::Error>> {
+        self.identify_u02c().await?;
+        if self.read_word(PATCH).await? == PATCH_PRESENT {
+            return Err(Error::PatchPresent);
+        }
+        let flags = self.read_word(CHIP_FLAGS).await?;
+        if flags & (3 << 12) != 0 {
+            return Err(Error::CinitStarted(flags));
+        }
+        // The BSP consults this slot later in boot. It need not be a valid
+        // pointer in an idle ROM; never issue a read through its contents.
+        self.read_word(CFG_BASE).await
+    }
+
     pub(super) async fn load(
         &mut self,
         identity: Identity,
@@ -219,7 +256,7 @@ impl<T: Transport> Radio<T> {
     ) -> Result<u32, Error<T::Error>> {
         Self::check_identity(identity)?;
         // A P4 reset is not a module reset. Never replace a live or partial patch.
-        if self.read_word(PATCH).await? == 0x5244_4850 {
+        if self.read_word(PATCH).await? == PATCH_PRESENT {
             return Err(Error::PatchPresent);
         }
         report(Stage::Cinit);
@@ -229,16 +266,19 @@ impl<T: Transport> Radio<T> {
         self.upload(PATCH, images.patch, 512).await?;
         report(Stage::Table);
         for (addr, value) in pairs(images.table).take(54) {
-            let mut args = [0; 8];
-            args[..4].copy_from_slice(&addr.to_le_bytes());
-            args[4..].copy_from_slice(&value.to_le_bytes());
-            if self.request::<8>(0x402, &args).await? != args {
-                return Err(Error::Readback(addr));
-            }
+            self.write_word(addr, value).await?;
         }
         // Leave the Linux-specific GPIO wake and BT configuration untouched.
+        self.calibrate_and_start(images.calib, report).await
+    }
+
+    async fn calibrate_and_start(
+        &mut self,
+        calib: &[u8],
+        mut report: impl FnMut(Stage),
+    ) -> Result<u32, Error<T::Error>> {
         report(Stage::Calib);
-        self.run_once(CALIB_FLAGS, 1, CALIB, images.calib).await?;
+        self.run_once(CALIB_FLAGS, 1, CALIB, calib).await?;
         report(Stage::Start);
         self.read_word(FMAC).await?;
         let status = self.start_app(FMAC, DUMMY).await?;

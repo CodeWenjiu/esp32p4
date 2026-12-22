@@ -169,6 +169,20 @@ impl WirelessHost {
         bus.verify(info, link::Speed::Initial, |_| {}).await
     }
 
+    /// Require a fresh enumeration for ROM diagnostics. Never resume a selected
+    /// card, abort a transfer, or reset F1 after a host-only restart.
+    async fn init_aic8800_cold<D: DelayNs>(
+        &mut self,
+        delay: &mut impl DelayNs,
+        timeout: D,
+    ) -> Result<Aic8800<'_, D>, Error> {
+        let mut bus = self.take_bus(delay, timeout).await?;
+        let info = aic8800::init(&mut bus, async |ms| delay.delay_ms(ms).await)
+            .await
+            .map_err(Error::Aic8800)?;
+        bus.verify(info, link::Speed::Initial, |_| {}).await
+    }
+
     /// Take Slot 1 and verify F1 and the data link. An error or cancellation
     /// consumes this slot too: the card may be only partially configured.
     pub async fn init_aic8800<D: DelayNs>(
@@ -363,10 +377,7 @@ impl<'a, D: DelayNs> Aic8800<'a, D> {
         self.query_identity(delay).await
     }
 
-    async fn query_identity(
-        &mut self,
-        delay: &mut impl DelayNs,
-    ) -> Result<Identity, IdentityError> {
+    async fn prepare_identity(&mut self) -> Result<(), IdentityError> {
         if !self.link.multi_block {
             return Err(IdentityError::Transfer(TransferError::BlockModeUnsupported));
         }
@@ -376,7 +387,14 @@ impl<'a, D: DelayNs> Aic8800<'a, D> {
         }
         control::prepare(&mut self.bus)
             .await
-            .map_err(IdentityError::Configure)?;
+            .map_err(IdentityError::Configure)
+    }
+
+    async fn query_identity(
+        &mut self,
+        delay: &mut impl DelayNs,
+    ) -> Result<Identity, IdentityError> {
+        self.prepare_identity().await?;
         let chip = self.identity_word(IdentityWord::Chip, delay).await?;
         let sub = self.identity_word(IdentityWord::Sub, delay).await?;
         Ok(Identity {

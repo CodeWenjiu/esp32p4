@@ -62,6 +62,12 @@ fn sdio_frame(r: &Request) -> &Frame {
         _ => panic!(),
     }
 }
+fn ble_frame(r: &Request) -> &Frame {
+    match r.provision.as_ref().unwrap() {
+        Provision::Ble(f) => f,
+        _ => panic!(),
+    }
+}
 
 #[test]
 fn clap_and_device_boundaries() {
@@ -98,13 +104,31 @@ fn clap_and_device_boundaries() {
     ] {
         assert!(parse(&words(w)).is_ok(), "{w}");
     }
-    for w in ["boards", "devices", "unbind b", "build b"] {
+    for w in [
+        "boards",
+        "devices",
+        "unbind b",
+        "combo-check /tmp/sdk",
+        "build b",
+    ] {
         assert!(
             req_words(w)
                 .err()
                 .unwrap()
                 .contains("expected a firmware operation")
         );
+    }
+}
+
+#[test]
+fn combo_check_takes_one_local_directory() {
+    let cli = parse(&words("combo-check /tmp/sifli-fw")).unwrap();
+    match cli.command {
+        Command::ComboCheck { dir } => assert_eq!(dir, Path::new("/tmp/sifli-fw")),
+        _ => panic!("expected combo-check"),
+    }
+    for w in ["combo-check", "combo-check a b", "combo-check --elf x"] {
+        reject_words(w);
     }
 }
 
@@ -509,6 +533,269 @@ fn sdio_reset_timing_frames_and_parameters() {
     ] {
         assert!(req_words(&format!("sdio b timing {a}")).is_err(), "{a}");
     }
+}
+
+#[test]
+fn ble_scan_and_peer_addresses() {
+    let r = req_words("ble b").unwrap();
+    assert_eq!(
+        (r.action, r.duration, r.source.app.as_deref()),
+        (
+            Action::Probe,
+            Some(Duration::from_millis(35_000)),
+            Some("ble")
+        )
+    );
+    assert_eq!(
+        provision::BleRequest::decode(ble_frame(&r)),
+        Some(provision::BleRequest::Scan)
+    );
+    let r = req_words("ble b --peer public:AA:BB:CC:DD:EE:FF").unwrap();
+    assert_eq!(
+        provision::BleRequest::decode(ble_frame(&r)),
+        Some(provision::BleRequest::Connect {
+            random: false,
+            address: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+        })
+    );
+    let r = req_words("ble b --peer random:C2:12:34:56:AB:CD").unwrap();
+    assert_eq!(
+        provision::BleRequest::decode(ble_frame(&r)),
+        Some(provision::BleRequest::Connect {
+            random: true,
+            address: [0xC2, 0x12, 0x34, 0x56, 0xAB, 0xCD],
+        })
+    );
+    for peer in [
+        "AA:BB:CC:DD:EE:FF",
+        "public:GG:BB:CC:DD:EE:FF",
+        "public:AA:BB:CC:DD:EE",
+        "public:AA:BB:CC:DD:EE:FF:00",
+        "public:A:BB:CC:DD:EE:FF",
+        "public:00:00:00:00:00:00",
+        "public:FF:FF:FF:FF:FF:FF",
+        "random:80:BB:CC:DD:EE:FF",
+    ] {
+        assert!(
+            req_words(&format!("ble b --peer {peer}")).is_err(),
+            "{peer}"
+        );
+    }
+}
+
+#[test]
+fn ble_inspect_reads_configuration_and_conflicts_with_active_modes() {
+    let r = req_words("ble b --inspect").unwrap();
+    assert_eq!(
+        (r.action, r.duration, r.source.app.as_deref()),
+        (
+            Action::Probe,
+            Some(Duration::from_millis(35_000)),
+            Some("ble")
+        )
+    );
+    assert_eq!(
+        provision::BleRequest::decode(ble_frame(&r)),
+        Some(provision::BleRequest::Inspect)
+    );
+    assert_eq!(
+        ble_frame(&r),
+        &provision::BleRequest::Inspect.encode().unwrap()
+    );
+    let r = req_words("ble espp4-a --app ui --release --inspect").unwrap();
+    assert_eq!(
+        (r.source.app.as_deref(), r.source.release),
+        (Some("ui"), true)
+    );
+    assert_eq!(
+        provision::BleRequest::decode(ble_frame(&r)),
+        Some(provision::BleRequest::Inspect)
+    );
+    for extra in [
+        "--inspect --peer public:AA:BB:CC:DD:EE:FF",
+        "--peer public:AA:BB:CC:DD:EE:FF --inspect",
+        "--inspect --cold-combo dir --sdio-coant-base 0x80000000",
+        "--inspect --sdio-coant-base 0x80000000",
+    ] {
+        reject_words(&format!("ble b {extra}"));
+    }
+    let r = req_words("ble b").unwrap();
+    assert_eq!(
+        provision::BleRequest::decode(ble_frame(&r)),
+        Some(provision::BleRequest::Scan)
+    );
+}
+
+#[test]
+fn cold_combo_needs_both_inputs_and_never_selects_flash() {
+    for args in [
+        "--cold-combo dir",
+        "--sdio-coant-base 0x80000000",
+        "--cold-combo dir --sdio-coant-base 0x0",
+        "--cold-combo dir --sdio-coant-base 0x123",
+        "--cold-combo dir --sdio-coant-base 0xfffffffc",
+    ] {
+        reject_words(&format!("ble b {args}"));
+    }
+    let r = req_words("ble b --cold-combo dir --sdio-coant-base 0x80000000").unwrap();
+    assert_eq!(r.action, Action::Probe);
+    assert_eq!(r.source.app.as_deref(), Some("ble"));
+    let Some(Provision::BleCold(frame, dir)) = r.provision else {
+        panic!()
+    };
+    assert_eq!(dir, Path::new("dir"));
+    assert_eq!(
+        provision::BleRequest::decode_combo(&frame).unwrap().0,
+        provision::BleRequest::Scan
+    );
+}
+
+#[test]
+fn ble_virtual_requests_probe_without_peer() {
+    let r = req_words("ble-virtual b").unwrap();
+    assert_eq!(
+        (r.action, r.duration, r.source.app.as_deref()),
+        (
+            Action::Probe,
+            Some(Duration::from_millis(35_000)),
+            Some("ble-virtual")
+        )
+    );
+    assert_eq!(r.provision, Some(Provision::BleVirtual));
+    let r = req_words("ble-virtual b --capture-ms 1234").unwrap();
+    assert_eq!(
+        (r.action, r.duration, r.source.app.as_deref()),
+        (
+            Action::Probe,
+            Some(Duration::from_millis(1234)),
+            Some("ble-virtual")
+        )
+    );
+    let r = req_words("ble-virtual b --app custom --release --capture-ms 1234").unwrap();
+    assert_eq!(
+        (
+            r.action,
+            r.source.app.as_deref(),
+            r.source.release,
+            r.provision
+        ),
+        (
+            Action::Probe,
+            Some("custom"),
+            true,
+            Some(Provision::BleVirtual)
+        )
+    );
+    assert_eq!(
+        parse(&["--port", "/dev/ttyUSB0", "ble-virtual", "b"])
+            .unwrap()
+            .port
+            .as_deref(),
+        Some("/dev/ttyUSB0")
+    );
+    reject_words("ble-virtual b --peer public:AA:BB:CC:DD:EE:FF");
+    reject_words("ble-virtual b --peer random:C2:12:34:56:AB:CD");
+}
+
+#[test]
+fn coprocessor_requests_probe_without_peer() {
+    let r = req_words("coprocessor b").unwrap();
+    assert_eq!(
+        (r.action, r.duration, r.source.app.as_deref()),
+        (
+            Action::Probe,
+            Some(Duration::from_millis(10_000)),
+            Some("coprocessor")
+        )
+    );
+    assert_eq!(r.provision, Some(Provision::Coprocessor { survey: false }));
+    let r = req_words("coprocessor b --survey").unwrap();
+    assert_eq!(
+        (r.action, r.duration, r.source.app.as_deref()),
+        (
+            Action::Probe,
+            Some(Duration::from_millis(20_000)),
+            Some("coprocessor")
+        )
+    );
+    assert_eq!(r.provision, Some(Provision::Coprocessor { survey: true }));
+    let r = req_words("coprocessor b --survey --capture-ms 1234").unwrap();
+    assert_eq!(
+        (r.action, r.duration, r.source.app.as_deref(), r.provision),
+        (
+            Action::Probe,
+            Some(Duration::from_millis(1234)),
+            Some("coprocessor"),
+            Some(Provision::Coprocessor { survey: true })
+        )
+    );
+    let r = req_words("coprocessor b --capture-ms 1234").unwrap();
+    assert_eq!(
+        (r.action, r.duration, r.source.app.as_deref()),
+        (
+            Action::Probe,
+            Some(Duration::from_millis(1234)),
+            Some("coprocessor")
+        )
+    );
+    assert_eq!(r.provision, Some(Provision::Coprocessor { survey: false }));
+    let r = req_words("coprocessor b --app custom --release --capture-ms 1234").unwrap();
+    assert_eq!(
+        (
+            r.action,
+            r.source.app.as_deref(),
+            r.source.release,
+            r.provision
+        ),
+        (
+            Action::Probe,
+            Some("custom"),
+            true,
+            Some(Provision::Coprocessor { survey: false })
+        )
+    );
+    assert_eq!(
+        parse(&["--port", "/dev/ttyUSB0", "coprocessor", "b"])
+            .unwrap()
+            .port
+            .as_deref(),
+        Some("/dev/ttyUSB0")
+    );
+    reject_words("coprocessor b --peer public:AA:BB:CC:DD:EE:FF");
+}
+
+#[test]
+fn survey_is_coprocessor_only() {
+    for args in [
+        "wifi b ssid --survey",
+        "net b ssid --survey",
+        "ble b --survey",
+        "ble-virtual b --survey",
+        "sdio b reset --survey",
+        "probe b --survey",
+        "monitor b --survey",
+        "run b --survey",
+        "flash b --survey",
+    ] {
+        reject_words(args);
+    }
+    let r = req_words("coprocessor b --survey --app custom --release --capture-ms 1234").unwrap();
+    assert_eq!(
+        (
+            r.action,
+            r.duration,
+            r.source.app.as_deref(),
+            r.source.release,
+            r.provision
+        ),
+        (
+            Action::Probe,
+            Some(Duration::from_millis(1234)),
+            Some("custom"),
+            true,
+            Some(Provision::Coprocessor { survey: true })
+        )
+    );
 }
 
 #[test]

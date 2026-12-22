@@ -1,5 +1,5 @@
 //! ESPP4-A startup, task ownership and memory policy.
-use crate::{persistence, wifi};
+use crate::{ble, persistence, radio, wifi};
 use board::p4::DieTemperature;
 use board::{Board, Button, Display, Model, Touch, smartarduino::P4DevKit};
 use demo_ui::{App, Config, Contact, Event, Mailbox, Sample, SystemMemory, TaskLoad};
@@ -60,7 +60,7 @@ pub fn run() -> ! {
         .or_else(|| psram.reserve(RASTER_BYTES))
         .unwrap_or_default();
     let wireless =
-        wifi::Resources::new(board.network, board.soc.entropy, board.soc.sha, &mut psram);
+        radio::Resources::new(board.network, board.soc.entropy, board.soc.sha, &mut psram);
     unsafe extern "C" {
         static L2_RAM_START: u8;
         static _stack_start_cpu0: u8;
@@ -102,7 +102,9 @@ pub fn run() -> ! {
                 workspace,
             };
             spawner.spawn(button(board.boot).expect("BOOT task already spawned"));
-            spawner.spawn(wifi::task(wireless, power).expect("Wi-Fi task already spawned"));
+            spawner.spawn(
+                radio::task(wireless, board.debug_rx, power).expect("radio task already spawned"),
+            );
             spawner.spawn(
                 ui(
                     spawner,
@@ -140,11 +142,16 @@ async fn ui(
     let result = UI_TIME
         .measure(p4::run(
             resources,
-            || demo_ui::create().inspect(|ui| demo_ui::wifi::bind(ui, wifi::submit)),
+            || {
+                demo_ui::create().inspect(|ui| {
+                    demo_ui::wifi::bind(ui, wifi::submit);
+                    demo_ui::bluetooth::bind(ui, ble::submit);
+                })
+            },
             || {
                 // The TDDI reset is shared. Don't even construct the I2C controller
                 // until the first scanout has completed successfully.
-                wifi::ready();
+                radio::ready();
                 spawner.spawn(touch_input(touch, size, power).expect("touch task already spawned"));
                 spawner.spawn(
                     monitor(sensor, alarm_time, power).expect("monitor task already spawned"),
@@ -299,7 +306,7 @@ async fn monitor(
                     alarm_time.micros(),
                     BUTTON_TIME.micros(),
                     MONITOR_TIME.micros(),
-                    wifi::TIME.micros(),
+                    radio::TIME.micros(),
                 ]
             };
             let mut previous = counters();

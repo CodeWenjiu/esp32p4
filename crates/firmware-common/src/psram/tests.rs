@@ -1,7 +1,11 @@
 extern crate std;
 
 use super::Psram;
+use core::cell::Cell;
+use core::future::Future;
 use core::mem::MaybeUninit;
+use core::pin::Pin;
+use core::task::{Context, Poll, Waker};
 use std::boxed::Box;
 
 #[repr(align(128))]
@@ -205,6 +209,142 @@ fn slots_and_slices_are_disjoint() {
     }
     assert_zeroed(slice, 10);
     assert_eq!(psram.reserved_bytes(), withheld + 3 * 128);
+}
+
+struct Probe<'a> {
+    polls: &'a Cell<usize>,
+    pending_polls: usize,
+    dropped: &'a Cell<usize>,
+}
+
+impl Future for Probe<'_> {
+    type Output = usize;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<usize> {
+        let this = self.get_mut();
+        let polls = this.polls.get() + 1;
+        this.polls.set(polls);
+        if polls > this.pending_polls {
+            Poll::Ready(polls)
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl Drop for Probe<'_> {
+    fn drop(&mut self) {
+        self.dropped.set(self.dropped.get() + 1);
+    }
+}
+
+struct AddressProbe<'a> {
+    polls: &'a Cell<usize>,
+    last_address: &'a Cell<usize>,
+}
+
+impl Future for AddressProbe<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        this.last_address.set(core::ptr::from_ref(this) as usize);
+        let polls = this.polls.get() + 1;
+        this.polls.set(polls);
+        if polls >= 2 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+#[test]
+fn future_slot_borrows_local_state_pends_then_completes_and_drops_once() {
+    let polls = Cell::new(0);
+    let dropped = Cell::new(0);
+    let mut psram = make_psram::<512>(0, 0);
+    let slot = psram.reserve_future::<64>().unwrap();
+    let mut future = Box::pin(slot.store(Probe {
+        polls: &polls,
+        pending_polls: 2,
+        dropped: &dropped,
+    }));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    assert_eq!(future.as_mut().poll(&mut cx), Poll::Pending);
+    assert_eq!(future.as_mut().poll(&mut cx), Poll::Pending);
+    assert_eq!(polls.get(), 2);
+    assert_eq!(dropped.get(), 0);
+
+    assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(3));
+    assert_eq!(polls.get(), 3);
+    assert_eq!(dropped.get(), 0);
+
+    drop(future);
+    assert_eq!(dropped.get(), 1);
+}
+
+#[test]
+fn future_slot_early_cancel_drops_once() {
+    let polls = Cell::new(0);
+    let dropped = Cell::new(0);
+    let mut psram = make_psram::<512>(0, 0);
+    let slot = psram.reserve_future::<64>().unwrap();
+    let mut future = Box::pin(slot.store(Probe {
+        polls: &polls,
+        pending_polls: usize::MAX,
+        dropped: &dropped,
+    }));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    assert_eq!(future.as_mut().poll(&mut cx), Poll::Pending);
+    assert_eq!(dropped.get(), 0);
+    drop(future);
+    assert_eq!(dropped.get(), 1);
+}
+
+#[test]
+fn future_slot_address_is_stable_across_handle_moves() {
+    let polls = Cell::new(0);
+    let last_address = Cell::new(0);
+    let mut psram = make_psram::<512>(0, 0);
+    let slot = psram.reserve_future::<64>().unwrap();
+    let mut first = slot.store(AddressProbe {
+        polls: &polls,
+        last_address: &last_address,
+    });
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    assert_eq!(Pin::new(&mut first).poll(&mut cx), Poll::Pending);
+    let address = last_address.get();
+    assert_ne!(address, 0);
+
+    let mut moved = first;
+    assert_eq!(Pin::new(&mut moved).poll(&mut cx), Poll::Ready(()));
+    assert_eq!(last_address.get(), address);
+}
+
+#[test]
+fn reserve_future_counts_padding_and_rounded_size() {
+    let withheld = 128;
+    // One byte into a 128-byte aligned region forces 127 bytes of leading padding.
+    let mut psram = make_psram::<1024>(1, withheld);
+    assert_eq!(padding(psram.free), 127);
+
+    let _slot = psram.reserve_future::<128>().unwrap();
+    assert_eq!(psram.reserved_bytes(), withheld + 127 + 128);
+
+    // Failed reservations leave the suffix and accounting untouched.
+    assert!(psram.reserve_future::<0>().is_none());
+    assert!(psram.reserve_future::<1024>().is_none());
+    assert_eq!(psram.reserved_bytes(), withheld + 127 + 128);
+
+    let _slot = psram.reserve_future::<200>().unwrap();
+    assert_eq!(psram.reserved_bytes(), withheld + 127 + 128 + 256);
 }
 
 #[test]

@@ -1,0 +1,159 @@
+import { Night } from "theme.slint";
+import { Button } from "wifi.slint";
+
+export struct BluetoothRow { name: string, address: string, random: bool, signal: int, connectable: bool }
+export enum BluetoothAction { open, back, scan, connect, disconnect }
+export enum BluetoothPhase { idle, scanning, empty, ready, connecting, connected, leaving, offline, rejected, lost, unavailable, not-enabled, failed, diagnostic }
+export global Bluetooth {
+    in-out property <bool> enabled;
+    in-out property <bool> opened;
+    in-out property <BluetoothPhase> phase;
+    in-out property <[BluetoothRow]> rows;
+    in-out property <BluetoothRow> peer;
+    in-out property <length> scroll-y;
+    out property <bool> busy: phase == BluetoothPhase.scanning
+        || phase == BluetoothPhase.connecting
+        || phase == BluetoothPhase.leaving;
+    out property <bool> linked: phase == BluetoothPhase.connected
+        || phase == BluetoothPhase.leaving;
+    out property <string> status: phase == BluetoothPhase.idle ? "未连接"
+        : phase == BluetoothPhase.scanning ? "正在搜索…"
+        : phase == BluetoothPhase.empty ? "未找到设备"
+        : phase == BluetoothPhase.ready ? "选择设备"
+        : phase == BluetoothPhase.connecting ? "正在连接…"
+        : phase == BluetoothPhase.connected ? "已连接"
+        : phase == BluetoothPhase.leaving ? "正在断开"
+        : phase == BluetoothPhase.offline ? "已断开"
+        : phase == BluetoothPhase.rejected ? "连接失败，可重新搜索"
+        : phase == BluetoothPhase.lost ? "连接已中断"
+        : phase == BluetoothPhase.diagnostic ? "蓝牙只读诊断模式"
+        : phase == BluetoothPhase.unavailable ? "未检测到 BLE 控制器"
+        : phase == BluetoothPhase.not-enabled ? "当前固件未启用 BLE"
+        : phase == BluetoothPhase.failed ? "蓝牙控制器异常，请重启设备" : "未连接";
+    callback action(BluetoothAction, int);
+}
+
+export component BluetoothIcon inherits Image {
+    source: @image-url("../icons/bluetooth.svg");
+    colorize: Bluetooth.phase == BluetoothPhase.failed || Bluetooth.phase == BluetoothPhase.rejected || Bluetooth.phase == BluetoothPhase.lost ? Night.rose
+        : Bluetooth.phase == BluetoothPhase.unavailable || Bluetooth.phase == BluetoothPhase.not-enabled || Bluetooth.busy ? Night.amber
+        : Bluetooth.linked ? Night.mint : Night.blue;
+}
+
+component BluetoothCard inherits Rectangle {
+    in property <BluetoothRow> device;
+    in property <bool> pressed;
+    border-radius: 16px; background: pressed ? Night.control : Night.panel;
+    Image { x: 14px; y: 23px; width: 34px; height: 34px;
+        source: @image-url("../icons/bluetooth.svg");
+        colorize: !parent.device.connectable ? Night.secondary
+            : parent.device.signal >= -67 ? Night.mint
+            : parent.device.signal >= -80 ? Night.amber : Night.rose; }
+    Text { x: 60px; y: 10px; width: 256px; overflow: elide; font-size: 21px;
+        text: parent.device.name == "" ? "未命名设备" : parent.device.name;
+        color: parent.device.connectable ? Night.text : Night.secondary; }
+    Text { x: 60px; y: 45px; width: 256px; overflow: elide; color: Night.secondary; font-size: 15px;
+        text: parent.device.address + "  /  "
+            + (parent.device.random ? "随机地址" : "公共地址")
+            + (parent.device.connectable ? "" : "  /  不可连接广播"); }
+    Text { x: 328px; y: 21px; width: 96px; horizontal-alignment: right; font-size: 15px;
+        text: parent.device.signal == 127 ? "—" : "\{parent.device.signal} dBm"; color: Night.secondary; }
+    if !root.device.connectable : Text { x: 328px; y: 45px; width: 96px;
+        horizontal-alignment: right; font-size: 15px; text: "不可连接"; color: Night.rose; }
+}
+
+component Devices inherits Rectangle {
+    // Only the visible rows plus one extra are instantiated, matching Wi-Fi.
+    private property <length> pitch: 89px;
+    private property <int> slots: ceil(self.height / self.pitch) + 1;
+    private property <int> first: clamp(floor(-list.content-y / self.pitch), 0, max(0, Bluetooth.rows.length - self.slots));
+    list := Flickable {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        content-width: self.width;
+        content-height: max(self.height, Bluetooth.rows.length * root.pitch - 8px);
+        content-y <=> Bluetooth.scroll-y;
+        interactive: self.content-height > self.height;
+        mouse-drag-pan-enabled: true;
+        for i in min(root.slots, Bluetooth.rows.length) : Rectangle {
+            property <int> row-index: root.first + i;
+            property <BluetoothRow> device: Bluetooth.rows[self.row-index];
+            x: 0px; y: self.row-index * root.pitch; width: root.width; height: root.pitch - 8px;
+            BluetoothCard { x: 0px; y: 0px; width: parent.width; height: parent.height;
+                device: parent.device; pressed: hit.pressed; }
+            hit := TouchArea { x: 0px; y: 0px; width: parent.width; height: parent.height;
+                enabled: parent.device.connectable;
+                clicked => { Bluetooth.action(BluetoothAction.connect, parent.row-index); } }
+        }
+    }
+    if list.content-height > list.height : Rectangle {
+        x: parent.width + 5px; width: 4px; border-radius: 2px; background: Night.rail;
+        height: list.height * (list.height / list.content-height);
+        y: clamp(-list.content-y * (list.height / list.content-height), 0px, list.height - self.height);
+    }
+}
+
+export component BluetoothPanel inherits Rectangle {
+    background: Night.base;
+    private property <bool> blocked: Bluetooth.phase == BluetoothPhase.unavailable
+        || Bluetooth.phase == BluetoothPhase.not-enabled
+        || Bluetooth.phase == BluetoothPhase.diagnostic
+        || Bluetooth.phase == BluetoothPhase.failed;
+    BluetoothIcon { x: 18px; y: 19px; width: 40px; height: 40px; }
+    Text { x: 70px; y: 19px; text: "蓝牙 BLE"; font-size: 32px; color: Night.text; }
+    Button { x: 338px; y: 12px; width: 124px; height: 54px;
+        label: "←  应用";
+        activate => { Bluetooth.action(BluetoothAction.back, 0); } }
+    Rectangle {
+        x: 18px; y: 86px; width: 444px; height: 752px;
+        Rectangle { x: 0px; y: 0px; width: parent.width; height: 110px; border-radius: 20px;
+            background: Bluetooth.linked ? Night.mint-panel
+                : Bluetooth.phase == BluetoothPhase.failed || Bluetooth.phase == BluetoothPhase.rejected || Bluetooth.phase == BluetoothPhase.lost ? Night.rose-panel
+                : root.blocked ? Night.violet-panel : Night.blue-panel;
+            Text { x: 18px; y: 15px; width: root.blocked ? 408px : 268px; overflow: elide;
+                text: Bluetooth.status; font-size: 21px;
+                color: Bluetooth.phase == BluetoothPhase.failed || Bluetooth.phase == BluetoothPhase.rejected || Bluetooth.phase == BluetoothPhase.lost ? Night.rose
+                    : root.blocked ? Night.amber
+                    : Bluetooth.linked ? Night.mint : Night.text; }
+            Text { x: 18px; y: 61px; width: root.blocked ? 408px : 268px; overflow: elide;
+                color: Night.secondary;
+                text: root.blocked
+                    ? (Bluetooth.phase == BluetoothPhase.failed ? "请断电重启设备后再试"
+                        : Bluetooth.phase == BluetoothPhase.diagnostic ? "请查看串口日志，重启后退出诊断"
+                        : Bluetooth.phase == BluetoothPhase.not-enabled ? "需启动蓝牙组合固件，可返回应用列表"
+                        : "需先启动兼容的蓝牙组合固件")
+                    : Bluetooth.linked ? (Bluetooth.peer.name == "" ? "BLE 连接已建立" : Bluetooth.peer.name)
+                    : Bluetooth.phase == BluetoothPhase.idle ? "BLE 2.4 GHz  /  尚未搜索"
+                    : Bluetooth.phase == BluetoothPhase.scanning ? "正在查找可连接的 BLE 广播"
+                    : Bluetooth.phase == BluetoothPhase.empty ? "未发现可连接的 BLE 设备"
+                    : Bluetooth.phase == BluetoothPhase.ready ? "选择设备后直接连接"
+                    : Bluetooth.phase == BluetoothPhase.connecting ? "正在建立 BLE 连接"
+                    : Bluetooth.phase == BluetoothPhase.offline ? "已断开，可重新搜索"
+                    : Bluetooth.phase == BluetoothPhase.rejected ? "连接失败，可重新搜索"
+                    : Bluetooth.phase == BluetoothPhase.lost ? "连接已中断，可重新搜索" : "BLE"; }
+            if !root.blocked : Button { x: 300px; y: 24px; width: 126px; height: 62px;
+                label: Bluetooth.linked ? "断开连接" : Bluetooth.busy ? "请稍候" : "重新搜索";
+                enabled: !Bluetooth.busy; ink: Bluetooth.linked ? Night.rose : Night.blue;
+                activate => {
+                    if Bluetooth.linked {
+                        Bluetooth.action(BluetoothAction.disconnect, 0);
+                    } else {
+                        Bluetooth.action(BluetoothAction.scan, 0);
+                    }
+                } }
+        }
+        if Bluetooth.linked : Rectangle {
+            x: 0px; y: 126px; width: parent.width; height: 110px; border-radius: 18px; background: Night.panel;
+            Text { x: 20px; y: 16px; width: 276px; overflow: elide; font-size: 22px; color: Night.text;
+                text: Bluetooth.peer.name == "" ? "未命名设备" : Bluetooth.peer.name; }
+            Text { x: 20px; y: 58px; width: 276px; overflow: elide; font-size: 15px; color: Night.secondary;
+                text: Bluetooth.peer.address + "  /  " + (Bluetooth.peer.random ? "随机地址" : "公共地址"); }
+            Text { x: 318px; y: 16px; width: 106px; horizontal-alignment: right; font-size: 15px; color: Night.mint;
+                text: "BLE"; }
+            Text { x: 318px; y: 58px; width: 106px; horizontal-alignment: right; font-size: 15px; color: Night.secondary;
+                text: Bluetooth.peer.signal == 127 ? "—" : "\{Bluetooth.peer.signal} dBm"; }
+        }
+        if Bluetooth.phase == BluetoothPhase.ready : Devices {
+            x: 0px; y: 125px; width: parent.width; height: 627px;
+        }
+    }
+}

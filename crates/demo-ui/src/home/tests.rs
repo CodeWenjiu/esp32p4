@@ -139,6 +139,10 @@ pub(crate) fn launch(view: &Ui<Demo>) {
     }
     assert!(!view.draw(&mut frame));
     wifi_flow(view);
+    bluetooth_flow(view);
+    crate::bluetooth::tests::guard_flow(view);
+    crate::bluetooth::tests::blocks_flow(view);
+    crate::bluetooth::tests::event_flow(view);
     assert!(ui.get_overview());
     swipe(view, &[(64, 380), (190, 390), (362, 392)]);
     assert!(ui.get_apps_open());
@@ -585,6 +589,179 @@ fn wifi_flow(view: &Ui<Demo>) {
     tap(view, 400, 39);
     assert!(!wifi.get_opened());
     draw();
+    tap(view, 235, 835);
+    assert!(ui.get_overview());
+    draw();
+}
+
+fn bluetooth_flow(view: &Ui<Demo>) {
+    use crate::BluetoothPhase;
+    use crate::WifiPhase;
+    use crate::bluetooth::{self, Device, Notice, Request};
+    use crate::wifi::{self, Notice as WifiNotice};
+    use std::net::Ipv4Addr;
+    use std::{cell::RefCell, rc::Rc};
+    let ui = &view.component;
+    let sent = Rc::new(RefCell::new(Vec::<Request>::new()));
+    let log = sent.clone();
+    bluetooth::bind(ui, move |request| log.borrow_mut().push(request));
+    let bt = ui.global::<crate::Bluetooth>();
+    let wifi = ui.global::<crate::Wifi>();
+    wifi::update(ui, WifiNotice::Dhcp);
+    wifi::update(ui, WifiNotice::Online(Ipv4Addr::new(192, 168, 4, 22)));
+    assert!(wifi.get_linked());
+    assert_eq!(wifi.get_phase(), WifiPhase::Online);
+    assert_eq!(wifi.get_network().as_str(), "Lab");
+    assert_eq!(wifi.get_address().as_str(), "192.168.4.22");
+    let wifi_phase = wifi.get_phase();
+    let wifi_opened = wifi.get_opened();
+    let wifi_network = wifi.get_network();
+    let wifi_address = wifi.get_address();
+    let wifi_status = wifi.get_status();
+    let wifi_rows = wifi.get_rows().row_count();
+    let wifi_selected = wifi.get_selected();
+    let wifi_linked = wifi.get_linked();
+    let wifi_busy = wifi.get_busy();
+    let check_wifi = || {
+        assert_eq!(wifi.get_phase(), wifi_phase);
+        assert_eq!(wifi.get_opened(), wifi_opened);
+        assert_eq!(wifi.get_network(), wifi_network);
+        assert_eq!(wifi.get_address(), wifi_address);
+        assert_eq!(wifi.get_status(), wifi_status);
+        assert_eq!(wifi.get_rows().row_count(), wifi_rows);
+        assert_eq!(wifi.get_selected(), wifi_selected);
+        assert_eq!(wifi.get_linked(), wifi_linked);
+        assert_eq!(wifi.get_busy(), wifi_busy);
+    };
+    let mut frame = vec![0u16; 480 * 854];
+    let mut draw = || view.draw(&mut frame);
+    assert!(!bt.get_opened());
+    assert_eq!(bt.get_phase(), BluetoothPhase::Idle);
+    assert_eq!(bt.get_rows().row_count(), 0);
+    assert!(sent.borrow().is_empty());
+
+    assert!(ui.get_overview());
+    swipe(view, &[(80, 300), (150, 300), (290, 305)]);
+    draw();
+    assert!(ui.get_apps_open());
+    tap(view, 350, 380);
+    draw();
+    assert!(bt.get_opened());
+    assert_eq!(bt.get_phase(), BluetoothPhase::Scanning);
+    assert_eq!(*sent.borrow(), vec![Request::Scan]);
+
+    let device = |name: &str, address: [u8; 6], random: bool, rssi: i8, connectable: bool| Device {
+        name: core::array::from_fn(|i| name.as_bytes().get(i).copied().unwrap_or(0)),
+        len: name.len() as u8,
+        address,
+        random,
+        rssi,
+        connectable,
+    };
+    let public = device(
+        "Mesh",
+        [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01],
+        false,
+        -42,
+        true,
+    );
+    let random = Device {
+        random: true,
+        ..public
+    };
+    let locked = device(
+        "Locked",
+        [0x10, 0x20, 0x30, 0x40, 0x50, 0x60],
+        false,
+        -70,
+        false,
+    );
+    let phone = device(
+        "Phone",
+        [0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
+        true,
+        -55,
+        true,
+    );
+    bluetooth::update(ui, Notice::Found(public));
+    bluetooth::update(ui, Notice::Found(random));
+    bluetooth::update(ui, Notice::Found(locked));
+    bluetooth::update(ui, Notice::Found(phone));
+    assert_eq!(bt.get_rows().row_count(), 4);
+    bluetooth::update(ui, Notice::Complete);
+    assert_eq!(bt.get_phase(), BluetoothPhase::Ready);
+    draw();
+    check_wifi();
+
+    let row_y = |index: usize| (251 + index * 89) as u16;
+    tap(view, 120, row_y(2));
+    assert_eq!(*sent.borrow(), vec![Request::Scan]);
+    assert_eq!(bt.get_phase(), BluetoothPhase::Ready);
+    tap(view, 120, row_y(3));
+    assert_eq!(bt.get_phase(), BluetoothPhase::Connecting);
+    assert_eq!(sent.borrow().last().unwrap(), &Request::Connect(3));
+    bluetooth::update(ui, Notice::Connected);
+    assert_eq!(bt.get_phase(), BluetoothPhase::Connected);
+    assert_eq!(bt.get_peer().name.as_str(), "Phone");
+    draw();
+    check_wifi();
+
+    // Closing and reopening the page keeps the live connection and rows.
+    let requests = sent.borrow().len();
+    tap(view, 400, 39);
+    assert!(!bt.get_opened());
+    draw();
+    assert!(ui.get_apps_open());
+    tap(view, 350, 380);
+    draw();
+    assert!(bt.get_opened());
+    bluetooth::update(ui, Notice::Connected);
+    assert_eq!(bt.get_phase(), BluetoothPhase::Connected);
+    assert_eq!(bt.get_peer().name.as_str(), "Phone");
+    assert_eq!(sent.borrow().len(), requests);
+    check_wifi();
+
+    tap(view, 380, 140);
+    assert_eq!(bt.get_phase(), BluetoothPhase::Leaving);
+    assert_eq!(sent.borrow().last().unwrap(), &Request::Disconnect);
+    bluetooth::update(ui, Notice::Disconnected);
+    assert_eq!(bt.get_phase(), BluetoothPhase::Offline);
+    draw();
+    check_wifi();
+
+    // Unavailable radio refuses rescans until Ready resets to Idle.
+    bluetooth::update(ui, Notice::Unavailable);
+    assert_eq!(bt.get_phase(), BluetoothPhase::Unavailable);
+    let requests = sent.borrow().len();
+    tap(view, 380, 140);
+    assert_eq!(sent.borrow().len(), requests);
+    assert_eq!(bt.get_phase(), BluetoothPhase::Unavailable);
+    bluetooth::update(ui, Notice::Ready);
+    assert_eq!(bt.get_phase(), BluetoothPhase::Idle);
+
+    tap(view, 380, 140);
+    assert_eq!(bt.get_phase(), BluetoothPhase::Scanning);
+    assert_eq!(sent.borrow().last().unwrap(), &Request::Scan);
+    assert_eq!(sent.borrow().len(), requests + 1);
+    check_wifi();
+
+    // Switching to another BLE device leaves the connected Wi-Fi untouched.
+    bluetooth::update(ui, Notice::Found(public));
+    bluetooth::update(ui, Notice::Complete);
+    assert_eq!(bt.get_phase(), BluetoothPhase::Ready);
+    draw();
+    tap(view, 120, row_y(0));
+    assert_eq!(bt.get_phase(), BluetoothPhase::Connecting);
+    assert_eq!(sent.borrow().last().unwrap(), &Request::Connect(0));
+    bluetooth::update(ui, Notice::Connected);
+    assert_eq!(bt.get_phase(), BluetoothPhase::Connected);
+    assert_eq!(bt.get_peer().name.as_str(), "Mesh");
+    check_wifi();
+
+    tap(view, 400, 39);
+    assert!(!bt.get_opened());
+    draw();
+    assert!(ui.get_apps_open());
     tap(view, 235, 835);
     assert!(ui.get_overview());
     draw();

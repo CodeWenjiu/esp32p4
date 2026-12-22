@@ -16,6 +16,13 @@ async = "example:espp4-a-async_probe"
 display = "example:espp4-a-display"
 sdio = "example:espp4-a-sdio_probe"
 aic = "example:espp4-a-aic8800_probe"
+hci = "example:espp4-a-hci_probe"
+ble = "example:espp4-a-ble"
+ble-virtual = "example:espp4-a-ble_virtual"
+combo-virtual = "example:espp4-a-combo_virtual"
+coprocessor = "example:espp4-a-coprocessor"
+bt-preflight = "example:espp4-a-bt_preflight"
+bt-rom = "example:espp4-a-bt_rom"
 wifi = "example:espp4-a-aic8800_boot"
 
 [[bin]]
@@ -41,10 +48,39 @@ name = "espp4-a-aic8800_probe"
 path = "examples/aic8800_probe.rs"
 
 [[example]]
+name = "espp4-a-hci_probe"
+path = "examples/hci_probe.rs"
+
+[[example]]
+name = "espp4-a-ble"
+path = "examples/ble.rs"
+
+[[example]]
+name = "espp4-a-ble_virtual"
+path = "examples/ble_virtual.rs"
+
+[[example]]
+name = "espp4-a-combo_virtual"
+path = "examples/combo_virtual.rs"
+
+[[example]]
+name = "espp4-a-coprocessor"
+path = "examples/coprocessor.rs"
+
+[[example]]
+name = "espp4-a-bt_preflight"
+path = "examples/bt_preflight.rs"
+
+[[example]]
+name = "espp4-a-bt_rom"
+path = "examples/bt_rom.rs"
+
+[[example]]
 name = "espp4-a-aic8800_boot"
 path = "examples/aic8800_boot.rs"
 
 [target.'cfg(target_os = "none")'.dependencies]
+bluetooth.workspace = true
 board.workspace = true
 bytemuck = { version = "1", default-features = false }
 defmt.workspace = true
@@ -69,5 +105,7 @@ wireless.workspace = true
 zeroize = { version = "1.8", default-features = false }
 
 [target.'cfg(target_os = "none")'.dev-dependencies]
+coprocessor.workspace = true
 display.workspace = true
+firmware-coprocessor = { path = "../coprocessor" }
 static_cell = "2"

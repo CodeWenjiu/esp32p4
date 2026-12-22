@@ -7,6 +7,8 @@ pub mod control;
 mod data;
 pub mod fifo;
 pub mod fullmac;
+pub mod hci;
+pub mod mux;
 pub mod sta;
 mod wpa2;
 pub use wpa2::Failure as AuthenticationError;
@@ -57,9 +59,20 @@ impl Status {
         }
     }
 
-    /// Nonzero Q1 may belong to a running FullMAC, even with an empty RX queue.
+    // Nonzero Q1 may belong to a running FullMAC, even with an empty RX queue.
+    fn is_rom_awake(self) -> bool {
+        self.q1 == 0 && self.pending & 0x10 != 0
+    }
+
     pub fn is_idle_for_identity(self) -> bool {
-        self.q1 == 0 && self.misc == 0 && self.pending & 0x11 == 0x10
+        self.is_rom_awake() && !self.is_soft_irq_pending() && self.misc == 0
+    }
+
+    /// A single ROM reply can assert pending bit 0 (observed 0x11 with MISC=1).
+    /// Only MISC's other-interrupt flag would call for a separate acknowledgement;
+    /// reject such a transfer rather than acknowledging it during preflight.
+    pub fn is_identity_reply(self) -> bool {
+        self.is_rom_awake() && matches!(self.misc, 1 | 0x71 | 0x79)
     }
 
     pub fn is_soft_irq_pending(self) -> bool {
@@ -136,6 +149,7 @@ pub enum Error<E> {
     FunctionNotReady,
     FunctionStillEnabled(u8),
     TransferStillActive(u32),
+    RomNotIdle(Status),
     BlockSizeMismatch(u16),
 }
 
@@ -169,6 +183,28 @@ pub async fn resume_selected<E>(bus: &mut impl CommandBus<Error = E>) -> Result<
         return Err(Error::InactiveFunction { enabled, ready });
     }
     verify_block_size(bus, None).await
+}
+
+/// Read-only admission for a ROM recheck after a host reset. Unlike normal
+/// recovery, do not abort an interrupted CMD53 or consume a queued response.
+pub async fn inspect_selected_rom<E>(
+    bus: &mut impl CommandBus<Error = E>,
+) -> Result<Info, Error<E>> {
+    let info = resume_selected(bus).await?;
+    let r5 = sdio::send(bus, Command::Cmd52, IO_READY << 9)
+        .await
+        .map_err(Error::Command)?;
+    if r5 & (3 << 12) != 1 << 12 {
+        return Err(Error::TransferStillActive(r5));
+    }
+    if r5 & u32::from(F1) == 0 {
+        return Err(Error::FunctionNotReady);
+    }
+    let status = read_status(bus).await.map_err(Error::Command)?;
+    if !status.is_idle_for_identity() {
+        return Err(Error::RomNotIdle(status));
+    }
+    Ok(info)
 }
 
 /// Only after `resume_selected` has verified the D40LN on the dedicated slot.

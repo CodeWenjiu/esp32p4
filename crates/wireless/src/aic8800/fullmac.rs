@@ -46,6 +46,7 @@ pub enum Error<E> {
     ConnectionLost(u8),
     Unsupported(Identity),
     PatchPresent,
+    CinitStarted(u32),
     NotReady(u32),
     Readback(u32),
     Write(u32, u32),
@@ -71,6 +72,8 @@ pub struct Info {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
+    ReadOnly,
+    ComboRom,
     Configuring,
     Attaching,
     Ready,
@@ -90,6 +93,7 @@ pub struct Radio<T> {
     pub(super) io: T,
     pub(super) mac: [u8; 6],
     phase: Phase,
+    coexistence: bool,
     pub(super) idle_reads: u8,
     offset: usize,
     end: usize,
@@ -101,10 +105,15 @@ impl<T: Transport> Radio<T> {
             io,
             mac: [0; 6],
             phase,
+            coexistence: false,
             idle_reads: 0,
             offset: 0,
             end: 0,
         }
+    }
+
+    pub(super) fn confirmed(io: T) -> Self {
+        Self::new(io, Phase::Configuring)
     }
 
     /// Inspect transport counters without granting access to pending FIFO data.
@@ -122,6 +131,14 @@ impl<T: Transport> Radio<T> {
     }
 
     pub(super) async fn add_station(&mut self) -> Result<u8, Error<T::Error>> {
+        if self.coexistence {
+            // Non-TL4 mm_set_coex_req: BT on, null CTS enabled, firmware
+            // timeslots. Configure after MM_START, before the first VIF.
+            let mut params = [0; 16];
+            params[0] = 1;
+            params[2] = 1;
+            self.request::<0>(0x65, &params).await?;
+        }
         let mut add = [0; 10];
         add[2..8].copy_from_slice(&self.mac);
         let [status, vif] = self.request(6, &add).await?;
@@ -135,20 +152,35 @@ impl<T: Transport> Radio<T> {
     /// A nonempty credit counter is only a hint. Probe a running MAC without
     /// issuing any ROM command or attempting an upload on failure.
     pub async fn attach(io: T) -> Result<(Self, Info), Error<T::Error>> {
-        let mut radio = Self::new(io, Phase::Attaching);
-        let (stale_rx, stale_bytes) = radio.drain_previous_session().await?;
-        radio.version(VersionStage::Attach).await?;
+        let (mut radio, stale_rx, stale_bytes) = Self::running(io).await?;
         let mut info = radio.management(None).await?;
         info.stale_rx = stale_rx;
         info.stale_bytes = stale_bytes;
         Ok((radio, info))
     }
 
+    /// Opt into Wi-Fi scheduling for a shared radio. This does not start
+    /// Bluetooth or switch the HCI transport.
+    pub async fn attach_with_coexistence(io: T) -> Result<(Self, Info), Error<T::Error>> {
+        let (mut radio, info) = Self::attach(io).await?;
+        radio.coexistence = true;
+        Ok((radio, info))
+    }
+
+    /// Check a warm transport without resetting management or creating a VIF.
+    pub(super) async fn running(io: T) -> Result<(Self, u8, usize), Error<T::Error>> {
+        let mut radio = Self::new(io, Phase::Attaching);
+        let (stale_rx, stale_bytes) = radio.drain_previous_session().await?;
+        radio.version(VersionStage::Attach).await?;
+        Ok((radio, stale_rx, stale_bytes))
+    }
+
     /// Rebuild management after a clean link loss, not a failed bus transfer.
     /// Consuming the old radio invalidates both its interface and any aggregate
     /// tail. Only a fresh version probe and confirmed MM_RESET allow a new scan.
     pub async fn restart(self) -> Result<Self, Error<T::Error>> {
-        let (radio, _) = Self::attach(self.io).await?;
+        let (mut radio, _) = Self::attach(self.io).await?;
+        radio.coexistence = self.coexistence;
         Ok(radio)
     }
 
@@ -186,6 +218,46 @@ impl<T: Transport> Radio<T> {
             }
             self.io.wait_ms(1).await;
         }
+    }
+
+    /// Take over a quiescent FullMAC without management reset. Switch to
+    /// single-response reads only after seeing a clean MM_VERSION reply.
+    pub(super) async fn inspect_running(io: T) -> Result<Self, Error<T::Error>> {
+        let (mut radio, _, _) = Self::running(io).await?;
+        if radio.io.rx_buffer()[radio.offset..radio.end]
+            .iter()
+            .any(|&b| b != 0)
+        {
+            return Err(Error::RxNotIdle);
+        }
+        radio.phase = Phase::ReadOnly;
+        Ok(radio)
+    }
+
+    pub(super) fn finish_inspection(&mut self) {
+        debug_assert!(self.phase == Phase::ReadOnly);
+        self.phase = Phase::Configuring;
+    }
+
+    /// Consume an exclusive, verified idle ROM transport. Check the
+    /// identity and return the raw configuration slot, not a usable pointer
+    /// or a running radio. No uploads, starts, HCI or warm recovery.
+    pub async fn preflight_combo(io: T) -> Result<u32, Error<T::Error>> {
+        Self::new(io, Phase::ReadOnly).check_combo().await
+    }
+
+    pub(super) async fn combo_rom(io: T) -> Result<Self, Error<T::Error>> {
+        let mut radio = Self::new(io, Phase::ReadOnly);
+        radio.check_combo().await?;
+        radio.phase = Phase::ComboRom;
+        Ok(radio)
+    }
+
+    pub(super) async fn confirm_combo(&mut self) -> Result<(), Error<T::Error>> {
+        // No warm drain, management reset or interface creation on a fresh boot.
+        self.version(VersionStage::Attach).await?;
+        self.phase = Phase::Configuring;
+        Ok(())
     }
 
     pub async fn boot(
@@ -247,16 +319,23 @@ impl<T: Transport> Radio<T> {
         self.io.send(&out[..len]).await.map_err(Error::Transport)
     }
 
-    async fn next(&mut self, poll: &mut Poll<'_>) -> Result<Packet<'_>, Error<T::Error>> {
-        if !matches!(poll, Poll::IdleBackoff) {
-            self.idle_reads = 0;
-        }
+    pub(super) fn has_pending(&mut self) -> Result<bool, Error<T::Error>> {
         let pending = self
             .io
             .rx_buffer()
             .get(self.offset..self.end)
             .ok_or(Error::Frame(control::Error::Truncated))?;
-        if pending.is_empty() || pending.starts_with(&[0, 0]) {
+        Ok(!pending.is_empty() && !pending.starts_with(&[0, 0]))
+    }
+
+    pub(super) async fn next(
+        &mut self,
+        poll: &mut Poll<'_>,
+    ) -> Result<Packet<'_>, Error<T::Error>> {
+        if !matches!(poll, Poll::IdleBackoff) {
+            self.idle_reads = 0;
+        }
+        if !self.has_pending()? {
             // No verified board wake IRQ. Back off only on an idle data path;
             // command timeouts count 1 ms polls and aggregates need no wait.
             let delay = if self.idle_reads >= 16 { 4 } else { 1 };
@@ -276,6 +355,20 @@ impl<T: Transport> Radio<T> {
             .ok_or(Error::Frame(control::Error::Truncated))?;
         let (packet, count) = data::split(bytes).map_err(Error::Frame)?;
         self.offset += count;
+        // Require one exact confirmation per read-only or combo boot command.
+        // Never reuse a pre-existing aggregate tail as the next reply.
+        if matches!(self.phase, Phase::ReadOnly | Phase::ComboRom) {
+            let Packet::Message(msg) = packet else {
+                return Err(Error::RxNotIdle);
+            };
+            if self.phase == Phase::ReadOnly && msg.id != control::DBG_READ_CFM {
+                return Err(Error::Frame(control::Error::UnexpectedId(msg.id)));
+            }
+            if count != 16 + msg.params.len() || bytes[count..].iter().any(|&b| b != 0) {
+                return Err(Error::RxNotIdle);
+            }
+            return Ok(Packet::Message(msg));
+        }
         match packet {
             Packet::Message(Response {
                 id: 0x1805,

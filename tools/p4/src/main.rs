@@ -5,8 +5,11 @@ use clap::Parser;
 use espflash::cli::{self as esp, monitor::parser::esp_defmt::EspDefmt};
 use miette::{Context, IntoDiagnostic, Result};
 
+mod ble_virtual;
 mod capture;
 mod cli;
+mod combo;
+mod coprocessor_probe;
 mod devices;
 mod flash;
 #[cfg(test)]
@@ -90,9 +93,26 @@ pub(crate) fn execute(request: Request, port: Option<String>, baud: u32) -> Resu
             io::stdout().lock(),
         );
     }
+    // Reject absent, mixed or malformed component sets before any target reset.
+    let bundle = match &request.provision {
+        Some(Provision::BleCold(_, dir)) => Some(combo::bundle(dir)?),
+        _ => None,
+    };
     let transport = transport(&port, baud, use_stub)?;
+    let coprocessor = matches!(request.provision, Some(Provision::Coprocessor { .. }));
+    let survey = matches!(
+        request.provision,
+        Some(Provision::Coprocessor { survey: true })
+    );
+    let peer = if matches!(request.provision, Some(Provision::BleVirtual)) {
+        Some(ble_virtual::Peer::start()?)
+    } else {
+        None
+    };
     let (profile, diagnostics) = match request.provision {
-        Some(Provision::Sdio(frame)) => (Some(frame), None),
+        Some(Provision::Sdio(frame) | Provision::Ble(frame) | Provision::BleCold(frame, _)) => {
+            (Some(frame), None)
+        }
         Some(Provision::Wifi {
             ssid,
             password,
@@ -103,7 +123,7 @@ pub(crate) fn execute(request: Request, port: Option<String>, baud: u32) -> Resu
             }
             (Some(wifi::profile(&ssid, password, check.as_ref())?), check)
         }
-        None => (None, None),
+        Some(Provision::BleVirtual | Provision::Coprocessor { .. }) | None => (None, None),
     };
     progress.log(format_args!(
         "connecting to {port} via {loader}, baud {baud}"
@@ -114,10 +134,18 @@ pub(crate) fn execute(request: Request, port: Option<String>, baud: u32) -> Resu
     progress.log("factory partition table verified");
     let profile = if let Some(frame) = profile {
         let actual = device.checksum_md5(FACTORY, image.app.size())?;
-        let checked = wifi::verify(frame, image.app.data(), actual)?;
+        let mut checked = wifi::verify(frame, image.app.data(), actual)?;
+        if let Some(bundle) = bundle {
+            checked.attach_combo(bundle)?;
+        }
         progress.log("application matches local ELF");
         Some(checked)
     } else {
+        if peer.is_some() || coprocessor {
+            let actual = device.checksum_md5(FACTORY, image.app.size())?;
+            wifi::verify_image(image.app.data(), actual)?;
+            progress.log("diagnostic application matches local ELF");
+        }
         None
     };
     if let Some(file) = binding_path {
@@ -135,6 +163,12 @@ pub(crate) fn execute(request: Request, port: Option<String>, baud: u32) -> Resu
     progress.log("reset complete");
     if let Some((mut parser, duration)) = capture {
         let mut serial = connection.into_serial();
+        if coprocessor {
+            return coprocessor_probe::run(&mut serial, parser, duration, survey);
+        }
+        if let Some(peer) = peer {
+            return peer.run(&mut serial, parser, duration);
+        }
         if let Some(profile) = profile {
             return wifi::run(
                 &mut serial,

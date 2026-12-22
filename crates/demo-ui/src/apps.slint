@@ -1,5 +1,6 @@
 import { Night } from "theme.slint";
 import { Wifi, WifiAction, WifiIcon } from "wifi.slint";
+import { Bluetooth, BluetoothAction, BluetoothIcon } from "bluetooth.slint";
 
 component AppRow inherits Rectangle {
     in property <string> title;
@@ -49,6 +50,12 @@ component AppList inherits Rectangle {
                 accent: Wifi.address != "" ? Night.mint-panel : Night.blue-panel;
                 WifiIcon { x: 16px; y: 16px; width: 40px; height: 40px; }
                 launch => { Wifi.action(WifiAction.open, 0, ""); }
+            }
+            if Bluetooth.enabled : AppRow {
+                title: "蓝牙 BLE"; subtitle: Bluetooth.linked && Bluetooth.peer.name != "" ? Bluetooth.peer.name : Bluetooth.status;
+                accent: Bluetooth.linked ? Night.mint-panel : Night.violet-panel;
+                BluetoothIcon { x: 16px; y: 16px; width: 40px; height: 40px; }
+                launch => { Bluetooth.action(BluetoothAction.open, 0); }
             }
         }
     }

@@ -1,7 +1,11 @@
-//! One volatile WPA2 profile or explicit SDIO diagnostic on a trusted UART. The checksum detects
+//! One volatile WPA2 profile or explicit SDIO/BLE diagnostic on a trusted UART. The checksum detects
 //! UART corruption only: the PMK grants network access just like a passphrase.
+use crate::aic8800::boot::combo::{SDIO_REFERENCE, SdioConfig};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
+
+#[path = "virtual_hci.rs"]
+pub mod virtual_hci;
 
 const WIFI: &[u8; 4] = b"P4W\x01";
 const NET: &[u8; 4] = b"P4N\x01";
@@ -9,6 +13,8 @@ const BENCH: &[u8; 4] = b"P4B\x01";
 pub const BENCH_SIZE: usize = 1024;
 const SELF: &[u8; 4] = b"P4S\x01";
 const RESET: &[u8; 4] = b"P4R\x01";
+const BLE: &[u8; 4] = b"P4L\x01";
+const COMBO: &[u8; 4] = b"P4C\x01";
 const TIMING: &[u8; 4] = b"P4D\x01";
 const TARGETS: &[u8; 4] = b"P4T\x01";
 const STRESS: &[u8; 4] = b"P4T\x02";
@@ -47,6 +53,82 @@ pub fn sdio_reset() -> Frame {
 
 pub fn is_sdio_reset(frame: &Frame) -> bool {
     frame.starts_with(RESET) && frame[..] == sdio_reset()[..]
+}
+
+/// One BLE operation. Addresses use display order, not HCI little-endian order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BleRequest {
+    /// Read the running FullMAC profile without issuing any HCI command.
+    Inspect,
+    Scan,
+    Connect {
+        random: bool,
+        address: [u8; 6],
+    },
+}
+
+impl BleRequest {
+    pub fn encode(self) -> Option<Frame> {
+        let mut frame = Frame::new([0; SIZE]);
+        frame[..4].copy_from_slice(BLE);
+        if self == Self::Inspect {
+            frame[4] = 3;
+        } else if let Self::Connect { random, address } = self {
+            if address == [0; 6] || address == [0xff; 6] || (random && address[0] >> 6 == 2) {
+                return None;
+            }
+            frame[4] = if random { 2 } else { 1 };
+            frame[5..11].copy_from_slice(&address);
+        }
+        seal(&mut frame);
+        Some(frame)
+    }
+
+    /// Separate tag for a cold boot with the exact SDIO COANT reference profile.
+    /// A valid frame still requires the independently verified firmware bundle.
+    pub fn encode_combo(self, settings_base: u32) -> Option<Frame> {
+        if self == Self::Inspect {
+            return None;
+        }
+        SdioConfig::new(settings_base, SDIO_REFERENCE)?;
+        let mut frame = self.encode()?;
+        frame[..4].copy_from_slice(COMBO);
+        frame[11..15].copy_from_slice(&settings_base.to_le_bytes());
+        seal(&mut frame);
+        Some(frame)
+    }
+
+    pub fn decode_combo(frame: &Frame) -> Option<(Self, SdioConfig)> {
+        if !frame.starts_with(COMBO) {
+            return None;
+        }
+        let base = u32::from_le_bytes(frame[11..15].try_into().ok()?);
+        let request = Self::operation(frame)?;
+        if request.encode_combo(base)?[..] != frame[..] {
+            return None;
+        }
+        Some((request, SdioConfig::new(base, SDIO_REFERENCE)?))
+    }
+
+    pub fn decode(frame: &Frame) -> Option<Self> {
+        if !frame.starts_with(BLE) {
+            return None;
+        }
+        let request = Self::operation(frame)?;
+        (request.encode()?[..] == frame[..]).then_some(request)
+    }
+
+    fn operation(frame: &Frame) -> Option<Self> {
+        Some(match frame[4] {
+            0 => Self::Scan,
+            3 => Self::Inspect,
+            kind @ (1 | 2) => Self::Connect {
+                random: kind == 2,
+                address: frame[5..11].try_into().ok()?,
+            },
+            _ => return None,
+        })
+    }
 }
 
 /// A passive scan plan without credentials. Below 25 MHz the HAL ignores phase.
@@ -320,6 +402,51 @@ pub fn decode_download(frame: &Frame) -> Option<DownloadPlan<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combo_request_is_distinct_from_warm_ble() {
+        let request = BleRequest::Connect {
+            random: true,
+            address: [0xc1, 1, 2, 3, 4, 5],
+        };
+        assert!(BleRequest::decode_combo(&request.encode().unwrap()).is_none());
+        assert!(request.encode_combo(0).is_none());
+        let mut frame = request.encode_combo(0x8000_0000).unwrap();
+        assert!(BleRequest::decode(&frame).is_none());
+        assert_eq!(BleRequest::decode_combo(&frame).unwrap().0, request);
+        frame[11] ^= 4;
+        assert!(BleRequest::decode_combo(&frame).is_none());
+        frame[15] = 1;
+        seal(&mut frame);
+        assert!(BleRequest::decode_combo(&frame).is_none());
+    }
+
+    #[test]
+    fn ble_request_requires_exact_tag_checksum_and_reserved_bytes() {
+        assert!(BleRequest::Inspect.encode_combo(0x0012_0000).is_none());
+        let mut cold = BleRequest::Scan.encode_combo(0x0012_0000).unwrap();
+        cold[4] = 3;
+        seal(&mut cold);
+        assert!(BleRequest::decode_combo(&cold).is_none());
+        for request in [
+            BleRequest::Inspect,
+            BleRequest::Scan,
+            BleRequest::Connect {
+                random: true,
+                address: [0xc1, 1, 2, 3, 4, 5],
+            },
+        ] {
+            let mut frame = request.encode().unwrap();
+            assert_eq!(BleRequest::decode(&frame), Some(request));
+            assert!(decode(&frame).is_none() && !is_sdio_reset(&frame));
+            frame[10] ^= 1;
+            assert_eq!(BleRequest::decode(&frame), None);
+            frame[11] = 1;
+            seal(&mut frame);
+            assert_eq!(BleRequest::decode(&frame), None);
+        }
+        assert_eq!(BleRequest::decode(&sdio_reset()), None);
+    }
 
     #[test]
     fn download_is_a_distinct_checked_target() {

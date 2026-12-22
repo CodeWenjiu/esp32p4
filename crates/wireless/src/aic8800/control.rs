@@ -8,7 +8,7 @@ use crate::sdio::{self, Command, CommandBus, CommandError};
 const COMMAND: u8 = 0x11;
 const DRIVER_TASK: u16 = 100;
 const DBG_READ_REQ: u16 = 0x0400;
-const DBG_READ_CFM: u16 = 0x0401;
+pub(super) const DBG_READ_CFM: u16 = 0x0401;
 const BLOCK: usize = BLOCK_SIZE as usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +86,12 @@ pub fn decode(frame: &[u8]) -> Result<(Response<'_>, &[u8]), Error> {
         .ok_or(Error::Truncated)?;
     let id = u16::from_le_bytes([msg[0], msg[1]]);
     let size = usize::from(u16::from_le_bytes([msg[6], msg[7]]));
-    if size > 1024 || size > msg.len() - 12 {
+    // The BT mailbox carries a u32 length *in addition* to its 1024-byte slot.
+    let limit = match id {
+        super::hci::RECV_IND => super::hci::PARAM_BYTES,
+        _ => 1024,
+    };
+    if size > limit || size > msg.len() - 12 {
         return Err(Error::InvalidLength(size));
     }
     Ok((

@@ -160,3 +160,27 @@ fn decode_rejects_truncated_overlong_and_wrong_type_frames() {
     let frame = response(0x0401, 1025, PATTERN, &[0; 1028]);
     assert_eq!(decode(&frame).unwrap_err(), Error::InvalidLength(1025));
 }
+
+#[test]
+fn allows_1028_parameters_only_for_message_0c12() {
+    let params: Vec<u8> = (0..1028).map(|i| i as u8).collect();
+    let frame = response(0x0c12, 1028, PATTERN, &params);
+    let (reply, rest) = decode(&frame).unwrap();
+    assert_eq!(reply.id, 0x0c12);
+    assert_eq!(reply.params, &params[..]);
+    assert!(rest.is_empty());
+
+    let frame = response(0x0c12, 1024, PATTERN, &params[..1024]);
+    assert_eq!(decode(&frame).unwrap().0.params, &params[..1024]);
+
+    // Enough payload exists, but 0x0c12 still stops at 1028.
+    let wide = vec![0x44; 1032];
+    let frame = response(0x0c12, 1029, PATTERN, &wide);
+    assert_eq!(decode(&frame).unwrap_err(), Error::InvalidLength(1029));
+
+    // Every other message keeps the 1024-byte parameter ceiling.
+    for id in [0x0401u16, 0x0c11, 0x0c13] {
+        let frame = response(id, 1025, PATTERN, &params);
+        assert_eq!(decode(&frame).unwrap_err(), Error::InvalidLength(1025));
+    }
+}

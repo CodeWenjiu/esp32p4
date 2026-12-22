@@ -131,6 +131,7 @@ pub enum Notice {
     Lost,
     DhcpTimeout,
     Unavailable,
+    Diagnostic,
     AutoScanning,
     Reconnecting(Network),
     Remembered(bool),
@@ -338,5 +339,6 @@ pub(super) fn update(ui: &Demo, notice: Notice) {
         Notice::Lost => WifiPhase::Lost,
         Notice::DhcpTimeout => WifiPhase::Timeout,
         Notice::Unavailable => WifiPhase::Failed,
+        Notice::Diagnostic => WifiPhase::Diagnostic,
     });
 }

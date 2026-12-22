@@ -1,10 +1,11 @@
-//! One owner of Slot 1 and the station. The UI never holds a radio handle.
+//! Wi-Fi station over either the standalone or multiplexed FullMAC transport.
+
 use crate::{
     credentials::Vault,
     device::{EVENTS, RASTER_OR_TOUCH},
     persistence,
 };
-use board::p4::{Entropy, SdioSlot1};
+use board::p4::Entropy;
 use demo_ui::{
     Event,
     wifi::{MAX_NETWORKS, Network, Notice, Request, Security},
@@ -14,27 +15,18 @@ use embassy_sync::{
     signal::Signal,
 };
 use firmware_common::psram::Psram;
-use p4_runtime::{TaskTime, time::Delay};
-use p4_wifi::{
-    Wifi,
-    aic8800::SessionAdapter,
-    sdio::{Channel, RxBuffer, TransferError, WirelessHost, link},
-};
+use p4_wifi::{Wifi, aic8800::SessionAdapter};
 use power_management::{Speed, p4::Power};
 use wireless::aic8800::{
     boot::U02c,
     fullmac::{Error, Radio},
-    sta::{AccessPoint, Station},
+    sta::{AccessPoint, DataTransport, Station},
 };
 use zeroize::{Zeroize, Zeroizing};
 
-type Transport<'a> = Channel<'a, Delay>;
-type LinkError = Error<TransferError>;
-
-pub static TIME: TaskTime = TaskTime::new();
 // The UI permits one outstanding request. Never put a password in a copied
 // event or a signal slot, which may retain its old contents after consumption.
-static READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
 static COMMAND: Signal<CriticalSectionRawMutex, Command> = Signal::new();
 static SECRET: Mutex<CriticalSectionRawMutex, [u8; 63]> = Mutex::new([0; 63]);
 
@@ -61,115 +53,68 @@ pub fn submit(request: Request<'_>) {
     });
 }
 
-pub fn ready() {
-    READY.signal(());
-}
-
 pub async fn remembered(saved: bool) {
     notify(Notice::Remembered(saved)).await;
 }
 
-async fn notify(notice: Notice) {
+pub(super) async fn notify(notice: Notice) {
     EVENTS.send(Event::Wifi(notice)).await;
 }
 
 pub struct Resources {
-    host: WirelessHost,
-    images: U02c<'static>,
-    entropy: Entropy,
     vault: Option<Vault>,
-    rx: &'static mut RxBuffer,
     ip: &'static mut network::Buffers,
 }
 
 impl Resources {
-    // The synchronous SDHOST reset and image verification must precede the
-    // executor. No commands reach the module until the first scan request.
+    pub fn can_reconnect(&self) -> bool {
+        self.vault.is_some() && persistence::profile().is_some()
+    }
+
     pub fn new(
-        parts: impl Into<SdioSlot1>,
-        entropy: Entropy,
         sha: esp_hal::peripherals::SHA<'static>,
         psram: &mut Psram,
-    ) -> Option<Self> {
+    ) -> Option<(Self, U02c<'static>)> {
         let images = wireless::include_u02c!().ok()?;
-        let host = WirelessHost::new(parts).ok()?;
-        let rx = psram.reserve_slot::<RxBuffer>()?.write(RxBuffer::empty());
+
         let ip = psram
             .reserve_slot::<network::Buffers>()?
             .write(network::Buffers::new());
-        Some(Self {
-            host,
+        Some((
+            Self {
+                vault: Vault::new(sha),
+                ip,
+            },
             images,
-            entropy,
-            vault: Vault::new(sha),
-            rx,
-            ip,
-        })
+        ))
     }
 }
 
-#[embassy_executor::task]
-pub async fn task(resources: Option<Resources>, power: &'static Power) {
-    TIME.measure(async {
-        let Some(resources) = resources else {
-            defmt::error!("Wi-Fi: startup resources unavailable");
-            return notify(Notice::Unavailable).await;
-        };
-        READY.wait().await;
-        let saved = persistence::profile().is_some();
-        let auto = saved && resources.vault.is_some();
-        if saved {
-            remembered(true).await;
-        }
-        if auto {
-            notify(Notice::AutoScanning).await;
-        } else {
-            wait_for_scan().await;
-        }
-        run(resources, power, auto).await;
-        notify(Notice::Unavailable).await;
-    })
-    .await
-}
-
-async fn wait_for_scan() {
+pub(super) async fn wait_for_scan() {
     // A disconnect can race a lost-link notification.
     while !matches!(COMMAND.wait().await, Command::Scan) {}
 }
 
-async fn run(resources: Resources, power: &Power, mut auto: bool) {
-    let Resources {
-        mut host,
-        images,
-        mut entropy,
-        mut vault,
-        rx,
-        ip,
-    } = resources;
+pub(super) async fn run<T: DataTransport<Error: core::fmt::Debug>>(
+    mut radio: Radio<T>,
+    mut entropy: Entropy,
+    resources: Resources,
+    power: &Power,
+    mut auto: bool,
+) {
+    if auto {
+        defmt::info!("Wi-Fi: scanning for remembered network");
+        notify(Notice::AutoScanning).await;
+    }
+
+    let Resources { mut vault, ip, .. } = resources;
     let mut client = Client {
         entropy: &mut entropy,
         vault: vault.as_mut(),
         ip,
         power,
     };
-    let mut delay = Delay;
-    let device = match host
-        .init_aic8800(&mut delay, Delay, link::Speed::Standard, |_| {})
-        .await
-    {
-        Ok(device) => device,
-        Err(e) => {
-            defmt::error!("Wi-Fi: SDIO setup failed: {}", defmt::Debug2Format(&e));
-            return;
-        }
-    };
-    let (mut radio, _) = match device.boot(delay, rx, images, |_| {}).await {
-        Ok(result) => result,
-        Err(e) => {
-            defmt::error!("Wi-Fi: radio boot failed: {}", defmt::Debug2Format(&e));
-            return;
-        }
-    };
+
     loop {
         let end = match session(&mut radio, &mut client, core::mem::take(&mut auto)).await {
             Ok(end) => end,
@@ -178,6 +123,14 @@ async fn run(resources: Resources, power: &Power, mut auto: bool) {
                 return;
             }
         };
+        let reason = match end {
+            Notice::JoinFailed => "association failed",
+            Notice::DhcpTimeout => "DHCP timed out",
+            Notice::Disconnected => "disconnected",
+            Notice::Lost => "link lost",
+            _ => "session ended",
+        };
+        defmt::info!("Wi-Fi: {}", reason);
         notify(end).await;
         wait_for_scan().await;
         // A consumed station must not be reused. Never restart a failed bus.
@@ -271,11 +224,11 @@ struct Client<'a> {
     power: &'a Power,
 }
 
-async fn session(
-    radio: &mut Radio<Transport<'_>>,
+async fn session<T: DataTransport>(
+    radio: &mut Radio<T>,
     client: &mut Client<'_>,
     mut auto: bool,
-) -> Result<Notice, LinkError> {
+) -> Result<Notice, Error<T::Error>> {
     let mut results = Results::default();
     let mut station = radio.scan(|ap| results.observe(ap)).await?;
     loop {
@@ -319,12 +272,12 @@ async fn session(
     }
 }
 
-async fn join(
-    station: Station<'_, Transport<'_>>,
+async fn join<T: DataTransport>(
+    station: Station<'_, T>,
     ap: &AccessPoint,
     password: Option<&mut [u8]>,
     client: &mut Client<'_>,
-) -> Result<Notice, LinkError> {
+) -> Result<Notice, Error<T::Error>> {
     let Client {
         entropy,
         vault,
@@ -373,6 +326,7 @@ async fn join(
         ) => return Ok(Notice::JoinFailed),
         Err(e) => return Err(e),
     };
+    defmt::info!("Wi-Fi: associated, requesting DHCP");
     notify(Notice::Dhcp).await;
     let wifi = Wifi::new(SessionAdapter::new(association));
     let end = wifi
@@ -390,6 +344,7 @@ async fn join(
                             if let Some(profile) = pending.take() {
                                 persistence::remember(Some(profile));
                             }
+                            defmt::info!("Wi-Fi: DHCP online");
                             Notice::Online(addr)
                         }
                         network::State::Configuring => Notice::Dhcp,

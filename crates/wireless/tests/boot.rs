@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod common;
+#[path = "common/pending.rs"]
+mod pending;
 
 use std::{
     cell::RefCell,
@@ -8,6 +10,8 @@ use std::{
     future::{Future, ready},
     rc::Rc,
 };
+
+use pending::{drive_until_ready, yield_once};
 
 use aes_kw::KekAes128;
 use common::ready as ready_now;
@@ -18,7 +22,7 @@ use sha1::Sha1;
 use wireless::{
     aic8800::{
         boot::{ImageError, Stage, U02c},
-        control::{Error as FrameError, Identity},
+        control::{Error as FrameError, Identity, IdentityWord},
         fullmac::{Error, Info, Radio, Transport, VersionStage},
         sta::{AccessPoint, Association, DataTransport, Station},
     },
@@ -37,6 +41,7 @@ const FMAC_ADDR: u32 = 0x0012_0000;
 const CHIP_FLAGS: u32 = 0x4050_0184;
 const CALIB_FLAGS: u32 = PATCH_ADDR + 8;
 const PATCH_PRESENT: u32 = 0x5244_4850;
+const COMBO_WORD: u32 = 0x0001_0170;
 const PATTERN: u32 = 0x1234_5678;
 
 const BOOT_STATUS: u32 = 0x5a5a_1234;
@@ -52,6 +57,8 @@ const AP_BSSID: [u8; 6] = [0x02, 0x30, 0x31, 0x32, 0x33, 0x34];
 const AP_FREQ: u16 = 2412;
 const AP_RSSI: i8 = -40;
 
+const IDENTITY_CHIP: u32 = IdentityWord::Chip as u32;
+const IDENTITY_SUB: u32 = IdentityWord::Sub as u32;
 const IDENTITY: Identity = Identity {
     chip_word: 0x6703_8819,
     sub_word: 0x8819_0002,
@@ -94,12 +101,17 @@ const WPA2_M3: [u8; 155] = [
 ];
 
 struct State {
+    identity: Identity,
     mac: [u8; 6],
     boot_status: u32,
     patch_word: u32,
     complete: bool,
     chip_flags: u32,
     calib_flags: u32,
+    combo_word: u32,
+    wrong_echo: Option<(u32, u32)>,
+    read_tail: Option<(u32, Vec<u8>)>,
+    drop_read_reply: Option<u32>,
     fail_upload: Option<(u32, u32)>,
     fail_send: bool,
     fail_receive: bool,
@@ -117,6 +129,7 @@ struct State {
     key_reply_len: usize,
     reply_prefix: Option<(u16, Vec<u8>)>,
     connect_mid: Vec<u8>,
+    drop_coex_reply: bool,
     requests: Vec<u16>,
     reads: Vec<u32>,
     uploads: Vec<(u32, Vec<u8>)>,
@@ -134,12 +147,17 @@ struct State {
 impl State {
     fn new() -> Self {
         Self {
+            identity: IDENTITY,
             mac: MAC,
             boot_status: BOOT_STATUS,
             patch_word: 0,
             complete: true,
             chip_flags: 0,
             calib_flags: 0,
+            combo_word: 0,
+            wrong_echo: None,
+            read_tail: None,
+            drop_read_reply: None,
             fail_upload: None,
             fail_send: false,
             fail_receive: false,
@@ -157,6 +175,7 @@ impl State {
             key_reply_len: 2,
             reply_prefix: None,
             connect_mid: Vec::new(),
+            drop_coex_reply: false,
             requests: Vec::new(),
             reads: Vec::new(),
             uploads: Vec::new(),
@@ -176,6 +195,7 @@ impl State {
 struct Sim {
     state: Rc<RefCell<State>>,
     rx: Vec<u8>,
+    yield_on_io: bool,
 }
 
 fn message(id: u16, params: &[u8]) -> Vec<u8> {
@@ -243,7 +263,13 @@ impl Sim {
         Self {
             state,
             rx: Vec::new(),
+            yield_on_io: false,
         }
+    }
+
+    fn yielding(mut self) -> Self {
+        self.yield_on_io = true;
+        self
     }
 
     fn send_now(&mut self, frame: &[u8]) -> Result<(), ()> {
@@ -304,14 +330,24 @@ impl Sim {
                 assert_eq!(params.len(), 4);
                 let addr = word(params);
                 state.reads.push(addr);
+                if state.drop_read_reply == Some(addr) {
+                    return Ok(());
+                }
                 let value = match addr {
+                    IDENTITY_CHIP => state.identity.chip_word,
+                    IDENTITY_SUB => state.identity.sub_word,
                     PATCH_ADDR => state.patch_word,
                     CHIP_FLAGS => state.chip_flags,
                     CALIB_FLAGS => state.calib_flags,
+                    COMBO_WORD => state.combo_word,
                     _ => 0,
                 };
+                let echo = state
+                    .wrong_echo
+                    .filter(|&(requested, _)| requested == addr)
+                    .map_or(addr, |(_, echoed)| echoed);
                 let mut reply = Vec::with_capacity(8);
-                reply.extend_from_slice(&addr.to_le_bytes());
+                reply.extend_from_slice(&echo.to_le_bytes());
                 reply.extend_from_slice(&value.to_le_bytes());
                 reply
             }
@@ -398,6 +434,13 @@ impl Sim {
                 assert_eq!(&params[2..8], &MAC);
                 vec![0, VIF]
             }
+            0x65 => {
+                assert_eq!(params, [1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                if core::mem::take(&mut state.drop_coex_reply) {
+                    return Ok(());
+                }
+                Vec::new()
+            }
             2 => {
                 assert_eq!(params.len(), 72);
                 assert_eq!(u16::from_le_bytes([params[68], params[69]]), 20);
@@ -421,6 +464,15 @@ impl Sim {
         {
             prefix.extend(tail);
         }
+        if id == 0x400 {
+            let addr = word(params);
+            if let Some((_, tail)) = state.read_tail.take_if(|(target, _)| *target == addr) {
+                prefix.extend(tail);
+            }
+            if (addr == IDENTITY_CHIP || addr == IDENTITY_SUB) && prefix.len() < 512 {
+                prefix.resize(512, 0);
+            }
+        }
         state.replies.push_back(prefix);
         Ok(())
     }
@@ -441,23 +493,29 @@ impl Transport for Sim {
         Some([2, 1, 2, 3, 4, 5])
     }
 
-    fn send(&mut self, frame: &[u8]) -> impl Future<Output = Result<(), Self::Error>> {
-        let result = self.send_now(frame);
-        ready(result)
+    async fn send(&mut self, frame: &[u8]) -> Result<(), Self::Error> {
+        if self.yield_on_io {
+            yield_once().await;
+        }
+        self.send_now(frame)
     }
 
-    fn receive(&mut self) -> impl Future<Output = Result<usize, Self::Error>> {
-        let result = self.receive_now();
-        ready(result)
+    async fn receive(&mut self) -> Result<usize, Self::Error> {
+        if self.yield_on_io {
+            yield_once().await;
+        }
+        self.receive_now()
     }
 
     fn rx_buffer(&mut self) -> &[u8] {
         &self.rx
     }
 
-    fn wait_ms(&mut self, ms: u32) -> impl Future<Output = ()> {
+    async fn wait_ms(&mut self, ms: u32) {
+        if self.yield_on_io {
+            yield_once().await;
+        }
         self.state.borrow_mut().delays.push(ms);
-        ready(())
     }
 }
 
@@ -740,6 +798,71 @@ fn only_a_blank_mac_uses_the_board_fallback() {
 }
 
 #[test]
+fn coexistence_configures_station_between_start_and_add_if() {
+    let state = Rc::new(RefCell::new(State::new()));
+    let (result, pending) = drive_until_ready(Radio::attach_with_coexistence(
+        Sim::new(state.clone()).yielding(),
+    ));
+    assert!(pending > 0);
+    let (mut radio, _) = result.unwrap();
+    let (result, pending) = drive_until_ready(radio.scan(|_| {}));
+    assert!(pending > 0);
+    let station = result.unwrap();
+    let sequence = [4, 0x7b, 0x73, 0, 4, 0x1400, 0x1402, 2, 0x65, 6, 0x1000];
+    assert_eq!(state.borrow().requests, sequence);
+    drive_until_ready(station.rescan(1, |_| {})).0.unwrap();
+    assert_eq!(&state.borrow().requests[sequence.len()..], &[0x1000]);
+    let before = state.borrow().requests.len();
+    let mut radio = drive_until_ready(radio.restart()).0.unwrap();
+    drive_until_ready(radio.scan(|_| {})).0.unwrap();
+    assert_eq!(&state.borrow().requests[before..], &sequence);
+}
+
+#[test]
+fn ordinary_attach_and_boot_never_configure_coexistence() {
+    for boot in [false, true] {
+        let state = Rc::new(RefCell::new(State::new()));
+        let mut radio = if boot {
+            boot_radio(&state)
+        } else {
+            ready_now(Radio::attach(Sim::new(state.clone()))).unwrap().0
+        };
+        let before = state.borrow().requests.len();
+        let _ = ready_now(radio.scan(|_| {})).unwrap();
+        let state = state.borrow();
+        assert!(!state.requests[..before].contains(&0x65));
+        assert_eq!(&state.requests[before..], &[0x1400, 0x1402, 2, 6, 0x1000]);
+    }
+}
+
+#[test]
+fn coexistence_failure_before_vif_closes_session() {
+    for (malformed, expected) in [
+        (true, Error::InvalidReply(0x66, 1)),
+        (false, Error::Timeout(0x65)),
+    ] {
+        let state = Rc::new(RefCell::new(State::new()));
+        let (mut radio, _) =
+            ready_now(Radio::attach_with_coexistence(Sim::new(state.clone()))).unwrap();
+        let before = state.borrow().requests.len();
+        if malformed {
+            state.borrow_mut().before_reply = Some((0x65, response(0x65, &[0])));
+        } else {
+            state.borrow_mut().drop_coex_reply = true;
+        }
+        assert_eq!(ready_now(radio.scan(|_| {})).map(|_| ()), Err(expected));
+        assert_eq!(
+            ready_now(radio.scan(|_| {})).map(|_| ()),
+            Err(Error::SessionClosed)
+        );
+        assert_eq!(
+            &state.borrow().requests[before..],
+            &[0x1400, 0x1402, 2, 0x65]
+        );
+    }
+}
+
+#[test]
 fn warm_attach_requires_a_version_and_never_uploads() {
     let state = Rc::new(RefCell::new(State::new()));
     let (_, info) = ready_now(Radio::attach(Sim::new(state.clone()))).unwrap();
@@ -994,6 +1117,176 @@ fn rejects_existing_patch_without_writes() {
     assert_eq!(state.reads, [PATCH_ADDR]);
     assert!(state.uploads.is_empty());
     assert!(state.starts.is_empty());
+}
+
+const PREFLIGHT_READS: [u32; 5] = [
+    IDENTITY_CHIP,
+    IDENTITY_SUB,
+    PATCH_ADDR,
+    CHIP_FLAGS,
+    COMBO_WORD,
+];
+
+fn run_preflight(state: &Rc<RefCell<State>>) -> (Result<u32, Error<()>>, usize) {
+    drive_until_ready(Radio::preflight_combo(Sim::new(state.clone()).yielding()))
+}
+
+fn assert_preflight_io(state: &State, reads: &[u32]) {
+    assert_eq!(state.requests, vec![0x400; reads.len()]);
+    assert_eq!(state.reads.as_slice(), reads);
+    assert!(state.uploads.is_empty());
+    assert!(state.table_writes.is_empty());
+    assert!(state.starts.is_empty());
+}
+
+#[test]
+fn preflight_combo_stops_after_mismatched_identity() {
+    for identity in [
+        Identity {
+            chip_word: 0x6703_8818,
+            sub_word: 0x8819_0002,
+        },
+        Identity {
+            chip_word: 0x6703_8819,
+            sub_word: 0x8819_0001,
+        },
+    ] {
+        let state = Rc::new(RefCell::new(State::new()));
+        state.borrow_mut().identity = identity;
+        let (result, pending) = run_preflight(&state);
+        assert!(pending > 0);
+        assert_eq!(result, Err(Error::Unsupported(identity)));
+        assert_preflight_io(&state.borrow(), &PREFLIGHT_READS[..2]);
+    }
+}
+
+#[test]
+fn preflight_combo_reads_in_order_and_returns_raw_word() {
+    for value in [0, 0x1234_5679, PATCH_ADDR] {
+        let state = Rc::new(RefCell::new(State::new()));
+        {
+            let mut state = state.borrow_mut();
+            state.chip_flags = 0xffff_0fff;
+            state.combo_word = value;
+        }
+        let (result, pending) = run_preflight(&state);
+        assert!(pending > 0);
+        assert_eq!(result, Ok(value));
+        assert_preflight_io(&state.borrow(), &PREFLIGHT_READS);
+    }
+}
+
+#[test]
+fn preflight_combo_stops_on_existing_patch() {
+    let state = Rc::new(RefCell::new(State::new()));
+    state.borrow_mut().patch_word = PATCH_PRESENT;
+    let (result, pending) = run_preflight(&state);
+    assert!(pending > 0);
+    assert_eq!(result, Err(Error::PatchPresent));
+    assert_preflight_io(&state.borrow(), &PREFLIGHT_READS[..3]);
+}
+
+#[test]
+fn preflight_combo_rejects_started_cinit() {
+    for flags in [1u32 << 12, 1u32 << 13, (1u32 << 12) | (1u32 << 13)] {
+        let state = Rc::new(RefCell::new(State::new()));
+        state.borrow_mut().chip_flags = flags;
+        let (result, pending) = run_preflight(&state);
+        assert!(pending > 0);
+        assert_eq!(result, Err(Error::CinitStarted(flags)));
+        assert_preflight_io(&state.borrow(), &PREFLIGHT_READS[..4]);
+    }
+}
+
+#[test]
+fn preflight_combo_rejects_bad_read_echo_without_retry() {
+    for index in 0..PREFLIGHT_READS.len() {
+        let target = PREFLIGHT_READS[index];
+        let state = Rc::new(RefCell::new(State::new()));
+        state.borrow_mut().wrong_echo = Some((target, target + 4));
+        let (result, pending) = run_preflight(&state);
+        assert!(pending > 0);
+        assert_eq!(result, Err(Error::Readback(target)), "target={target:#x}");
+        assert_preflight_io(&state.borrow(), &PREFLIGHT_READS[..=index]);
+    }
+}
+
+#[test]
+fn preflight_combo_rejects_stale_same_aggregate_tail() {
+    for index in 0..PREFLIGHT_READS.len() {
+        let target = PREFLIGHT_READS[index];
+        let state = Rc::new(RefCell::new(State::new()));
+        state.borrow_mut().read_tail = Some((target, response(0x400, &[0; 8])));
+        let (result, pending) = run_preflight(&state);
+        assert!(pending > 0);
+        assert_eq!(result, Err(Error::RxNotIdle), "target={target:#x}");
+        assert_preflight_io(&state.borrow(), &PREFLIGHT_READS[..=index]);
+    }
+}
+
+#[test]
+fn preflight_combo_timeout_does_not_retry_or_write() {
+    for index in 0..PREFLIGHT_READS.len() {
+        let target = PREFLIGHT_READS[index];
+        let state = Rc::new(RefCell::new(State::new()));
+        state.borrow_mut().drop_read_reply = Some(target);
+        let (result, pending) = run_preflight(&state);
+        assert!(pending > 0);
+        assert_eq!(result, Err(Error::Timeout(0x400)), "target={target:#x}");
+        assert_preflight_io(&state.borrow(), &PREFLIGHT_READS[..=index]);
+    }
+}
+
+#[test]
+fn preflight_combo_rejects_nonzero_tail_and_accepts_zero_padding() {
+    let state = Rc::new(RefCell::new(State::new()));
+    state.borrow_mut().read_tail = Some((IDENTITY_CHIP, vec![0, 0, 1]));
+    let (result, pending) = run_preflight(&state);
+    assert!(pending > 0);
+    assert_eq!(result, Err(Error::RxNotIdle));
+    assert_preflight_io(&state.borrow(), &PREFLIGHT_READS[..1]);
+
+    let state = Rc::new(RefCell::new(State::new()));
+    {
+        let mut state = state.borrow_mut();
+        state.read_tail = Some((IDENTITY_CHIP, vec![0; 488]));
+        state.combo_word = PATTERN;
+    }
+    let (result, pending) = run_preflight(&state);
+    assert!(pending > 0);
+    assert_eq!(result, Ok(PATTERN));
+    assert_preflight_io(&state.borrow(), &PREFLIGHT_READS);
+}
+
+#[test]
+fn preflight_combo_transport_failure_does_not_retry_or_write() {
+    let state = Rc::new(RefCell::new(State::new()));
+    state.borrow_mut().fail_send = true;
+    let (result, pending) = run_preflight(&state);
+    assert!(pending > 0);
+    assert_eq!(result, Err(Error::Transport(())));
+    assert_preflight_io(&state.borrow(), &[]);
+
+    let state = Rc::new(RefCell::new(State::new()));
+    {
+        let mut sim = state.borrow_mut();
+        sim.drop_read_reply = Some(IDENTITY_CHIP);
+        sim.fail_receive = true;
+    }
+    let (result, pending) = run_preflight(&state);
+    assert!(pending > 0);
+    assert_eq!(result, Err(Error::Transport(())));
+    assert_preflight_io(&state.borrow(), &PREFLIGHT_READS[..1]);
+}
+
+#[test]
+fn preflight_combo_rejects_control_frame_before_read_reply() {
+    let state = Rc::new(RefCell::new(State::new()));
+    state.borrow_mut().reply_prefix = Some((0x400, message(68, &[])));
+    let (result, pending) = run_preflight(&state);
+    assert!(pending > 0);
+    assert_eq!(result, Err(Error::Frame(FrameError::UnexpectedId(68))));
+    assert_preflight_io(&state.borrow(), &PREFLIGHT_READS[..1]);
 }
 
 #[test]

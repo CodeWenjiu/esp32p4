@@ -39,6 +39,7 @@ pub enum Event {
     Button,
     Sample(Sample),
     Wifi(crate::wifi::Notice),
+    Bluetooth(crate::bluetooth::Notice),
 }
 
 pub struct Contact {
@@ -117,6 +118,9 @@ pub(super) fn dispatch<M: RawMutex>(
             let wifi = ui.global::<crate::Wifi>();
             if wifi.get_opened() {
                 wifi.invoke_action(crate::WifiAction::Back, 0, Default::default());
+            } else if ui.global::<crate::Bluetooth>().get_opened() {
+                ui.global::<crate::Bluetooth>()
+                    .invoke_action(crate::BluetoothAction::Back, 0);
             } else if ui.get_pulse_open() {
                 ui.set_playing(!ui.get_playing());
             } else if ui.get_apps_open() {
@@ -127,6 +131,7 @@ pub(super) fn dispatch<M: RawMutex>(
         }
         Event::Sample(sample) => latest = Some(sample),
         Event::Wifi(notice) => crate::wifi::update(ui, notice),
+        Event::Bluetooth(notice) => crate::bluetooth::update(ui, notice),
     });
     latest
 }

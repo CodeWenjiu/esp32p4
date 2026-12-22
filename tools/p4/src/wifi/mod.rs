@@ -16,6 +16,11 @@ use zeroize::Zeroizing;
 use crate::capture;
 
 const READY: &str = "AIC: Wi-Fi provisioning ready v1\r\n";
+const BLE_READY: &str = "BLE: ready v1";
+const BLE_BUNDLE: &str = "BLE: awaiting U02C bundle v1";
+const BLE_SCAN: &str = "BLE: scan complete";
+const BLE_INSPECTED: &str = "BLE: inspection complete";
+const BLE_CONNECTED: &str = "BLE: GATT read and disconnect complete";
 const RECEIVED: &str = "AIC: Wi-Fi profile received\r\n";
 const RESET_VERIFIED: &str = "AIC: SDIO recovery verified\r\n";
 const TIMING_VERIFIED: &str = "AIC: SDIO timing verified\r\n";
@@ -103,7 +108,7 @@ fn derive(ssid: &[u8], password: &[u8]) -> Result<Frame> {
 // EspDefmt also prints plain UART bytes. Only let complete esp-println frames
 // reach it here, so a raw boot log cannot trigger a write or echo a profile.
 #[derive(Default)]
-struct Framed<P> {
+pub(crate) struct Framed<P> {
     parser: P,
     pending: Vec<u8>,
 }
@@ -138,6 +143,13 @@ fn has_marker(text: &str, marker: &str) -> bool {
 }
 
 impl<P: InputParser> Framed<P> {
+    pub(crate) fn new(parser: P) -> Self {
+        Self {
+            parser,
+            pending: Vec::new(),
+        }
+    }
+
     fn wait_for(
         &mut self,
         serial: &mut dyn SerialPort,
@@ -169,32 +181,55 @@ impl<P: InputParser> Framed<P> {
     }
 }
 
-pub(super) struct CheckedProfile(Frame);
+pub(super) struct CheckedProfile(Frame, Option<Vec<u8>>);
+
+impl CheckedProfile {
+    pub(super) fn attach_combo(&mut self, bundle: Vec<u8>) -> Result<()> {
+        ensure!(
+            provision::BleRequest::decode_combo(&self.0).is_some()
+                && bundle.len() == wireless::aic8800::boot::combo::BUNDLE_SIZE,
+            "invalid cold BLE request or bundle length"
+        );
+        self.1 = Some(bundle);
+        Ok(())
+    }
+}
 
 pub(super) fn verify(profile: Frame, app: &[u8], actual: u128) -> Result<CheckedProfile> {
+    verify_image(app, actual)?;
+    Ok(CheckedProfile(profile, None))
+}
+
+pub(super) fn verify_image(app: &[u8], actual: u128) -> Result<()> {
     use md5::{Digest, Md5};
     ensure!(
         Md5::digest(app)[..] == actual.to_be_bytes(),
         "application differs from ELF; refusing UART request"
     );
-    Ok(CheckedProfile(profile))
+    Ok(())
 }
 
 pub(super) fn run(
     serial: &mut dyn SerialPort,
     parser: impl InputParser,
-    CheckedProfile(profile): CheckedProfile,
+    CheckedProfile(profile, bundle): CheckedProfile,
     duration: Duration,
     expect: Option<&str>,
     check: Option<Check>,
 ) -> Result<()> {
-    let mut parser = Framed {
-        parser,
-        pending: Vec::new(),
-    };
+    let mut parser = Framed::new(parser);
     let start = Instant::now();
     let remaining = || duration.saturating_sub(start.elapsed());
-    parser.wait_for(serial, remaining().min(Duration::from_secs(5)), READY)?;
+    let cold = provision::BleRequest::decode_combo(&profile);
+    ensure!(
+        cold.is_some() == bundle.is_some(),
+        "missing or unexpected U02C bundle"
+    );
+    let ble = cold
+        .map(|(request, _)| request)
+        .or_else(|| provision::BleRequest::decode(&profile));
+    let ready = if ble.is_some() { BLE_READY } else { READY };
+    parser.wait_for(serial, remaining().min(Duration::from_secs(5)), ready)?;
     serial
         .set_timeout(Duration::from_millis(250))
         .into_diagnostic()?;
@@ -202,6 +237,24 @@ pub(super) fn run(
     let timing = provision::SdioTiming::decode(&profile).is_some();
     serial.write_all(&profile[..]).into_diagnostic()?;
     drop(profile);
+    if let Some(request) = ble {
+        if let Some(bundle) = bundle {
+            parser.wait_for(serial, remaining().min(Duration::from_secs(3)), BLE_BUNDLE)?;
+            serial
+                .set_timeout(Duration::from_millis(500))
+                .into_diagnostic()?;
+            for chunk in bundle.chunks(1024) {
+                ensure!(!remaining().is_zero(), "timeout sending U02C bundle");
+                serial.write_all(chunk).into_diagnostic()?;
+            }
+        }
+        let marker = match request {
+            provision::BleRequest::Inspect => BLE_INSPECTED,
+            provision::BleRequest::Scan => BLE_SCAN,
+            provision::BleRequest::Connect { .. } => BLE_CONNECTED,
+        };
+        return parser.wait_for(serial, remaining(), marker);
+    }
     if reset {
         return parser.wait_for(serial, remaining(), RESET_VERIFIED);
     }
@@ -381,6 +434,161 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("timed out"));
         assert_eq!(peer.bytes_to_read().unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_ble_waits_for_a_second_framed_request_before_sending_bundle() {
+        use wireless::aic8800::boot::combo::BUNDLE_SIZE;
+        let request = provision::BleRequest::Scan;
+        let frame = request.encode_combo(0x8000_0000).unwrap();
+        let mut profile = checked(frame.clone());
+        assert!(profile.attach_combo(vec![0; BUNDLE_SIZE - 1]).is_err());
+        let bundle: Vec<_> = (0..BUNDLE_SIZE).map(|i| i as u8).collect();
+        assert!(
+            checked(request.encode().unwrap())
+                .attach_combo(bundle.clone())
+                .is_err()
+        );
+        profile.attach_combo(bundle.clone()).unwrap();
+        let (mut client, mut peer) = serialport::TTYPort::pair().unwrap();
+        peer.set_timeout(Duration::from_secs(2)).unwrap();
+        let responder = std::thread::spawn(move || {
+            peer.write_all(&framed(BLE_READY)).unwrap();
+            let mut got = [0; provision::SIZE];
+            peer.read_exact(&mut got).unwrap();
+            assert_eq!(got, *frame);
+            peer.write_all(BLE_BUNDLE.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(peer.bytes_to_read().unwrap(), 0);
+            peer.write_all(&framed(BLE_BUNDLE)).unwrap();
+            let mut received = vec![0; BUNDLE_SIZE];
+            peer.read_exact(&mut received).unwrap();
+            assert_eq!(received, bundle);
+            peer.write_all(&framed("[ERROR] BLE: invalid U02C bundle; radio untouched"))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(peer.bytes_to_read().unwrap(), 0);
+        });
+        let error = run(
+            &mut client,
+            Passthrough,
+            profile,
+            Duration::from_secs(3),
+            None,
+            None,
+        )
+        .unwrap_err();
+        responder.join().unwrap();
+        assert!(error.to_string().contains("invalid U02C bundle"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ble_requires_its_own_ready_and_completion_markers() {
+        for request in [
+            provision::BleRequest::Scan,
+            provision::BleRequest::Connect {
+                random: true,
+                address: [0xc1, 1, 2, 3, 4, 5],
+            },
+        ] {
+            let (mut client, mut peer) = serialport::TTYPort::pair().unwrap();
+            let frame = request.encode().unwrap();
+            peer.write_all(&framed(READY)).unwrap();
+            peer.write_all(BLE_READY.as_bytes()).unwrap();
+            peer.set_timeout(Duration::from_secs(1)).unwrap();
+            let responder = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                assert_eq!(peer.bytes_to_read().unwrap(), 0);
+                peer.write_all(&framed(BLE_READY)).unwrap();
+                let mut got = [0; provision::SIZE];
+                peer.read_exact(&mut got).unwrap();
+                assert_eq!(got, *request.encode().unwrap());
+                let done = if request == provision::BleRequest::Scan {
+                    BLE_SCAN
+                } else {
+                    BLE_CONNECTED
+                };
+                peer.write_all(&framed(done)).unwrap();
+                peer
+            });
+            run(
+                &mut client,
+                Passthrough,
+                checked(frame),
+                Duration::from_secs(2),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(responder.join().unwrap().bytes_to_read().unwrap(), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ble_inspect_requires_its_own_ready_and_exact_completion_marker() {
+        let request = provision::BleRequest::Inspect;
+        let frame = request.encode().unwrap();
+        for wrong in [
+            BLE_SCAN,
+            "BLE: inspection",
+            "BLE: inspection complete extra",
+            "inspection complete",
+        ] {
+            let (mut client, mut peer) = serialport::TTYPort::pair().unwrap();
+            peer.write_all(&framed(READY)).unwrap();
+            peer.write_all(&framed(BLE_READY)).unwrap();
+            peer.set_timeout(Duration::from_secs(1)).unwrap();
+            let expected = frame.clone();
+            let responder = std::thread::spawn(move || {
+                let mut got = [0; provision::SIZE];
+                peer.read_exact(&mut got).unwrap();
+                assert_eq!(got, *expected);
+                peer.write_all(&framed(wrong)).unwrap();
+                std::thread::sleep(Duration::from_millis(120));
+                peer
+            });
+            let error = run(
+                &mut client,
+                Passthrough,
+                checked(frame.clone()),
+                Duration::from_millis(80),
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("timed out waiting for BLE: inspection complete"),
+                "{wrong}: {error}"
+            );
+            responder.join().unwrap();
+        }
+        let (mut client, mut peer) = serialport::TTYPort::pair().unwrap();
+        peer.write_all(&framed(BLE_READY)).unwrap();
+        peer.set_timeout(Duration::from_secs(1)).unwrap();
+        let expected = frame.clone();
+        let responder = std::thread::spawn(move || {
+            let mut got = [0; provision::SIZE];
+            peer.read_exact(&mut got).unwrap();
+            assert_eq!(got, *expected);
+            peer.write_all(&framed(&format!("{BLE_INSPECTED}\r\n")))
+                .unwrap();
+            peer
+        });
+        run(
+            &mut client,
+            Passthrough,
+            checked(frame),
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(responder.join().unwrap().bytes_to_read().unwrap(), 0);
     }
 
     #[cfg(unix)]

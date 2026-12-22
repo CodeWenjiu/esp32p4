@@ -2,8 +2,9 @@
 
 use wireless::{
     aic8800::{
-        D40LN, Error, Info, Status, finish_interrupted_transfer, init, poll_rx_status,
-        read_data_credits, read_status, reset_function, reset_sdio, resume_selected,
+        D40LN, Error, Info, Status, finish_interrupted_transfer, init, inspect_selected_rom,
+        poll_rx_status, read_data_credits, read_status, reset_function, reset_sdio,
+        resume_selected,
     },
     sdio::{
         Card, CardId,
@@ -34,6 +35,7 @@ struct Sim {
     cmd5_fails_after_reset: bool,
     cis_after_reset: Option<Vec<u8>>,
     reset_done: bool,
+    status: Status,
 }
 
 impl Sim {
@@ -52,6 +54,11 @@ impl Sim {
             cmd5_fails_after_reset: false,
             cis_after_reset: None,
             reset_done: false,
+            status: Status {
+                pending: 0,
+                q1: 0,
+                misc: 0,
+            },
         }
     }
 
@@ -64,8 +71,13 @@ impl Sim {
             Cmd7 => return Ok(0x700),
             Cmd52 => {}
         }
+        let function = (arg >> 28) & 7;
         let (write, addr, value) = (arg >> 31 != 0, (arg >> 9) & 0x1ffff, arg as u8);
-        assert_eq!(((arg >> 28) & 7, (arg >> 26) & 3), (0, 0));
+        assert!(function <= 1);
+        assert_eq!((arg >> 26) & 3, 0);
+        if write {
+            assert_eq!(function, 0);
+        }
         if !write {
             self.reads.push(addr);
         }
@@ -92,16 +104,25 @@ impl Sim {
             }
             return Ok(0x1000);
         }
-        let byte = match addr {
-            9..=11 => (CIS_PTR >> ((addr - 9) * 8)) as u8,
-            0x03 if self.not_ready == 0 => 2,
-            0x03 => {
-                self.not_ready -= 1;
-                0
+        let byte = if function == 1 {
+            match addr {
+                0x01 => self.status.pending,
+                0x03 => self.status.q1,
+                0x04 => self.status.misc,
+                _ => panic!("unexpected F1 read {addr:#x}"),
             }
-            0x111 if self.corrupt_high_byte => self.regs[0x111] ^ 1,
-            CIS_PTR.. => *self.cis.get((addr - CIS_PTR) as usize).unwrap_or(&0),
-            _ => self.regs[addr as usize],
+        } else {
+            match addr {
+                9..=11 => (CIS_PTR >> ((addr - 9) * 8)) as u8,
+                0x03 if self.not_ready == 0 => 2,
+                0x03 => {
+                    self.not_ready -= 1;
+                    0
+                }
+                0x111 if self.corrupt_high_byte => self.regs[0x111] ^ 1,
+                CIS_PTR.. => *self.cis.get((addr - CIS_PTR) as usize).unwrap_or(&0),
+                _ => self.regs[addr as usize],
+            }
         };
         Ok(0x1000 | u32::from(byte))
     }
@@ -118,7 +139,17 @@ fn active_sim() -> Sim {
     let mut sim = Sim::new();
     sim.regs[0x02] = 0x03;
     sim.regs[0x111] = 2;
+    sim.status.pending = 0x10;
     sim
+}
+
+fn inspect(sim: &mut Sim) -> (Result<Info, Error<()>>, usize) {
+    let mut command = async |cmd: Command, arg: u32| -> Result<u32, ()> {
+        yield_once().await;
+        assert_eq!(cmd, Cmd52);
+        sim.handle(cmd, arg)
+    };
+    drive_until_ready(inspect_selected_rom(&mut command))
 }
 
 fn resume(sim: &mut Sim) -> Result<Info, Error<()>> {
@@ -405,6 +436,27 @@ fn identity_requires_idle_f1() {
 }
 
 #[test]
+fn rom_reply_allows_pending_irq_only_with_a_single_block() {
+    for pending in [0x10, 0x11] {
+        for misc in 0..=u8::MAX {
+            let status = Status {
+                pending,
+                q1: 0,
+                misc,
+            };
+            assert_eq!(status.is_identity_reply(), matches!(misc, 1 | 0x71 | 0x79));
+            assert_eq!(status.is_idle_for_identity(), pending == 0x10 && misc == 0);
+            assert!(!Status { q1: 1, ..status }.is_identity_reply());
+            let asleep = Status {
+                pending: pending & 1,
+                ..status
+            };
+            assert!(!asleep.is_identity_reply());
+        }
+    }
+}
+
+#[test]
 fn finish_interrupted_transfer_only_aborts_trn_transfer() {
     assert_eq!(finish(&[0x1006]), (Ok(()), vec![(Cmd52, 0x0600)], vec![]));
     assert_eq!(
@@ -467,6 +519,92 @@ fn finish_interrupted_transfer_propagates_r5_errors() {
             )
         );
     }
+}
+
+#[test]
+fn inspect_selected_rom_accepts_selected_idle_rom_without_writes() {
+    let mut sim = active_sim();
+    let (result, pending) = inspect(&mut sim);
+    assert_eq!(
+        result,
+        Ok(Info {
+            enumeration: None,
+            block_size: 0x0200,
+        })
+    );
+    assert!(pending > 0);
+    assert!(sim.writes.is_empty());
+}
+
+#[test]
+fn inspect_selected_rom_rejects_trn_without_abort_or_writes() {
+    let mut sim = active_sim();
+    let mut command = async |cmd: Command, arg: u32| -> Result<u32, ()> {
+        yield_once().await;
+        assert_eq!(cmd, Cmd52);
+        if arg == 0x03 << 9 {
+            return Ok(0x2002);
+        }
+        sim.handle(cmd, arg)
+    };
+    let (result, pending) = drive_until_ready(inspect_selected_rom(&mut command));
+    assert_eq!(result, Err(Error::TransferStillActive(0x2002)));
+    assert!(pending > 0);
+    assert!(sim.writes.is_empty());
+}
+
+#[test]
+fn inspect_selected_rom_rejects_nonzero_q1() {
+    let mut sim = active_sim();
+    sim.status.q1 = 1;
+    let (result, pending) = inspect(&mut sim);
+    assert_eq!(
+        result,
+        Err(Error::RomNotIdle(Status {
+            pending: 0x10,
+            q1: 1,
+            misc: 0,
+        }))
+    );
+    assert!(pending > 0);
+    assert!(sim.writes.is_empty());
+}
+
+#[test]
+fn inspect_selected_rom_rejects_residual_board_status() {
+    let mut sim = active_sim();
+    sim.status = Status {
+        pending: 0x11,
+        q1: 0,
+        misc: 1,
+    };
+    let (result, pending) = inspect(&mut sim);
+    assert_eq!(
+        result,
+        Err(Error::RomNotIdle(Status {
+            pending: 0x11,
+            q1: 0,
+            misc: 1,
+        }))
+    );
+    assert!(pending > 0);
+    assert!(sim.writes.is_empty());
+}
+
+#[test]
+fn inspect_selected_rom_rejects_wrong_identity_without_writes() {
+    let mut sim = active_sim();
+    sim.cis[4] = 0x86;
+    let (result, pending) = inspect(&mut sim);
+    assert_eq!(
+        result,
+        Err(Error::ResumeIdentity(Some(CardId {
+            manufacturer: 0xc8a1,
+            product: 0x9086,
+        })))
+    );
+    assert!(pending > 0);
+    assert!(sim.writes.is_empty());
 }
 
 #[test]

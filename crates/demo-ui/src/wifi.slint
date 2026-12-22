@@ -2,14 +2,14 @@ import { Night } from "theme.slint";
 
 export struct WifiRow { name: string, detail: string, signal: int, secure: bool, supported: bool }
 export enum WifiAction { open, back, scan, choose, key, erase, join, disconnect, forget }
-export enum WifiPhase { idle, scanning, empty, ready, joining, dhcp, online, leaving, offline, rejected, lost, timeout, failed }
+export enum WifiPhase { idle, scanning, empty, ready, joining, dhcp, online, leaving, offline, rejected, lost, timeout, failed, diagnostic }
 export global Wifi {
     in-out property <bool> enabled;
     in-out property <bool> opened;
     in-out property <WifiPhase> phase;
     out property <bool> busy: phase == WifiPhase.scanning || phase == WifiPhase.joining || phase == WifiPhase.leaving;
     out property <bool> linked: phase == WifiPhase.dhcp || phase == WifiPhase.online || phase == WifiPhase.leaving;
-    out property <bool> failed: phase == WifiPhase.failed;
+    out property <bool> failed: phase == WifiPhase.failed || phase == WifiPhase.diagnostic;
     out property <string> status: phase == WifiPhase.scanning ? "正在搜索…"
         : phase == WifiPhase.empty ? "未找到网络"
         : phase == WifiPhase.ready ? "选择网络"
@@ -21,6 +21,7 @@ export global Wifi {
         : phase == WifiPhase.rejected ? "连接失败，检查密码或信号"
         : phase == WifiPhase.lost ? "连接已中断"
         : phase == WifiPhase.timeout ? "获取地址超时"
+        : phase == WifiPhase.diagnostic ? "只读诊断中，重启可用 Wi-Fi"
         : phase == WifiPhase.failed ? "无线异常，请断电重启" : "未连接";
     public pure function description(ap: WifiRow) -> string {
         return (!ap.supported ? "不支持" : ap.secure ? "WPA2" : "开放") + "  /  " + ap.detail;
@@ -104,7 +105,7 @@ component Networks inherits Rectangle {
     }
 }
 
-component Button inherits Rectangle {
+export component Button inherits Rectangle {
     in property <string> label;
     in property <color> ink: Night.text;
     in property <color> fill: Night.control;
