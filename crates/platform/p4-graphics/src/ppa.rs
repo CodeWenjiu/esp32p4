@@ -1,6 +1,6 @@
 //! P4 BLEND engine and DMA2D window copies. See Espressif esp_driver_ppa/src/ppa_{fill,blend}.c,
 //! esp_driver_dma/src/async_color_convert_dma2d.c and esp_hal_dma/dma2d_hal.c.
-use super::{Frame, Panel};
+
 use crate::{
     Accelerator, Mask,
     layout::{self, Layout, Tile},
@@ -51,6 +51,29 @@ fn dma_fence() {
     unsafe { core::arch::asm!("fence iorw, iorw", options(nostack)) };
 }
 
+/// Two idle RGB565 buffers for the destructive startup probes.
+pub struct Probe<'a> {
+    pub layout: Layout,
+    pub buffers: [&'a mut [u16]; 2],
+}
+
+/// Exclusive destination moved into an asynchronous DMA2D transfer.
+///
+/// # Safety
+/// The returned region must stay at a stable address and remain exclusively
+/// owned until the transfer returns or drains on cancellation. Leaking the
+/// owner must not permit another user or peripheral to reclaim the region.
+pub unsafe trait Destination: 'static {
+    fn pixels(&mut self) -> &mut [u16];
+}
+
+// SAFETY: the static exclusive borrow is consumed with the transfer.
+unsafe impl Destination for &'static mut [u16] {
+    fn pixels(&mut self) -> &mut [u16] {
+        self
+    }
+}
+
 pub struct Graphics {
     pub ppa: PPA<'static>,
     pub background: DMA2D_TX_CH0<'static>,
@@ -82,12 +105,19 @@ impl<'a> Ppa<'a> {
 
     /// Probe before drawing; reserves and clears the first six rows of both
     /// idle frames. Failure of either optional probe leaves FILL available.
-    pub fn new(
+    pub fn new<'b>(
         parts: Graphics,
-        panel: &mut Panel,
+        probe: impl Into<Probe<'b>>,
         scratch: &'a mut [u8],
     ) -> Result<Self, PpaError> {
-        let layout = panel.layout;
+        let Probe {
+            layout,
+            buffers: [source, pixels],
+        } = probe.into();
+        let len = layout.frame_bytes() / 2;
+        if pixels.len() != len || source.len() != len {
+            return Err(PpaError::Bounds);
+        }
         if esp_hal::efuse::flash_encryption()
             || layout.width < 76
             || layout.height < 6
@@ -106,7 +136,7 @@ impl<'a> Ppa<'a> {
             copy_error: None,
         };
         ppa.engine.stop(&[])?;
-        let [source, pixels] = panel.frames_mut();
+
         let n = layout.width * 6;
         pixels[..n].fill(0x1234);
         let result = ppa.fill(pixels, 12..76, 1..5, 0xe359);
@@ -141,43 +171,43 @@ impl<'a> Ppa<'a> {
 
     /// Move all three owners into the future: forgetting it can leak the
     /// resources but cannot make a DMA range or either channel reusable.
-    pub async fn copy_to_frame(
+    pub async fn copy_to_frame<D: Destination>(
         self,
-        frame: Frame,
+        frame: D,
         source: &'static mut [u16],
         x: Range<usize>,
         y: Range<usize>,
         timer: &mut impl DelayNs,
-    ) -> (Self, Frame, &'static mut [u16], Result<(), PpaError>) {
+    ) -> (Self, D, &'static mut [u16], Result<(), PpaError>) {
         self.copy_rows_to_frame(frame, source, x, y.start, y, timer)
             .await
     }
 
-    /// Copy a vertical slice of a same-stride image, possibly taller than the panel.
-    pub async fn copy_rows_to_frame(
+    /// Copy a vertical slice of a same-stride image, possibly taller than the destination.
+    pub async fn copy_rows_to_frame<D: Destination>(
         self,
-        frame: Frame,
+        frame: D,
         source: &'static mut [u16],
         x: Range<usize>,
         source_top: usize,
         y: Range<usize>,
         timer: &mut impl DelayNs,
-    ) -> (Self, Frame, &'static mut [u16], Result<(), PpaError>) {
+    ) -> (Self, D, &'static mut [u16], Result<(), PpaError>) {
         self.copy_rect_to_frame(frame, source, (x.start, source_top), x, y, timer)
             .await
     }
 
     /// Copy a same-stride rectangle from a distinct source origin. Both
     /// horizontal origins and the width must be aligned to pixel pairs.
-    pub async fn copy_rect_to_frame(
+    pub async fn copy_rect_to_frame<D: Destination>(
         mut self,
-        mut frame: Frame,
+        mut frame: D,
         source: &'static mut [u16],
         origin: (usize, usize),
         x: Range<usize>,
         y: Range<usize>,
         timer: &mut impl DelayNs,
-    ) -> (Self, Frame, &'static mut [u16], Result<(), PpaError>) {
+    ) -> (Self, D, &'static mut [u16], Result<(), PpaError>) {
         let result = self
             .copy_window(frame.pixels(), source, x, origin, y, timer)
             .await;
@@ -436,17 +466,9 @@ impl<'a> CopyWindow<'a> {
         y: &Range<usize>,
     ) -> Result<Self, PpaError> {
         let stride = layout.width;
-        let input_layout = Layout::new(stride, source.len() / stride).ok_or(PpaError::Bounds)?;
-        let source_x = source_left..source_left.checked_add(x.len()).ok_or(PpaError::Bounds)?;
-        let source_y = source_top..source_top.checked_add(y.len()).ok_or(PpaError::Bounds)?;
-        if !input_layout.contains(source.len(), &source_x, &source_y)
-            || !layout.contains(frame.len(), x, y)
-            || (source_left | x.start | x.end) & 1 != 0
-        {
-            return Err(PpaError::Bounds);
-        }
-        let rows = layout.band(y);
-        let input_rows = input_layout.band(&source_y);
+        let [rows, input_rows] = layout
+            .copy_bands(frame.len(), source.len(), x, (source_left, source_top), y)
+            .ok_or(PpaError::Bounds)?;
         let pixels = rows.start * stride..rows.end * stride;
         let src = DmaAlignedRef::new(&source[input_rows.start * stride..input_rows.end * stride])
             .map_err(|_| PpaError::Unsupported)?;

@@ -1,10 +1,8 @@
 //! HAL timers and debugger-aware sleep for ESP32-P4 v3.x.
 mod alarm;
-mod metrics;
 
 pub use alarm::start_time;
-pub use metrics::{TaskTime, stack_usage};
-pub use p4_runtime::{Step, idle_micros};
+pub use p4_runtime::{Step, TaskTime, idle_micros, stack_usage};
 
 use embassy_executor::Spawner;
 use esp_hal::{
@@ -17,6 +15,12 @@ use esp_hal::{
 };
 
 use board_core::p4::RuntimeParts;
+
+// SAFETY: the v3 platform runs only the boot executor; no remote IPI needed.
+#[unsafe(export_name = "__pender")]
+fn pend(context: *mut ()) {
+    p4_runtime::pend(context);
+}
 
 pub type OneShot = OneShotTimer<'static, Async>;
 
@@ -75,7 +79,8 @@ pub fn run_with_hook(
         timer1: group.timer1,
         timg1: parts.timg1,
     };
-    p4_runtime::run(
+    p4_runtime::run_on(
+        p4_runtime::Hart::Boot,
         |spawner| init(spawner, timers),
         || {},
         esp_hal::interrupt::wait_for_interrupt,

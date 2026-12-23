@@ -8,6 +8,9 @@ publish.workspace = true
 bench = false
 doctest = false
 
+[dependencies]
+p4-runtime.workspace = true
+
 [target.'cfg(target_os = "none")'.dependencies]
 board-core.workspace = true
 defmt.workspace = true

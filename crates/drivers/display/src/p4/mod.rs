@@ -1,14 +1,11 @@
 //! ESP32-P4 MIPI DSI scanout and independent DMA2D raster operations.
 mod backlight;
-mod ppa;
 
 pub use backlight::Backlight;
 
-use crate::{
-    Profile,
-    layout::{ALIGN, Layout},
-};
-pub use ppa::{Graphics, Ppa, PpaError};
+use crate::Profile;
+use p4_graphics::{ALIGN, Layout, Probe};
+pub use p4_graphics::{Graphics, Ppa, PpaError};
 
 use embassy_futures::select::{Either, select};
 use embedded_hal_async::delay::DelayNs;
@@ -91,6 +88,15 @@ pub struct Pins {
     pub enable: Option<Output<'static>>,
 }
 
+impl<'a> From<&'a mut Panel> for Probe<'a> {
+    fn from(panel: &'a mut Panel) -> Self {
+        Self {
+            layout: panel.layout,
+            buffers: panel.frames_mut(),
+        }
+    }
+}
+
 impl Panel {
     /// Request a single 128-byte aligned pair of RGB565 frames before starting DMA.
     pub fn new(
@@ -128,7 +134,7 @@ impl Panel {
     }
 
     pub fn size(&self) -> (usize, usize) {
-        (self.layout.width, self.layout.height)
+        (self.layout.width(), self.layout.height())
     }
 
     /// Destructive test of the reserved frames only, including the boundary between them.
@@ -298,6 +304,14 @@ impl Display {
 }
 
 pub struct Frame(Display);
+
+// SAFETY: Frame owns the display after its flip barrier. Forgetting it
+// also prevents further VDMA flips and reacquisition of the back buffer.
+unsafe impl p4_graphics::Destination for Frame {
+    fn pixels(&mut self) -> &mut [u16] {
+        self.pixels()
+    }
+}
 
 impl Frame {
     pub fn pixels(&mut self) -> &mut [u16] {

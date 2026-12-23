@@ -31,10 +31,7 @@ struct OverAligned {
 fn make_psram<const N: usize>(offset: usize, withheld: usize) -> Psram {
     let region = Box::leak(Box::new(Region([MaybeUninit::new(0xa5); N])));
     let free: &'static mut [MaybeUninit<u8>] = &mut region.0[offset..];
-    Psram {
-        capacity: free.len() + withheld,
-        free,
-    }
+    Psram::from_region(free.len() + withheld, free)
 }
 
 fn padding(free: &[MaybeUninit<u8>]) -> usize {

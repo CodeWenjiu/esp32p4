@@ -5,7 +5,7 @@ const APB_LIMIT: Speed = Speed(10);
 const MEM_LIMIT: Speed = Speed(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CpuDivider {
+pub struct CpuDivider {
     /// ROOT_CLK_CTRL0 and CPU_CLK_STATUS0 both encode the integer part minus one.
     pub div_num: u8,
     pub numerator: u8,
@@ -29,7 +29,7 @@ impl CpuDivider {
     }
 }
 
-pub(super) enum Change {
+pub enum Change {
     Cpu(Speed),
     Mem(u8),
     Apb(u8),
@@ -37,7 +37,7 @@ pub(super) enum Change {
 
 /// Change bus divisors only at their integer CPU boundaries. In particular,
 /// MEM /2 must neither precede a rise to 200 MHz nor outlast a fall below it.
-pub(super) fn transition(from: Speed, to: Speed, mut latch: impl FnMut(Change)) {
+pub fn transition(from: Speed, to: Speed, mut latch: impl FnMut(Change)) {
     let mut current = from;
     let mut cross = |limit: Speed, bus: fn(u8) -> Change| {
         if (from > limit) != (to > limit) {

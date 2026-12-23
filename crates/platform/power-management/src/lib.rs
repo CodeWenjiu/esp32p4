@@ -3,10 +3,7 @@
 #![no_std]
 
 mod manager;
-#[cfg(target_os = "none")]
-pub mod p4;
-#[cfg(any(target_os = "none", test))]
-mod plan;
+pub mod plan;
 
 pub use manager::{BusLock, CpuRequest, Driver, PowerManager, PowerPolicy};
 
@@ -73,6 +70,7 @@ fn busy_percent(elapsed_us: u64, idle_us: u32) -> u8 {
     ((busy * 100 + elapsed_us / 2) / elapsed_us.max(1)) as u8
 }
 
+/// Load policy independent of the clock source and supported operating points.
 struct Governor {
     speed: Speed,
     fast: Activity,
@@ -80,15 +78,32 @@ struct Governor {
 }
 
 impl Governor {
+    #[cfg(test)]
     fn new(now: Activity) -> Self {
+        Self::at(now, Speed::BOOT)
+    }
+
+    fn at(now: Activity, speed: Speed) -> Self {
         Self {
-            speed: Speed::BOOT,
+            speed,
             fast: now,
             sustained: now,
         }
     }
 
+    #[cfg(test)]
     fn update(&mut self, now: Activity, floor: Speed) -> Option<Speed> {
+        self.update_for(now, floor, core::convert::identity)
+    }
+
+    /// `select` maps a request to an available rate. The next load estimate
+    /// must start at the actual operating point, not the intermediate request.
+    fn update_for(
+        &mut self,
+        now: Activity,
+        floor: Speed,
+        select: impl FnOnce(Speed) -> Speed,
+    ) -> Option<Speed> {
         let target = if floor == Speed::MAX || self.speed < floor {
             floor
         } else if let Some(load) = self.fast.load(now, 100_000)
@@ -103,6 +118,7 @@ impl Governor {
             }
             self.speed.for_load(load).max(floor)
         };
+        let target = select(target);
         // Never mix samples taken at different speeds or during a forced peak.
         self.fast = now;
         self.sustained = now;

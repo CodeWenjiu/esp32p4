@@ -153,6 +153,90 @@ fn thresholds_and_ratios() {
 }
 
 #[test]
+fn discrete_driver_applies_real_rates_and_reports_unavailable_floors() {
+    struct Early<'a>(&'a Fixture);
+    impl Driver for Early<'_> {
+        fn initial_speed(&self) -> Speed {
+            speed(90)
+        }
+        fn select(request: Speed) -> Speed {
+            [speed(90), speed(180)]
+                .into_iter()
+                .find(|&s| s >= request)
+                .unwrap_or(speed(360))
+        }
+        fn activity(&self) -> Activity {
+            self.0.activity()
+        }
+        fn apply(&mut self, target: Speed) {
+            self.0.apply(target);
+        }
+    }
+    let fake = Fixture::new();
+    let power = PowerManager::new(Early(&fake));
+    assert_eq!(power.speed(), speed(90));
+    for expected in [180, 360, 360] {
+        fake.advance(100, 85);
+        power.service();
+        assert_eq!(power.speed(), speed(expected));
+    }
+    let peak = power.request_min_cpu(Speed::MAX);
+    assert!(!peak.is_satisfied());
+    assert_eq!(fake.applies.get(), 2);
+    drop(peak);
+    fake.advance(750, 0);
+    power.service();
+    assert_eq!(power.speed(), speed(90));
+    let fixed = PowerManager::with_policy(Early(&fake), PowerPolicy::Fixed(speed(120)));
+    assert_eq!(fixed.speed(), speed(180));
+    assert_eq!(fake.applied.get(), speed(180));
+}
+
+#[test]
+fn update_for_uses_selected_rate_as_next_baseline() {
+    let mut governor = Governor::at(activity(0, 0), speed(90));
+    // 90 * 80 / 60 = 120 MHz requested, rounded up to a discrete point.
+    let selected = governor.update_for(activity(100_000, 20_000), Speed::MIN, |request| {
+        assert_eq!(request, speed(120));
+        [speed(90), speed(180), speed(360)]
+            .into_iter()
+            .find(|&rate| rate >= request)
+            .unwrap()
+    });
+    assert_eq!(selected, Some(speed(180)));
+    // The next estimate starts from the applied 180 MHz, not requested 120 MHz.
+    assert_eq!(
+        governor.update_for(
+            activity(200_000, 20_000),
+            Speed::MIN,
+            core::convert::identity,
+        ),
+        Some(speed(300))
+    );
+}
+
+#[test]
+fn update_for_floor_forced_peak_and_downshift() {
+    let mut governor = Governor::at(activity(0, 0), speed(180));
+    assert_eq!(
+        governor.update_for(activity(1_000, 1_000), speed(250), core::convert::identity,),
+        Some(speed(250))
+    );
+    assert_eq!(
+        governor.update_for(activity(2_000, 2_000), Speed::MAX, |speed| speed),
+        Some(Speed::MAX)
+    );
+    assert_eq!(
+        governor.update_for(
+            activity(752_000, 752_000),
+            Speed::BOOT,
+            core::convert::identity,
+        ),
+        Some(Speed::BOOT)
+    );
+}
+
+#[test]
 fn holding_peak_resets_windows() {
     let mut governor = Governor::new(activity(0, 0));
     let (mut now, mut idle) = (0, 0);

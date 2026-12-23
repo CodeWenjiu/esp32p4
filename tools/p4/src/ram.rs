@@ -7,9 +7,10 @@ use crate::devices;
 mod monitor;
 pub(crate) use monitor::app_receipts;
 
-// mini.x reserves the last 4 KiB of this 16 KiB SRAM window for the stack.
+// mini.x reserves two 4 KiB stacks at the top of 0x4ff1_0000..0x4ff2_0000,
+// below the ROM's download buffers at 0x4ff2_96b8.
 pub(super) const BASE: u32 = 0x4ff1_0000;
-pub(super) const MAX_PAYLOAD: u32 = 12 * 1024;
+pub(super) const MAX_PAYLOAD: u32 = 56 * 1024;
 
 pub(super) fn download(
     ram: &[u8],

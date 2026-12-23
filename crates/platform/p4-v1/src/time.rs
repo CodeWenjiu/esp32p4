@@ -9,14 +9,12 @@ struct Clock(Mutex<RefCell<Queue>>);
 embassy_time_driver::time_driver_impl!(static CLOCK: Clock = Clock(Mutex::new(RefCell::new(Queue::new()))));
 
 fn timer() -> &'static RegisterBlock {
-    // SAFETY: only the foreground accesses the counter and comparator. The
-    // assembly handler masks and acknowledges TARGET0 but never latches time.
+    // SAFETY: hart 0 owns the comparator. Both harts serialize UNIT0 latches
+    // with the cross-hart critical section. No ISR touches the latch.
     unsafe { &*SYSTIMER::PTR }
 }
 
-pub fn init() {
-    // SAFETY: only called at startup, before unmasking the CLIC.
-    let clocks = unsafe { HP_SYS_CLKRST::steal() };
+pub fn init(_timer: SYSTIMER, clocks: &HP_SYS_CLKRST) {
     clocks
         .soc_clk_ctrl2()
         .modify(|_, w| w.systimer_apb_clk_en().set_bit());
@@ -53,6 +51,17 @@ pub fn init() {
 }
 
 pub fn micros() -> u64 {
+    critical_section::with(|_| {
+        // RISC-V lock atomics order memory, not necessarily the I/O domain.
+        // SAFETY: finish the previous latch before another hart may reuse it.
+        unsafe { core::arch::asm!("fence iorw, iorw", options(nostack)) };
+        let now = read_latch();
+        unsafe { core::arch::asm!("fence iorw, iorw", options(nostack)) };
+        now
+    })
+}
+
+fn read_latch() -> u64 {
     let t = timer();
     t.unit0_op().write(|w| w.update().set_bit());
     while !t.unit0_op().read().value_valid().bit() {}
@@ -63,28 +72,42 @@ pub fn micros() -> u64 {
     ((u64::from(hi) << 32) | u64::from(lo)) >> 4
 }
 
+/// Bounded startup polling, independent of DFS and ROM delay calibration.
+pub fn wait_until(mut ready: impl FnMut() -> bool) -> Option<()> {
+    let start = micros();
+    while !ready() {
+        if micros() - start >= 1_000 {
+            return None;
+        }
+    }
+    Some(())
+}
+
 impl Driver for Clock {
     fn now(&self) -> u64 {
         micros()
     }
 
     fn schedule_wake(&self, at: u64, waker: &Waker) {
-        // All tasks run on the foreground executor. Recompute the earliest
-        // deadline at the next idle boundary, not once per insertion.
-        critical_section::with(|cs| {
-            self.0.borrow_ref_mut(cs).schedule_wake(at, waker);
-        });
+        let changed =
+            critical_section::with(|cs| self.0.borrow_ref_mut(cs).schedule_wake(at, waker));
+        // Hart 0 may already be asleep with a later deadline, or none at all.
+        if changed && crate::current_hart() == p4_runtime::Hart::Worker {
+            crate::interrupt::notify(p4_runtime::Hart::Boot);
+        }
     }
 }
 
-/// Called with MIE masked. Expiration wakes tasks via __pender, never in the ISR.
+/// Called on hart 0 with MIE masked. Expiration wakes tasks via __pender.
 pub fn prepare_sleep() {
     let t = timer();
     t.int_ena().reset();
     t.conf().modify(|_, w| w.target0_work_en().clear_bit());
     t.int_clr().write(|w| w.target(0).clear_bit_by_one());
     loop {
-        let at = critical_section::with(|cs| CLOCK.0.borrow_ref_mut(cs).next_expiration(micros()));
+        let now = micros();
+        let at = critical_section::with(|cs| CLOCK.0.borrow_ref_mut(cs).next_expiration(now))
+            .min(crate::dma::next_deadline(now));
         if at == u64::MAX {
             return;
         }

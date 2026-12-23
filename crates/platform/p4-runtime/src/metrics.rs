@@ -3,7 +3,7 @@ use core::{
     pin::pin,
     sync::atomic::{AtomicU32, Ordering},
 };
-use esp_hal::time::Instant;
+use embassy_time::Instant;
 
 /// Wall time spent inside a task's polls, including preempting interrupts.
 /// Never wrap both a parent and its children in the same counter.

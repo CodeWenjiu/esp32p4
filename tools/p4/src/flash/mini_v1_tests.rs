@@ -265,11 +265,11 @@ fn rejects_wrong_text_data_and_bss_section_flags() {
 
 #[test]
 fn rejects_oversized_bss_and_truncated_elf() {
-    let bss = 12 * 1024 + 1;
+    let bss = MAX_PAYLOAD + 1;
     let mut elf = build();
     word(&mut elf, SH + 5 * 40 + 20, bss);
     word(&mut elf, PH + 3 * 32 + 20, 4 + bss);
-    assert!(image(&elf).is_err(), "accepted BSS beyond 12 KiB");
+    assert!(image(&elf).is_err(), "accepted BSS beyond MAX_PAYLOAD");
     let elf = build();
     for cut in [0, PH, SH, STRINGS - 1, APP_DESC, DATA, elf.len() - 1] {
         assert!(

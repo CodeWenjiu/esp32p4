@@ -1607,10 +1607,9 @@ dependencies = [
  "bytemuck",
  "critical-section",
  "embassy-futures",
- "embassy-sync 0.9.0",
  "embedded-hal-async",
  "esp-hal",
- "ram-hot",
+ "p4-graphics",
 ]
 
 [[package]]
@@ -2510,6 +2509,7 @@ dependencies = [
  "embassy-executor",
  "esp-bootloader-esp-idf",
  "esp-hal",
+ "p4-runtime",
  "p4-system",
 ]
 
@@ -2545,7 +2545,6 @@ dependencies = [
  "p4-system",
  "p4-wifi",
  "pbkdf2",
- "power-management",
  "settings",
  "sha1",
  "slint-backend",
@@ -2559,19 +2558,18 @@ dependencies = [
 name = "firmware-spotpear-mini"
 version = "0.1.0"
 dependencies = [
+ "atomic-waker",
  "board",
- "critical-section",
  "defmt 1.2.0",
  "embassy-executor",
  "embassy-time",
- "embassy-time-driver",
- "embassy-time-queue-utils",
  "esp-hal",
- "esp32p4",
  "firmware-common",
  "p4-runtime",
  "p4-system",
- "riscv",
+ "p4-v1",
+ "power-management",
+ "static_cell",
 ]
 
 [[package]]
@@ -4884,6 +4882,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "p4-graphics"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "critical-section",
+ "embassy-futures",
+ "embassy-sync 0.9.0",
+ "embedded-hal-async",
+ "esp-hal",
+ "ram-hot",
+]
+
+[[package]]
 name = "p4-runtime"
 version = "0.1.0"
 dependencies = [
@@ -4898,6 +4909,7 @@ name = "p4-system"
 version = "0.1.0"
 dependencies = [
  "board-core",
+ "defmt 1.2.0",
  "embassy-executor",
  "embassy-futures",
  "embassy-sync 0.9.0",
@@ -4907,6 +4919,22 @@ dependencies = [
  "esp-hal",
  "p4-runtime",
  "power-management",
+ "static_cell",
+]
+
+[[package]]
+name = "p4-v1"
+version = "0.1.0"
+dependencies = [
+ "critical-section",
+ "embassy-executor",
+ "embassy-time-driver",
+ "embassy-time-queue-utils",
+ "esp32p4",
+ "p4-runtime",
+ "power-management",
+ "riscv",
+ "static_cell",
 ]
 
 [[package]]
@@ -5217,11 +5245,6 @@ dependencies = [
 [[package]]
 name = "power-management"
 version = "0.1.0"
-dependencies = [
- "defmt 1.2.0",
- "esp-hal",
- "static_cell",
-]
 
 [[package]]
 name = "powerfmt"

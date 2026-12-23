@@ -1,0 +1,187 @@
+use crate::{
+    Memory, Sensor, Sha256, Usb, aes, analog, clock, interrupt, memory, psram, random, time,
+};
+use embassy_executor::{SendSpawner, Spawner};
+use esp32p4::{EFUSE, HP_SYS_CLKRST, INTERRUPT_CORE0, LP_AON_CLKRST, LP_PERI, LP_WDT, PMU};
+use static_cell::StaticCell;
+
+pub type Power = power_management::PowerManager<clock::Clock>;
+
+pub struct Watchdog(LP_WDT);
+
+impl Watchdog {
+    pub fn is_enabled(&self) -> bool {
+        self.0.config0().read().wdt_en().bit()
+    }
+
+    pub fn feed(&self) {
+        if self.is_enabled() {
+            // SAFETY: the LP watchdog unlock key occupies the full register.
+            self.0
+                .wprotect()
+                .write(|w| unsafe { w.wdt_wkey().bits(0x50d8_3aa1) });
+            self.0.feed().write(|w| w.feed().set_bit());
+            self.0.wprotect().reset();
+        }
+    }
+}
+
+/// Optional devices. Taking a token does not power up its peripheral.
+pub struct Parts {
+    pub dma: esp32p4::AXI_DMA,
+    pub usb: Usb,
+    pub watchdog: Watchdog,
+    pub flash: esp32p4::SPI1,
+    pub aes: esp32p4::AES,
+    pub sha: esp32p4::SHA,
+    pub psram: psram::Psram,
+    pub adc: (esp32p4::ADC, esp32p4::LP_ADC, esp32p4::LP_SYS),
+    pub tsens: esp32p4::LP_TSENS,
+    pub reset_reason: u32,
+}
+
+/// The analog bus and clock tree are exclusive to the startup phase.
+pub struct Startup {
+    hp: HP_SYS_CLKRST,
+    lp: LP_PERI,
+    aon: LP_AON_CLKRST,
+    pmu: PMU,
+    efuse: EFUSE,
+    bus: analog::Bus,
+    matrix: INTERRUPT_CORE0,
+    dma_enabled: bool,
+    dual: bool,
+}
+
+impl Startup {
+    /// # Safety
+    /// Call once from low SRAM on the ECO1 boot hart with MIE masked, the
+    /// second hart parked, the early ROM symbols and CLIC vectors installed.
+    /// All listed peripherals and the entire PSRAM mapping must be unused.
+    /// For dual-core operation reserve both FROM_CPU sources (0 and 1), both
+    /// interrupt matrices, a private stack, and the worker ROM entry/vectors.
+    pub unsafe fn init() -> (Self, Parts) {
+        unsafe extern "C" {
+            fn rtc_get_reset_reason(cpu: i32) -> u32;
+        }
+        // SAFETY: the caller transfers the ROM's exclusive peripheral ownership.
+        unsafe {
+            let hp = HP_SYS_CLKRST::steal();
+            time::init(esp32p4::SYSTIMER::steal(), &hp);
+            let pmu = PMU::steal();
+            let lp = LP_PERI::steal();
+            let bus = analog::Bus::new(esp32p4::LP_I2C_ANA_MST::steal(), &lp, &pmu);
+            let startup = Self {
+                hp,
+                lp,
+                pmu,
+                bus,
+                aon: LP_AON_CLKRST::steal(),
+                efuse: EFUSE::steal(),
+                matrix: INTERRUPT_CORE0::steal(),
+                dma_enabled: false,
+                dual: false,
+            };
+            let parts = Parts {
+                dma: esp32p4::AXI_DMA::steal(),
+                usb: Usb(esp32p4::USB_DEVICE::steal()),
+                watchdog: Watchdog(LP_WDT::steal()),
+                flash: esp32p4::SPI1::steal(),
+                aes: esp32p4::AES::steal(),
+                sha: esp32p4::SHA::steal(),
+                psram: psram::Psram::new(
+                    esp32p4::MEMSPI2::steal(),
+                    esp32p4::MEMSPI3::steal(),
+                    esp32p4::IOMUX_MSPI_PIN::steal(),
+                ),
+                adc: (
+                    esp32p4::ADC::steal(),
+                    esp32p4::LP_ADC::steal(),
+                    esp32p4::LP_SYS::steal(),
+                ),
+                tsens: esp32p4::LP_TSENS::steal(),
+                reset_reason: rtc_get_reset_reason(0),
+            };
+            (startup, parts)
+        }
+    }
+
+    /// Launch the optional second executor once. Spawn tasks only in the
+    /// `System::run` initializer, after hart 0 installs its timer and IPI routes.
+    /// A failed launch cannot be retried without resetting the chip.
+    pub fn start_worker(&mut self) -> Result<SendSpawner, crate::StartError> {
+        let spawner = crate::worker::start(&self.hp, &self.pmu)?;
+        self.dual = true;
+        Ok(spawner)
+    }
+
+    /// Reserve AXI DMA for memory copies. The AHB peripheral DMA is independent.
+    pub fn dma(&mut self, regs: esp32p4::AXI_DMA) -> crate::dma::Dma {
+        self.dma_enabled = true;
+        crate::dma::Dma::new(regs, &self.hp)
+    }
+
+    pub fn flash_id(&self, flash: esp32p4::SPI1) -> Option<u32> {
+        memory::flash_id(flash)
+    }
+
+    pub fn test_aes(&self, aes: esp32p4::AES) -> bool {
+        aes::self_test(aes, &self.hp)
+    }
+
+    pub fn sha256(&self, sha: esp32p4::SHA) -> Sha256 {
+        Sha256::new(sha, &self.hp)
+    }
+
+    /// Only for in-package 32 MiB AP HEX PSRAM supplied by LDO2.
+    pub fn probe_psram(&mut self, psram: psram::Psram) -> Result<Memory, &'static str> {
+        psram.probe(&self.hp, &self.aon, &self.pmu, &self.efuse, &mut self.bus)
+    }
+
+    pub fn sample_adc(
+        &mut self,
+        (adc, lp, sys): (esp32p4::ADC, esp32p4::LP_ADC, esp32p4::LP_SYS),
+    ) -> Option<[u32; 8]> {
+        random::sample(&self.hp, &mut self.bus, adc, lp, sys)
+    }
+
+    /// Finish using the SAR bus before enabling TSENS. The clock measurement
+    /// below also provides the sensor's 300 µs settling time.
+    pub fn finish(mut self, tsens: Option<esp32p4::LP_TSENS>) -> Option<System> {
+        static POWER: StaticCell<Power> = StaticCell::new();
+        let sensor = tsens.and_then(|t| Sensor::new(t, &self.lp, &mut self.bus, &self.efuse));
+        let clock = clock::Clock::new(self.hp, &self.aon)?;
+        Some(System {
+            matrix: self.matrix,
+            dma_enabled: self.dma_enabled,
+            dual: self.dual,
+            power: POWER.init(Power::new(clock)),
+            sensor,
+        })
+    }
+}
+
+pub struct System {
+    matrix: INTERRUPT_CORE0,
+    dma_enabled: bool,
+    dual: bool,
+    power: &'static Power,
+    sensor: Option<Sensor>,
+}
+
+impl System {
+    pub fn power(&self) -> &'static Power {
+        self.power
+    }
+
+    pub fn run(self, init: impl FnOnce(Spawner, Option<Sensor>)) -> ! {
+        interrupt::init(self.matrix, self.dma_enabled, self.dual);
+        p4_runtime::run_on(
+            p4_runtime::Hart::Boot,
+            |spawner| init(spawner, self.sensor),
+            time::prepare_sleep,
+            riscv::asm::wfi,
+            |_| self.power.service(),
+        )
+    }
+}

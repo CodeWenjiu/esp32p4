@@ -1,9 +1,17 @@
 use super::{Activity, Governor, Speed};
 use core::cell::RefCell;
 
-/// Exclusive clock writer, initially at [`Speed::BOOT`]. The activity timebase
-/// must not scale with the CPU clock. Neither method may re-enter the manager.
+/// Exclusive clock writer. The activity timebase must not scale with the CPU
+/// clock. Driver methods must not re-enter the manager.
 pub trait Driver {
+    fn initial_speed(&self) -> Speed {
+        Speed::BOOT
+    }
+
+    /// Round up to a supported rate, saturating at the hardware maximum.
+    fn select(request: Speed) -> Speed {
+        request
+    }
     fn activity(&self) -> Activity;
     fn apply(&mut self, target: Speed);
 }
@@ -40,12 +48,13 @@ impl<D: Driver> PowerManager<D> {
 
     /// Set a fixed rate before giving out handles or starting bus transactions.
     pub fn with_policy(mut driver: D, policy: PowerPolicy) -> Self {
-        let mut governor = Governor::new(driver.activity());
-        if let PowerPolicy::Fixed(speed) = policy
-            && speed != governor.speed
-        {
-            driver.apply(speed);
-            governor.speed = speed;
+        let mut governor = Governor::at(driver.activity(), driver.initial_speed());
+        if let PowerPolicy::Fixed(request) = policy {
+            let speed = D::select(request);
+            if speed != governor.speed {
+                driver.apply(speed);
+                governor.speed = speed;
+            }
         }
         Self {
             state: RefCell::new(State {
@@ -57,6 +66,10 @@ impl<D: Driver> PowerManager<D> {
                 bus_locks: 0,
             }),
         }
+    }
+
+    pub fn speed(&self) -> Speed {
+        self.state.borrow().governor.speed
     }
 
     pub fn activity(&self) -> Activity {
@@ -101,7 +114,9 @@ impl<D: Driver> PowerManager<D> {
 impl<D: Driver> State<D> {
     fn update(&mut self) {
         if self.policy == PowerPolicy::Dynamic
-            && let Some(speed) = self.governor.update(self.driver.activity(), self.floor)
+            && let Some(speed) =
+                self.governor
+                    .update_for(self.driver.activity(), self.floor, D::select)
         {
             self.driver.apply(speed);
         }

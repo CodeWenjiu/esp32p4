@@ -5,18 +5,18 @@
 use board::{Board, smartarduino::P4DevKit};
 use core::{arch::asm, f32::consts::TAU, hint::black_box};
 use micromath::F32Ext;
-use power_management::p4;
+use p4_system::clock;
 
 const N: usize = 1024;
 type Op = fn(f32) -> f32;
 
 #[esp_hal::main]
 fn main() -> ! {
-    let config = esp_hal::Config::default().with_cpu_clock(p4::boot_clocks());
+    let config = esp_hal::Config::default().with_cpu_clock(clock::boot_clocks());
     let devices = Board::<P4DevKit>::new(esp_hal::init(config)).devices;
     defmt::info!(
         "math: {} MHz, {} samples, median of 9, raw cycles/op",
-        p4::cpu_mhz(),
+        clock::cpu_mhz(),
         N
     );
 

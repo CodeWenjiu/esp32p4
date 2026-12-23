@@ -1,10 +1,6 @@
 //! ESP32-P4 v3.x, boot hart only. Once DFS starts this must be the only bus
 //! clock writer. Peripherals must not use the HAL's integer-only CPU/bus rates
 //! for timing; use `cpu_mhz` for telemetry and independent clocks for I/O.
-use super::{
-    Activity, Driver, PowerManager, PowerPolicy, Speed,
-    plan::{Change, CpuDivider, transition},
-};
 use esp_hal::{
     clock::{
         ClockConfig, CpuClock,
@@ -13,6 +9,10 @@ use esp_hal::{
     peripherals::HP_SYS_CLKRST,
     psram::PsramTimingParams,
     time::Instant,
+};
+use power_management::{
+    Activity, Driver, PowerManager, PowerPolicy, Speed,
+    plan::{Change, CpuDivider, transition},
 };
 use static_cell::StaticCell;
 
@@ -41,34 +41,23 @@ pub fn cpu_mhz() -> u32 {
 
 pub type Power = PowerManager<P4>;
 
-pub struct P4 {
-    idle_micros: fn() -> u32,
-}
+pub struct P4(());
 
-impl Power {
-    /// Take once on the boot hart, after initializing with [`boot_clocks`].
-    pub fn take(idle_micros: fn() -> u32) -> Option<&'static Self> {
-        Self::take_with_policy(idle_micros, PowerPolicy::default())
-    }
-
-    pub fn take_with_policy(
-        idle_micros: fn() -> u32,
-        policy: PowerPolicy,
-    ) -> Option<&'static Self> {
-        static POWER: StaticCell<Power> = StaticCell::new();
-        let power = POWER.try_init_with(|| {
-            assert_eq!(cpu_mhz(), Speed::BOOT.mhz());
-            Self::with_policy(P4 { idle_micros }, policy)
-        })?;
-        Some(power)
-    }
+/// Take once on the boot hart, after initializing with [`boot_clocks`].
+pub(crate) fn take(policy: PowerPolicy) -> Option<&'static Power> {
+    static POWER: StaticCell<Power> = StaticCell::new();
+    let power = POWER.try_init_with(|| {
+        assert_eq!(cpu_mhz(), Speed::BOOT.mhz());
+        Power::with_policy(P4(()), policy)
+    })?;
+    Some(power)
 }
 
 impl Driver for P4 {
     fn activity(&self) -> Activity {
         Activity {
             now_us: Instant::now().duration_since_epoch().as_micros(),
-            idle_us: (self.idle_micros)(),
+            idle_us: p4_runtime::idle_micros(),
         }
     }
 

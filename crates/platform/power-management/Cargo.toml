@@ -3,8 +3,3 @@ name = "power-management"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-
-[target.'cfg(target_os = "none")'.dependencies]
-defmt.workspace = true
-esp-hal = { workspace = true, features = ["unstable"] }
-static_cell = "2"

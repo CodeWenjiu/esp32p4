@@ -119,6 +119,4 @@ display.workspace = true
 firmware-coprocessor = { path = "../coprocessor" }
 libm = "0.2"
 micromath = "2.2"
-
-power-management.workspace = true
 static_cell = "2"

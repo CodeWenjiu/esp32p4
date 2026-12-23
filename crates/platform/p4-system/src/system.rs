@@ -1,3 +1,4 @@
+use crate::clock;
 use crate::{Config, PowerPolicy, Sample, SystemMemory, runtime, sampling::Window};
 use embassy_executor::Spawner;
 use esp_hal::{
@@ -5,14 +6,13 @@ use esp_hal::{
     timer::timg::Timer,
     tsens,
 };
-use power_management::p4::boot_clocks;
 
 pub use board_core::{
     p4::{DieTemperature, RuntimeParts, Soc},
     take_p4_soc,
 };
+pub use clock::{PSRAM_TIMING, Power, cpu_mhz};
 pub use embassy_time as time;
-pub use power_management::p4::{PSRAM_TIMING, Power, cpu_mhz};
 pub use runtime::{TaskTime, stack_usage};
 
 /// Exclusive startup handle. The HAL tokens are returned separately so that
@@ -26,9 +26,9 @@ impl System {
     /// Call once on a P4 v3.x boot hart, instead of calling esp_hal::init.
     /// This does not select any pins, start an executor or initialize TSENS.
     pub fn init(config: Config) -> (Self, Peripherals) {
-        let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(boot_clocks()));
-        let power = Power::take_with_policy(runtime::idle_micros, config.power)
-            .expect("power manager already taken");
+        let peripherals =
+            esp_hal::init(esp_hal::Config::default().with_cpu_clock(clock::boot_clocks()));
+        let power = clock::take(config.power).expect("power manager already taken");
         (
             Self {
                 power,

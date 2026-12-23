@@ -9,7 +9,9 @@ version = "0.1.0"
 publish = false
 
 [workspace.dependencies]
+p4-graphics = { path = "crates/platform/p4-graphics" }
 p4-runtime = { path = "crates/platform/p4-runtime" }
+p4-v1 = { path = "crates/platform/p4-v1" }
 p4-system = { path = "crates/platform/p4-system" }
 power-management = { path = "crates/platform/power-management" }
 
@@ -46,12 +48,14 @@ slint = { version = "=1.19.1", default-features = false, features = ["compat-1-1
 [profile.dev]
 opt-level = 2
 
+
 [profile.dev.package.p4]
 opt-level = 0
 debug = 0
 
 [profile.release]
 debug = 1
+
 
 [profile.release.package.p4]
 debug = 0

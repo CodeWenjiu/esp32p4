@@ -9,6 +9,8 @@ board-core.workspace = true
 power-management.workspace = true
 
 [target.'cfg(target_os = "none")'.dependencies]
+defmt.workspace = true
+static_cell = "2"
 embassy-executor.workspace = true
 embassy-futures = "0.1"
 embassy-sync = "0.9"

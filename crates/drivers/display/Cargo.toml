@@ -4,14 +4,12 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
-[dev-dependencies]
-bytemuck = { version = "1", default-features = false }
+[dependencies]
+p4-graphics.workspace = true
 
 [target.'cfg(target_os = "none")'.dependencies]
 bytemuck = { version = "1", default-features = false }
 critical-section = "1"
 embassy-futures = "0.1"
-embassy-sync = "0.9"
 embedded-hal-async = "1"
 esp-hal = { workspace = true, features = ["unstable"] }
-ram-hot.workspace = true

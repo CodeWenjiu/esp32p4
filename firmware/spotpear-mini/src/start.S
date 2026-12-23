@@ -14,6 +14,13 @@ _ram_start:
 .Lstart:
     csrci mstatus, 8
     la sp, _stack_top
+    /* Paint before Rust or any interrupt can claim the stack. */
+    la t0, _stack_end_cpu0
+    li t1, 0xa55ac33c
+3:
+    sw t1, 0(t0)
+    addi t0, t0, 4
+    bltu t0, sp, 3b
     la t0, _bss_start
     la t1, _bss_end
 1:
@@ -22,13 +29,27 @@ _ram_start:
     addi t0, t0, 4
     j 1b
 2:
+    la a1, {main}
+    j .Lvectors_init
+
+/* ROM entry on hart 1. Never clear BSS or reuse hart 0's stack. */
+.balign 4
+.global __p4_v1_start_worker
+__p4_v1_start_worker:
+    csrci mstatus, 8
+    la sp, _stack_start_cpu1
+    la a1, __p4_v1_worker
+.Lvectors_init:
+    /* FS=Initial if the ROM left the FPU disabled. */
+    li t0, 0x2000
+    csrs mstatus, t0
     la t0, .Lfault
     ori t0, t0, 3
     csrw mtvec, t0
     la t0, .Lvectors
     csrw 0x307, t0
     fence.i
-    tail {main}
+    jr a1
 
 .balign 64
 .Lfault:
@@ -42,26 +63,10 @@ _ram_start:
     .rept {line}
     .word .Lfault
     .endr
-    .word .Ltimer
-    .rept 47 - {line}
+    .word __p4_v1_timer
+    .word __p4_v1_dma
+    .word __p4_v1_ipi
+    .rept 45 - {line}
     .word .Lfault
     .endr
-
-/* The only enabled interrupt. Don't call Rust, re-enable MIE, or clobber
- * mcause (CLIC mret needs the interrupted priority stored in it). */
-.Ltimer:
-    addi sp, sp, -16
-    sw t0, 0(sp)
-    sw t1, 4(sp)
-    li t0, 0x500e2000
-    sw zero, 0x64(t0)  /* SYSTIMER_INT_ENA */
-    li t1, 1
-    sw t1, 0x6c(t0)    /* SYSTIMER_INT_CLR: TARGET0 */
-    fence iorw, iorw
-    la t0, {irqs}
-    amoadd.w.rl zero, t1, (t0)
-    lw t1, 4(sp)
-    lw t0, 0(sp)
-    addi sp, sp, 16
-    mret
 .option pop

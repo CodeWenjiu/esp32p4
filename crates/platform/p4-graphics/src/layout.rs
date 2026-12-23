@@ -1,4 +1,5 @@
 //! P4 DMA2D geometry. Units here are pixels except where explicitly named.
+#[cfg(any(target_os = "none", test))]
 use crate::Mask;
 use core::ops::Range;
 
@@ -8,8 +9,8 @@ pub const SCRATCH_BYTES: usize = TILE_PIXELS * 3;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
-    pub width: usize,
-    pub height: usize,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
 }
 
 impl Layout {
@@ -23,6 +24,14 @@ impl Layout {
         Some(Self { width, height })
     }
 
+    pub fn width(self) -> usize {
+        self.width
+    }
+
+    pub fn height(self) -> usize {
+        self.height
+    }
+
     pub fn frame_bytes(self) -> usize {
         self.width * self.height * 2
     }
@@ -33,6 +42,26 @@ impl Layout {
             && !y.is_empty()
             && x.end <= self.width
             && y.end <= self.height
+    }
+
+    /// Return destination and source cache bands in rows. Both buffers must
+    /// contain complete rows of this stride; their heights may differ.
+    pub fn copy_bands(
+        self,
+        dst_len: usize,
+        src_len: usize,
+        x: &Range<usize>,
+        (left, top): (usize, usize),
+        y: &Range<usize>,
+    ) -> Option<[Range<usize>; 2]> {
+        if !self.contains(dst_len, x, y) || (left | x.start | x.end) & 1 != 0 {
+            return None;
+        }
+        let src = Self::new(self.width, src_len / self.width)?;
+        let sx = left..left.checked_add(x.len())?;
+        let sy = top..top.checked_add(y.len())?;
+        src.contains(src_len, &sx, &sy)
+            .then(|| [self.band(y), src.band(&sy)])
     }
 
     /// Minimise the synchronized band without cutting a PSRAM cache line.
@@ -49,12 +78,14 @@ impl Layout {
 
 /// Stage both inputs in ordinary DMA memory (embedded glyphs may live in flash).
 /// The output aliases the staged background, never the original framebuffer.
-pub struct Tile<'a> {
+#[cfg(any(target_os = "none", test))]
+pub(crate) struct Tile<'a> {
     pub background: &'a mut [u16],
     pub alpha: &'a mut [u8],
     pub pitch: usize,
 }
 
+#[cfg(any(target_os = "none", test))]
 impl<'a> Tile<'a> {
     pub fn stage(
         scratch: &'a mut [u8],

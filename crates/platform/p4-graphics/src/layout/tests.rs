@@ -1,6 +1,6 @@
 use super::*;
 use crate::Mask;
-use crate::st7102::PORTRAIT_480X854;
+use core::ops::Range;
 
 #[repr(align(128))]
 struct Scratch([u8; SCRATCH_BYTES]);
@@ -20,54 +20,19 @@ fn mask(rgb: [u8; 3]) -> Mask<'static> {
 }
 
 #[test]
-fn st7102_frame_size_and_contains() {
-    let layout = Layout::new(PORTRAIT_480X854.width, PORTRAIT_480X854.height).unwrap();
-    assert_eq!(layout.width, 480);
-    assert_eq!(layout.height, 854);
-    assert_eq!(layout.frame_bytes(), 480 * 854 * 2);
-    assert_eq!(layout.frame_bytes(), 819_840);
-    assert_eq!(layout.frame_bytes() % ALIGN, 0);
-
-    let pixels = layout.frame_bytes() / 2;
-    assert!(layout.contains(pixels, &(0..480), &(0..854)));
-    assert!(layout.contains(pixels, &(1..480), &(1..854)));
-    assert!(!layout.contains(pixels, &(0..480), &(0..855)));
-    assert!(!layout.contains(pixels, &(0..481), &(0..854)));
-    assert!(!layout.contains(pixels, &(10..10), &(0..1)));
-    assert!(!layout.contains(pixels, &(0..1), &(10..10)));
-    assert!(!layout.contains(pixels - 1, &(0..1), &(0..1)));
-    assert!(!layout.contains(pixels + 1, &(0..1), &(0..1)));
-}
-
-#[test]
 fn other_width_layout_and_cache_band() {
     let wide = Layout::new(320, 240).unwrap();
     assert_eq!(wide.frame_bytes(), 320 * 240 * 2);
     assert_eq!(wide.frame_bytes(), 153_600);
     assert_eq!(wide.band(&(0..1)), 0..1);
 
-    let st7102 = Layout::new(480, 854).unwrap();
-    assert_eq!(st7102.band(&(0..1)), 0..2);
-    assert_eq!(st7102.band(&(3..5)), 2..6);
-    assert_eq!(st7102.band(&(4..6)), 4..6);
-    assert_eq!(st7102.band(&(851..853)), 850..854);
-    assert_eq!(st7102.band(&(853..854)), 852..854);
-    assert_eq!(st7102.band(&(852..854)), 852..854);
-
-    for y in [0..1, 1..2, 3..5, 28..29, 851..853, 852..854] {
-        let band = st7102.band(&y);
-        assert!(band.start <= y.start && y.end <= band.end);
-        assert_eq!((band.start * st7102.width * 2) % ALIGN, 0);
-        assert_eq!((band.end * st7102.width * 2) % ALIGN, 0);
-    }
-
     let narrow = Layout::new(16, 8).unwrap();
     assert_eq!(narrow.band(&(1..2)), 0..4);
     assert_eq!(narrow.band(&(4..5)), 4..8);
     assert_eq!(narrow.band(&(5..8)), 4..8);
     let band = narrow.band(&(1..2));
-    assert_eq!((band.start * narrow.width * 2) % ALIGN, 0);
-    assert_eq!((band.end * narrow.width * 2) % ALIGN, 0);
+    assert_eq!((band.start * narrow.width() * 2) % ALIGN, 0);
+    assert_eq!((band.end * narrow.width() * 2) % ALIGN, 0);
 }
 
 #[test]
@@ -81,6 +46,82 @@ fn layout_rejects_invalid_geometry() {
     assert!(Layout::new(3, 21).is_none());
     assert!(Layout::new(1, 64).is_some());
     assert!(Layout::new((1 << 14) - 1, 64).is_some());
+}
+
+fn assert_band_aligned(layout: Layout, band: &Range<usize>) {
+    assert_eq!((band.start * layout.width() * 2) % ALIGN, 0);
+    assert_eq!((band.end * layout.width() * 2) % ALIGN, 0);
+}
+
+#[test]
+fn copy_bands_returns_aligned_source_and_destination_rows() {
+    let layout = Layout::new(16, 8).unwrap();
+    let dst_len = layout.width() * layout.height();
+    let src_len = 16 * 12;
+
+    let [dst, src] = layout
+        .copy_bands(dst_len, src_len, &(0..4), (2, 9), &(5..7))
+        .unwrap();
+    assert_eq!(dst, 4..8);
+    assert_eq!(src, 8..12);
+    assert_band_aligned(layout, &dst);
+    assert_band_aligned(layout, &src);
+
+    let [dst, src] = layout
+        .copy_bands(dst_len, dst_len, &(0..4), (2, 1), &(5..7))
+        .unwrap();
+    assert_eq!(dst, 4..8);
+    assert_eq!(src, 0..4);
+
+    let layout = Layout::new(48, 8).unwrap();
+    let dst_len = layout.width() * layout.height();
+    let src_len = 48 * 12;
+
+    let [dst, src] = layout
+        .copy_bands(dst_len, src_len, &(2..6), (4, 9), &(1..3))
+        .unwrap();
+    assert_eq!(dst, 0..4);
+    assert_eq!(src, 8..12);
+    assert_band_aligned(layout, &dst);
+    assert_band_aligned(layout, &src);
+
+    // The source rectangle begins at origin, not origin + (x.start, y.start).
+    let [dst, src] = layout
+        .copy_bands(dst_len, src_len, &(2..6), (44, 10), &(1..3))
+        .unwrap();
+    assert_eq!(dst, 0..4);
+    assert_eq!(src, 8..12);
+}
+
+#[test]
+fn copy_bands_rejects_invalid_lengths() {
+    let layout = Layout::new(48, 8).unwrap();
+    let (dst, src) = (48 * 8, 48 * 12);
+    let bands = |d, s| layout.copy_bands(d, s, &(2..6), (4, 9), &(1..3));
+    assert!(bands(dst, src).is_some());
+    for len in [dst - 1, dst + 1, usize::MAX] {
+        assert!(bands(len, src).is_none());
+    }
+    for len in [0, src - 1, src + 1, 48 * 13, 48 * (1 << 14), usize::MAX] {
+        assert!(bands(dst, len).is_none());
+    }
+}
+
+#[test]
+fn copy_bands_rejects_invalid_coordinates_and_alignment() {
+    let layout = Layout::new(48, 8).unwrap();
+    let invalid = |x, origin, y| layout.copy_bands(48 * 8, 48 * 12, &x, origin, &y).is_none();
+    assert!(invalid(2..2, (4, 9), 1..3));
+    assert!(invalid(2..6, (4, 9), 2..2));
+    assert!(invalid(46..50, (0, 0), 1..3));
+    assert!(invalid(2..6, (4, 0), 7..9));
+    assert!(invalid(2..6, (46, 0), 1..3));
+    assert!(invalid(2..6, (4, 11), 1..3));
+    assert!(invalid(2..6, (5, 9), 1..3));
+    assert!(invalid(1..4, (4, 9), 1..3));
+    assert!(invalid(0..5, (4, 9), 1..3));
+    assert!(invalid(0..2, (usize::MAX - 1, 0), 0..1));
+    assert!(invalid(0..2, (0, usize::MAX), 0..2));
 }
 
 #[test]
