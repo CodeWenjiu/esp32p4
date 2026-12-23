@@ -16,7 +16,7 @@ pub fn packet(
     mhz: u32,
     temp: Option<Temperature>,
 ) -> [u8; 63] {
-    let mut packet = *b"p4-v1 RAM us=0000000000 i=0000000000 w=0000000 d2=000 C=-----\r\n";
+    let mut packet = *b"p4-v1 RAM us=0000000000 i=0000000000 w=0000000 b2=000 C=-----\r\n";
     if flash {
         packet[6..9].copy_from_slice(b"APP");
     }
@@ -46,12 +46,12 @@ mod tests {
         let t = Temperature::from_raw(120, Temperature::trim(0x10c));
         assert_eq!(
             &packet(true, u32::MAX, 123, 999_970, 90, t),
-            b"p4-v1 APP us=4294967295 i=0000000123 w=0999970 d2=090 C=+33.3\r\n"
+            b"p4-v1 APP us=4294967295 i=0000000123 w=0999970 b2=090 C=+33.3\r\n"
         );
         let t = Temperature::from_raw(40, None);
         assert_eq!(
             &packet(false, 0, 0, 0, 360, t),
-            b"p4-v1 RAM us=0000000000 i=0000000000 w=0000000 d2=360 U=-03.0\r\n"
+            b"p4-v1 RAM us=0000000000 i=0000000000 w=0000000 b2=360 U=-03.0\r\n"
         );
         assert_eq!(&packet(false, 0, 0, 0, 90, None)[54..], b"C=-----\r\n");
     }

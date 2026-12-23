@@ -2,7 +2,7 @@
 
 本文补充 [README](../README.md)。所有会烧录或复位设备的 `just p4` 命令都须先确认芯片 revision ≥ v3.0、备份原固件和数据，并使用可信的 `UART-DEBUG` 串口；见[安全前置](../README.md#安全前置确认版本备份和分区兼容)。板名只选择软件目标，不等于已匹配物理设备。
 
-通用约定：`just build` 和 `just check` 只面向全工程。板型、镜像和设备操作统一使用 `just p4 <子命令> ...`，用 `just p4` 列出子命令、`just p4 <子命令> --help` 查看参数。`p4` 的 `build/check/run/flash/monitor/probe` 子命令通过 Cargo JSON 输出定位 ELF；默认 debug，`--release` 选发布版。用 `--elf PATH` 替代应用选择器时不重新构建；`just p4 build --elf PATH` 和 `just p4 check --elf PATH` 可省略板型，设备命令仍须提供板型以便校验本机绑定 MAC（`monitor` 只监听，不校验）。`just p4 monitor` 默认采集 15000 ms；`run`、`probe`、`monitor` 支持 `--capture-ms N` 和 `--expect TEXT`，普通监视未指定 `--expect` 时固件报错不会自动判失败。`just p4 wifi`/`just p4 net`/`just p4 sdio` 的 `--app`、`--elf`、`--release`、`--capture-ms` 以及串口参数 `--port`/`ESPFLASH_PORT`、`--baud`、`--flash-mode auto|rom|stub` 见下文各节。
+通用约定：`just build` 和 `just check` 只面向全工程。板型、镜像和设备操作统一使用 `just p4 <子命令> ...`，用 `just p4` 列出子命令、`just p4 <子命令> --help` 查看参数。`p4` 的 `build/check/run/flash/monitor/probe` 子命令通过 Cargo JSON 输出定位 ELF；默认 debug，`--release` 选发布版。用 `--elf PATH` 替代应用选择器时不重新构建；`just p4 build --elf PATH` 和 `just p4 check --elf PATH` 可省略板型，设备命令仍须提供板型以便校验本机绑定 MAC（`monitor` 只监听，不校验）。`just p4 monitor` 默认采集 15000 ms；`run`、`probe`、`monitor` 支持 `--capture-ms N` 和 `--expect TEXT`，其中 `run`/`probe` 的 `--expect` 必须显式配合 `--capture-ms`；普通监视未指定 `--expect` 时固件报错不会自动判失败。`just p4 wifi`/`just p4 net`/`just p4 sdio` 的 `--app`、`--elf`、`--release`、`--capture-ms` 以及串口参数 `--port`/`ESPFLASH_PORT`、`--baud` 见下文各节；`--flash-mode auto|rom|stub` 仅用于 `just p4 check`/`flash`/`run`，不接受于网络诊断。
 
 ## 硬件事实与来源
 
@@ -31,7 +31,7 @@ Copyright (C) 2020 AIC semiconductor. [许可](https://gitlab.com/kernel-firmwar
 
 ## 枚举与身份确认
 
-下面的 `just p4 run` 命令会构建、烧录并监视，可追加 `--capture-ms`、`--expect` 和 `--release`。只编译用 `just p4 build espp4-a sdio` 或 `just p4 build espp4-a aic`；仅监听用 `just p4 monitor espp4-a sdio`（默认 15000 ms）。示例源码保留原名，Cargo target 和 ELF 统一加 `espp4-a-` 前缀（如 `espp4-a-sdio_probe`）。
+下面的 `just p4 run` 命令会构建、烧录并监视，可追加 `--capture-ms`、`--expect` 和 `--release`（`--expect` 须显式配合 `--capture-ms`）。只编译用 `just p4 build espp4-a sdio` 或 `just p4 build espp4-a aic`；仅监听用 `just p4 monitor espp4-a sdio`（默认 15000 ms）。示例源码保留原名，Cargo target 和 ELF 统一加 `espp4-a-` 前缀（如 `espp4-a-sdio_probe`）。
 
 ```sh
 just p4 run espp4-a sdio

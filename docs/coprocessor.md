@@ -73,7 +73,7 @@ survey 的数据体：
 
 ## P4 参考链路与主机工具
 
-[运行命令](../README.md#运行协处理器验证-coprocessor)。[板级示例](../firmware/espp4-a/examples/coprocessor.rs)接收 UART0 原始 64 字节帧，TX 由日志器独占，所以启动事件和响应均通过 `CP: frame [...]` 的 defmt 记录传输；数据体则按每记录最多 128 字节通过 `CP: data [...]` 传输，描述符覆盖整个数据包。旧版文本启动提示 `CP: ready v1` 不再有效；请同时更新示例和[主机工具](../tools/p4/src/coprocessor_probe.rs)。工具先校验已安装应用与 ELF 匹配，再复位并验证启动帧，之后才发送请求。该封装只用于联测，不是未来芯片间总线的格式。
+[运行命令](../README.md#运行协处理器验证-coprocessor)。[板级示例](../firmware/espp4-a/examples/coprocessor.rs)接收 UART0 原始 64 字节帧，TX 由日志器独占，所以启动事件和响应均通过 `CP: frame [...]` 的 defmt 记录传输；数据体则按每记录最多 128 字节通过 `CP: data [...]` 传输，描述符覆盖整个数据包。旧版文本启动提示 `CP: ready v1` 不再有效；请同时更新示例和[主机工具](../tools/p4/src/diagnostics/coprocessor_probe.rs)。工具先校验已安装应用与 ELF 匹配，再复位并验证启动帧，之后才发送请求。该封装只用于联测，不是未来芯片间总线的格式。
 
 链路限制与工具行为：
 

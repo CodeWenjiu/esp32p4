@@ -2,9 +2,14 @@ use std::{num::NonZeroU32, path::PathBuf, time::Duration};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use miette::{Result, ensure};
-use wireless::provision::{self, Frame, SdioTiming};
 
-use crate::{combo, devices, wifi::Check, workspace, workspace::board::Hardware};
+use crate::workspace::{
+    self,
+    board::{Hardware, Test},
+};
+
+mod radio;
+pub(crate) use radio::Provision;
 
 #[cfg(test)]
 #[path = "cli_tests.rs"]
@@ -21,7 +26,7 @@ pub struct Cli {
     /// Trusted serial port (UART bridge or native USB). Does not bypass MAC verification.
     #[arg(long, global = true, env = "ESPFLASH_PORT", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub port: Option<String>,
-    /// Download baud; the application UART stays at 115200.
+    /// Loader baud; the application UART stays at 115200.
     #[arg(long, global = true, env = "ESPFLASH_BAUD", default_value_t = 921600)]
     pub baud: u32,
 }
@@ -50,6 +55,15 @@ pub(crate) enum Command {
     Build(BuildCommand),
     /// Check the local image without touching hardware.
     Check(CheckCommand),
+    /// Reset, verify the installed workspace image and run its test without writing Flash.
+    /// The mini-v1 backend requires --port or ESPFLASH_PORT.
+    Test {
+        board: String,
+        /// Alias, bin:NAME or example:NAME (default: firmware).
+        app: Option<String>,
+        #[arg(long)]
+        release: bool,
+    },
     /// Reset a v1.3 P4, run the verified Mini v1 SRAM target, then reset back to Flash (requires --port).
     Ram {
         board: String,
@@ -59,7 +73,7 @@ pub(crate) enum Command {
     },
     /// Write the factory application, verify and reset, without monitoring.
     Flash(FlashCommand),
-    /// Flash and monitor. Without --capture-ms: interactive defmt, or a 10 s boot test for mini-v1.
+    /// Flash and monitor. Without --capture-ms: interactive defmt, or 10 s of logs for mini-v1.
     Run {
         #[command(flatten)]
         flash: FlashCommand,
@@ -80,49 +94,8 @@ pub(crate) enum Command {
         #[command(flatten)]
         capture: Capture,
     },
-    /// Reset and provision Wi-Fi on the running firmware, without flashing.
-    Wifi(Credentials),
-    /// Reset, provision Wi-Fi and check connectivity (default: board self-check).
-    Net {
-        #[command(flatten)]
-        credentials: Credentials,
-        #[command(flatten)]
-        options: Network,
-    },
-    /// Reset into the installed BLE example or UI. Passive scan unless --inspect or --peer is set.
-    Ble {
-        #[command(flatten)]
-        target: Diagnostic,
-        /// Only connect to this exact public:AA:BB:CC:DD:EE:FF or random:... address.
-        #[arg(long)]
-        peer: Option<String>,
-        /// Read the running firmware configuration without scanning or HCI commands.
-        #[arg(long, conflicts_with_all = ["peer", "cold_combo", "sdio_coant_base"])]
-        inspect: bool,
-        /// Cold start only after a module power cycle. Supply the authorized combo-check directory (eight .h or eight .bin files).
-        #[arg(long, requires = "sdio_coant_base")]
-        cold_combo: Option<PathBuf>,
-        /// Confirm SDIO COANT (mode 5, port 1, power 0x6f2f) and known post-patch settings base (0x...); never use a preflight guess.
-        #[arg(long, requires = "cold_combo", value_parser = parse_settings_base)]
-        sdio_coant_base: Option<u32>,
-    },
-    /// Reset into virtual BLE. With --app combo-virtual, also scan real Wi-Fi.
-    BleVirtual(Diagnostic),
-    /// Reset into the installed coprocessor diagnostic example without flashing.
-    Coprocessor {
-        #[command(flatten)]
-        target: Diagnostic,
-        /// Request a single passive channel survey on warm Wi-Fi firmware; no credentials.
-        #[arg(long)]
-        survey: bool,
-    },
-    /// Reset the P4 and run an SDIO diagnostic without provisioning Wi-Fi.
-    Sdio {
-        #[command(flatten)]
-        target: Diagnostic,
-        #[command(subcommand)]
-        command: Sdio,
-    },
+    #[command(flatten)]
+    Radio(radio::Command),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,6 +104,14 @@ pub(crate) struct Source {
     app: Option<String>,
     elf: Option<PathBuf>,
     release: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Resolved {
+    pub elf: PathBuf,
+    pub binding: Option<PathBuf>,
+    pub hardware: Hardware,
+    pub test: Option<Test>,
 }
 
 #[derive(Args)]
@@ -222,11 +203,7 @@ pub(crate) struct Device {
 
 impl Device {
     fn request(self, action: Action, capture: Option<Capture>) -> Result<Request> {
-        let request = Request::new(action, self.source.into());
-        match capture {
-            Some(options) => request.capture(options),
-            None => Ok(request),
-        }
+        Request::with_options(action, self.source.into(), FlashMode::Auto, capture)
     }
 }
 
@@ -241,14 +218,7 @@ pub(crate) struct FlashCommand {
 
 impl FlashCommand {
     fn request(self, action: Action, capture: Option<Capture>) -> Result<Request> {
-        let request = Request {
-            mode: self.flash_mode,
-            ..Request::new(action, self.source.into())
-        };
-        match capture {
-            Some(options) => request.capture(options),
-            None => Ok(request),
-        }
+        Request::with_options(action, self.source.into(), self.flash_mode, capture)
     }
 }
 
@@ -257,31 +227,38 @@ impl Source {
         self.elf.is_none() && self.board.as_deref() == Some(board)
     }
 
-    pub fn resolve(&self) -> Result<(PathBuf, Option<PathBuf>, Hardware)> {
+    pub fn resolve(&self) -> Result<Resolved> {
         let Some(board) = &self.board else {
             let elf = self
                 .elf
                 .clone()
                 .ok_or_else(|| miette::miette!("specify a board or --elf"))?;
-            return Ok((elf, None, Hardware::default()));
+            return Ok(Resolved {
+                elf,
+                binding: None,
+                hardware: Hardware::default(),
+                test: None,
+            });
         };
         let catalog = workspace::catalog()?;
         let hardware = catalog.hardware(board)?;
-        let elf = if let Some(path) = &self.elf {
-            path.clone()
+        let binding = Some(crate::devices::binding_path(&catalog.root, board)?);
+        let (elf, test) = if let Some(path) = &self.elf {
+            (path.clone(), None)
         } else {
             let target = catalog.resolve(board, self.app.as_deref().unwrap_or("firmware"))?;
-            workspace::build(target, self.release)?
+            (workspace::build(target, self.release)?, target.test.clone())
         };
-        Ok((
+        Ok(Resolved {
             elf,
-            Some(devices::binding_path(&catalog.root, board)?),
+            binding,
             hardware,
-        ))
+            test,
+        })
     }
 
     pub fn build(&self) -> Result<PathBuf> {
-        Ok(self.resolve()?.0)
+        Ok(self.resolve()?.elf)
     }
 }
 
@@ -302,170 +279,21 @@ pub(crate) struct Capture {
     expect: Option<String>,
 }
 
-#[derive(Args)]
-pub(crate) struct Diagnostic {
-    board: String,
-    /// Application hosting the diagnostic (ble, ble-virtual, coprocessor, otherwise wifi).
-    #[arg(long, global = true)]
-    app: Option<String>,
-    #[arg(long, global = true, conflicts_with_all = ["app", "release"])]
-    elf: Option<PathBuf>,
-    #[arg(long, global = true)]
-    release: bool,
-    #[arg(long, global = true)]
-    capture_ms: Option<NonZeroU32>,
-}
-
-#[derive(Args)]
-pub(crate) struct Credentials {
-    #[command(flatten)]
-    target: Diagnostic,
-    #[arg(env = "WIFI_SSID", hide_env_values = true)]
-    ssid: Option<String>,
-    /// Visible in argv and shell history. Omit to prompt securely.
-    password: Option<String>,
-}
-
-#[derive(Args)]
-pub(crate) struct Network {
-    /// Repeat the selected check (1–30; default 1, LAN 5, benchmark 10).
-    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=30))]
-    rounds: Option<u8>,
-    /// Check the board from Linux via ARP, ping, UDP and TCP.
-    #[arg(long, group = "mode")]
-    lan: bool,
-    /// Benchmark UDP/TCP round trips from Linux.
-    #[arg(long, group = "mode")]
-    bench: bool,
-    /// HTTP GET instead of self-check (default: 5 MiB from Cloudflare).
-    #[arg(long, group = "mode", num_args = 0..=1, default_missing_value = "http://speed.cloudflare.com/__down?bytes=5242880", conflicts_with = "rounds")]
-    download: Option<String>,
-    #[arg(long, conflicts_with = "mode")]
-    http_host: Option<String>,
-    #[arg(long, conflicts_with = "mode")]
-    ntp_host: Option<String>,
-    /// SDIO clock in MHz for self-check and download.
-    #[arg(long, value_parser = ["20", "40"], conflicts_with_all = ["lan", "bench"])]
-    sdio: Option<String>,
-}
-
-impl Network {
-    fn check(self) -> Result<(Check, u32)> {
-        if self.lan {
-            return Ok((Check::Lan(self.rounds.unwrap_or(5)), 45_000));
-        }
-        if self.bench {
-            return Ok((Check::Bench(self.rounds.unwrap_or(10)), 45_000));
-        }
-        let high = self.sdio.as_deref() == Some("40");
-        if let Some(url) = self.download {
-            let frame = provision::download_targets(&url, high).ok_or_else(|| {
-                miette::miette!("expected http://host[:port]/path, up to 64 bytes")
-            })?;
-            return Ok((Check::Board(frame), 180_000));
-        }
-        let http = self.http_host.as_deref().unwrap_or("example.com");
-        let ntp = self.ntp_host.as_deref().unwrap_or("time.cloudflare.com");
-        let rounds = self.rounds.unwrap_or(1);
-        let frame = match (high, rounds) {
-            (true, _) => provision::high_speed_targets(http, ntp, rounds),
-            (false, 1) => provision::targets(http, ntp),
-            (false, _) => provision::stress_targets(http, ntp, rounds),
-        }
-        .ok_or_else(|| miette::miette!("self-check targets must be DNS names up to 32 ASCII bytes, without scheme, port or path"))?;
-        let ms = if rounds == 1 {
-            90_000
-        } else {
-            60_000 * (1 + u32::from(rounds))
-        };
-        Ok((Check::Board(frame), ms))
-    }
-}
-
-#[derive(Subcommand)]
-pub(crate) enum Sdio {
-    /// Restart F1 and verify the running FullMAC. Interrupts Wi-Fi.
-    Reset,
-    /// Exercise SDIO RX using passive scans.
-    Timing {
-        #[arg(long, default_value_t = SdioTiming::HIGH_SPEED.mhz)]
-        mhz: u8,
-        #[arg(long)]
-        phase: Option<u8>,
-        #[arg(long, default_value_t = SdioTiming::HIGH_SPEED.divider)]
-        divider: u8,
-    },
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     Check,
     Ram,
+    Test,
     Flash,
     Run,
     Probe,
     Monitor,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Provision {
-    Wifi {
-        ssid: String,
-        password: Option<String>,
-        check: Option<Check>,
-    },
-    Sdio(Frame),
-    Ble(Frame),
-    BleCold(Frame, PathBuf),
-    BleVirtual,
-    Coprocessor {
-        survey: bool,
-    },
-}
-
-fn parse_settings_base(value: &str) -> Result<u32, String> {
-    let base = value
-        .strip_prefix("0x")
-        .filter(|digits| digits.len() <= 8 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
-        .and_then(|digits| u32::from_str_radix(digits, 16).ok());
-    use wireless::aic8800::boot::combo::{SDIO_REFERENCE, SdioConfig};
-    base.filter(|&v| SdioConfig::new(v, SDIO_REFERENCE).is_some())
-        .ok_or_else(|| "expected a confirmed, aligned hexadecimal settings base (0x...)".into())
-}
-
-fn ble_frame(inspect: bool, peer: Option<&str>, settings: Option<u32>) -> Result<Frame> {
-    use provision::BleRequest;
-    let invalid =
-        || miette::miette!("expected public:AA:BB:CC:DD:EE:FF or random:AA:BB:CC:DD:EE:FF");
-    let request = if inspect {
-        BleRequest::Inspect
-    } else if let Some(peer) = peer {
-        let mut parts = peer.split(':');
-        let random = match parts.next() {
-            Some("public") => false,
-            Some("random") => true,
-            _ => return Err(invalid()),
-        };
-        let mut address = [0; 6];
-        for byte in &mut address {
-            let part = parts.next().ok_or_else(invalid)?;
-            if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(invalid());
-            }
-            *byte = u8::from_str_radix(part, 16).map_err(|_| invalid())?;
-        }
-        if parts.next().is_some() {
-            return Err(invalid());
-        }
-        BleRequest::Connect { random, address }
-    } else {
-        BleRequest::Scan
-    };
-    match settings {
-        Some(base) => request.encode_combo(base),
-        None => request.encode(),
+impl Action {
+    pub fn updates(self) -> bool {
+        matches!(self, Self::Flash | Self::Run)
     }
-    .ok_or_else(invalid)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -497,6 +325,22 @@ impl Request {
         }
     }
 
+    fn with_options(
+        action: Action,
+        source: Source,
+        mode: FlashMode,
+        capture: Option<Capture>,
+    ) -> Result<Self> {
+        let request = Self {
+            mode,
+            ..Self::new(action, source)
+        };
+        match capture {
+            Some(options) => request.capture(options),
+            None => Ok(request),
+        }
+    }
+
     fn capture(mut self, options: Capture) -> Result<Self> {
         self.duration = options
             .capture_ms
@@ -508,60 +352,6 @@ impl Request {
         );
         self.expect = options.expect;
         Ok(self)
-    }
-
-    fn diagnostic(target: Diagnostic, default_ms: u32, provision: Provision) -> Self {
-        let source = Source {
-            board: Some(target.board),
-            app: target.app.or_else(|| {
-                Some(
-                    match provision {
-                        Provision::Ble(_) | Provision::BleCold(_, _) => "ble",
-                        Provision::BleVirtual => "ble-virtual",
-                        Provision::Coprocessor { .. } => "coprocessor",
-                        _ => "wifi",
-                    }
-                    .into(),
-                )
-            }),
-            elf: target.elf,
-            release: target.release,
-        };
-        let ms = target.capture_ms.map_or(default_ms, NonZeroU32::get);
-        Self {
-            duration: Some(Duration::from_millis(ms.into())),
-            provision: Some(provision),
-            ..Self::new(Action::Probe, source)
-        }
-    }
-
-    fn wifi(credentials: Credentials, network: Option<Network>) -> Result<Self> {
-        let Credentials {
-            target,
-            ssid,
-            password,
-        } = credentials;
-        let ssid = ssid.unwrap_or_default();
-        ensure!(
-            (1..=32).contains(&ssid.len()),
-            "specify a 1–32 byte SSID or set WIFI_SSID"
-        );
-        let (check, ms) = match network {
-            Some(net) => {
-                let (check, ms) = net.check()?;
-                (Some(check), ms)
-            }
-            None => (None, 30_000),
-        };
-        Ok(Self::diagnostic(
-            target,
-            ms,
-            Provision::Wifi {
-                ssid,
-                password: password.filter(|p| !p.is_empty()),
-                check,
-            },
-        ))
     }
 
     pub fn use_stub(&self, size: u32) -> bool {
@@ -595,6 +385,19 @@ impl Command {
                     release,
                 },
             )),
+            Self::Test {
+                board,
+                app,
+                release,
+            } => Ok(Request::new(
+                Action::Test,
+                Source {
+                    board: Some(board),
+                    app,
+                    elf: None,
+                    release,
+                },
+            )),
             Self::Flash(command) => command.request(Action::Flash, None),
             Self::Run { flash, capture } => flash.request(Action::Run, Some(capture)),
             Self::Probe { device, capture } => device.request(Action::Probe, Some(capture)),
@@ -608,63 +411,7 @@ impl Command {
                 }
                 device.request(Action::Monitor, Some(capture))
             }
-            Self::Wifi(credentials) => Request::wifi(credentials, None),
-            Self::Ble {
-                target,
-                peer,
-                inspect,
-                cold_combo,
-                sdio_coant_base,
-            } => {
-                let frame = ble_frame(inspect, peer.as_deref(), sdio_coant_base)?;
-                Ok(match cold_combo {
-                    Some(dir) => {
-                        Request::diagnostic(target, 65_000, Provision::BleCold(frame, dir))
-                    }
-                    None => Request::diagnostic(target, 35_000, Provision::Ble(frame)),
-                })
-            }
-            Self::BleVirtual(target) => {
-                Ok(Request::diagnostic(target, 35_000, Provision::BleVirtual))
-            }
-            Self::Coprocessor { target, survey } => {
-                let ms = if survey { 20_000 } else { 10_000 };
-                Ok(Request::diagnostic(
-                    target,
-                    ms,
-                    Provision::Coprocessor { survey },
-                ))
-            }
-            Self::Net {
-                credentials,
-                options,
-            } => Request::wifi(credentials, Some(options)),
-            Self::Sdio { target, command } => {
-                let (frame, ms) = match command {
-                    Sdio::Reset => (provision::sdio_reset(), 15_000),
-                    Sdio::Timing {
-                        mhz,
-                        phase,
-                        divider,
-                    } => {
-                        let high = SdioTiming::HIGH_SPEED;
-                        let phase = phase.unwrap_or(if mhz == high.mhz { high.phase } else { 0 });
-                        let frame = SdioTiming {
-                            mhz,
-                            phase,
-                            divider,
-                        }
-                        .encode()
-                        .ok_or_else(|| {
-                            miette::miette!(
-                                "SDIO timing: 20 MHz phase 0 or 40 MHz phase 0–3; divider 2 or 4"
-                            )
-                        })?;
-                        (frame, 30_000)
-                    }
-                };
-                Ok(Request::diagnostic(target, ms, Provision::Sdio(frame)))
-            }
+            Self::Radio(command) => command.request(),
             _ => Err(miette::miette!("expected a firmware operation")),
         }
     }
@@ -680,19 +427,21 @@ impl Cli {
             Command::Devices {
                 identify,
                 listen_ms,
-            } => devices::inspect(
+            } => crate::devices::inspect(
                 &workspace::catalog()?.root,
                 self.port.as_deref(),
                 identify,
                 listen_ms,
             ),
-            Command::Unbind { board } => devices::unbind(&workspace::catalog()?.root, &board),
-            Command::ComboCheck { dir } => combo::run(&dir),
+            Command::Unbind { board } => {
+                crate::devices::unbind(&workspace::catalog()?.root, &board)
+            }
+            Command::ComboCheck { dir } => crate::diagnostics::combo::run(&dir),
             Command::Build(build) => build.run(),
             Command::Ram { .. } if self.port.is_none() => Err(miette::miette!(
                 "ram requires an explicit --port or ESPFLASH_PORT"
             )),
-            command => crate::execute(command.request()?, self.port, self.baud),
+            command => crate::deploy::execute(command.request()?, self.port, self.baud),
         }
     }
 }

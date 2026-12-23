@@ -9,6 +9,10 @@ default-run = "espp4-a-beat"
 name = "espp4-a"
 description = "SmartArduino ESPP4-A DevKit v1.1"
 
+[package.metadata.board.tests."example:espp4-a-math"]
+pass = ["math: done"]
+timeout_ms = 6000
+
 [package.metadata.board.aliases]
 system = "example:p4-monitor"
 ui = "bin:espp4-a-beat"

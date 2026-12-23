@@ -17,11 +17,44 @@ pub struct Target {
     pub package_id: String,
     pub kind: String,
     pub name: String,
+    pub(crate) test: Option<Test>,
 }
 
 impl Target {
     fn selector(&self) -> String {
         format!("{}:{}", self.kind, self.name)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Test {
+    Lines {
+        pass: Vec<String>,
+        timeout_ms: std::num::NonZeroU32,
+    },
+    Heartbeat {
+        irqs_per_second: std::num::NonZeroU32,
+    },
+}
+
+impl Test {
+    fn normalize(&mut self) -> Result<()> {
+        let Test::Lines { pass, .. } = self else {
+            return Ok(());
+        };
+        ensure!(!pass.is_empty(), "pass must contain at least one line");
+        let mut seen = BTreeSet::new();
+        for line in pass {
+            ensure!(
+                !line.contains(['\n', '\r']),
+                "pass entries must be single-line"
+            );
+            *line = line.trim().to_owned();
+            ensure!(!line.is_empty(), "pass entries must not be empty");
+            ensure!(seen.insert(line.as_str()), "duplicate pass entry: {line}");
+        }
+        Ok(())
     }
 }
 
@@ -103,6 +136,8 @@ struct Declaration {
     targets: Option<Vec<String>>,
     flash_mib: Option<u8>,
     console: Option<Console>,
+    #[serde(default)]
+    tests: BTreeMap<String, Test>,
 }
 
 pub(crate) fn valid_board_name(name: &str) -> bool {
@@ -129,7 +164,12 @@ fn parse_declarations(board: Value, package: &str) -> Result<Vec<Declaration>> {
 }
 
 impl Board {
-    fn add(&mut self, package: &CargoPackage, decl: &Declaration, exes: &[Target]) -> Result<()> {
+    fn add(
+        &mut self,
+        package: &CargoPackage,
+        mut decl: Declaration,
+        exes: &[Target],
+    ) -> Result<()> {
         let context = format!("{}/{}", package.name, decl.name);
         let available: Vec<String> = exes.iter().map(Target::selector).collect();
         let visible = decl.targets.as_deref().unwrap_or(available.as_slice());
@@ -138,7 +178,7 @@ impl Board {
             bail!("{context}: expected executable targets from {expected}");
         }
         let run = package.default_run.as_ref().map(|run| format!("bin:{run}"));
-        let main = decl.default.clone().or(run);
+        let main = decl.default.or(run);
         for selector in main.iter().chain(decl.aliases.values()) {
             if !visible.contains(selector) {
                 bail!("{context}: no visible target ({selector})");
@@ -169,6 +209,14 @@ impl Board {
         {
             bail!("{}: conflicting console", decl.name);
         }
+        for (selector, test) in &mut decl.tests {
+            ensure!(
+                visible.contains(selector),
+                "{context}: test selector must be a visible target selector (not an alias): {selector}"
+            );
+            test.normalize()
+                .map_err(|error| miette::miette!("{context}: {selector}: {error}"))?;
+        }
         if !self.packages.insert(package.name.clone()) {
             bail!("{}: declared twice in one package", decl.name);
         }
@@ -184,10 +232,12 @@ impl Board {
         if let Some(console) = decl.console {
             self.console = Some(console);
         }
-        self.aliases.extend(decl.aliases.clone());
+        self.aliases.extend(decl.aliases);
         for (target, selector) in exes.iter().zip(&available) {
             if visible.contains(selector) {
-                self.targets.insert(selector.clone(), target.clone());
+                let mut target = target.clone();
+                target.test = decl.tests.remove(selector);
+                self.targets.insert(selector.clone(), target);
             }
         }
         Ok(())
@@ -226,6 +276,7 @@ impl Catalog {
                         package_id: package.id.clone(),
                         kind: kind.clone(),
                         name: target.name.clone(),
+                        test: None,
                     })
                 })
                 .collect();
@@ -234,7 +285,7 @@ impl Catalog {
                     bail!("{}: invalid board name: {}", package.name, decl.name);
                 }
                 let board = boards.entry(decl.name.clone()).or_default();
-                board.add(&package, &decl, &exes)?;
+                board.add(&package, decl, &exes)?;
             }
             for target in &exes {
                 let selector = target.selector();

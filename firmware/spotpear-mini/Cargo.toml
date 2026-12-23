@@ -12,6 +12,10 @@ console = "usb-serial-jtag"
 default = "example:spotpear-mini-monitor"
 aliases = { mini-v1 = "bin:spotpear-mini-v1", system = "example:spotpear-mini-monitor" }
 
+# 40 + 3 IRQs per second.
+[package.metadata.board.tests."bin:spotpear-mini-v1"]
+irqs_per_second = 43
+
 [[bin]]
 name = "spotpear-mini-v1"
 path = "src/main.rs"
@@ -25,6 +29,7 @@ path = "examples/monitor.rs"
 atomic-waker = "1.1"
 embassy-executor.workspace = true
 embassy-time.workspace = true
+led.workspace = true
 p4-v1.workspace = true
 p4-runtime.workspace = true
 power-management.workspace = true

@@ -83,6 +83,23 @@ pub(crate) fn preflight(
     Ok(mac)
 }
 
+/// Proof that the selected application, not just its partition table, matched.
+/// Interactive diagnostics may send credentials only after this check.
+pub(crate) struct Installed(());
+
+pub(crate) fn verify_installed(device: &mut Flasher, app: &Segment<'_>) -> Result<Installed> {
+    verify_image(app.data(), device.checksum_md5(app.addr, app.size())?)?;
+    Ok(Installed(()))
+}
+
+pub(crate) fn verify_image(app: &[u8], actual: u128) -> Result<()> {
+    ensure!(
+        Md5::digest(app)[..] == actual.to_be_bytes(),
+        "application differs from ELF; refusing diagnostics"
+    );
+    Ok(())
+}
+
 pub(crate) struct Progress {
     start: Instant,
     bar: Option<cli::EspflashProgress>,

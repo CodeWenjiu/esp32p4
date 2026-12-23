@@ -7,13 +7,13 @@ use espflash::cli::monitor::parser::InputParser;
 use miette::{IntoDiagnostic, Result, ensure};
 use serialport::SerialPort;
 use std::{
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal},
     time::{Duration, Instant},
 };
 use wireless::provision::{self, Frame};
 use zeroize::Zeroizing;
 
-use crate::capture;
+use crate::capture::{self, Framed};
 
 const READY: &str = "AIC: Wi-Fi provisioning ready v1\r\n";
 const BLE_READY: &str = "BLE: ready v1";
@@ -32,7 +32,7 @@ const DOWNLOAD_PASSED_SDIO20: &str = "DOWNLOAD: PASS SDIO20\r\n";
 const DOWNLOAD_PASSED_SDIO40: &str = "DOWNLOAD: PASS SDIO40\r\n";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Check {
+pub(crate) enum Check {
     Lan(u8),
     Bench(u8),
     Board(Frame),
@@ -49,7 +49,7 @@ fn prompt() -> Result<String> {
     term.read_secure_line().into_diagnostic()
 }
 
-pub(super) fn profile(
+pub(crate) fn profile(
     ssid: &str,
     password: Option<String>,
     check: Option<&Check>,
@@ -105,51 +105,13 @@ fn derive(ssid: &[u8], password: &[u8]) -> Result<Frame> {
     provision::encode(ssid, &pmk).ok_or_else(|| miette::miette!("invalid SSID length"))
 }
 
-// EspDefmt also prints plain UART bytes. Only let complete esp-println frames
-// reach it here, so a raw boot log cannot trigger a write or echo a profile.
-#[derive(Default)]
-pub(crate) struct Framed<P> {
-    parser: P,
-    pending: Vec<u8>,
-}
-impl<P: InputParser> InputParser for Framed<P> {
-    fn feed(&mut self, bytes: &[u8], out: &mut dyn Write) {
-        for &byte in bytes {
-            match (self.pending.len(), byte) {
-                (0, 0xff) | (1, 0) => self.pending.push(byte),
-                (0, _) | (1, 0xff) | (2, 0) => (),
-                (1, _) => self.pending.clear(),
-                (_, 0) => {
-                    self.pending.push(byte);
-                    self.parser.feed(&self.pending, out);
-                    self.pending.clear();
-                }
-                (4096, _) => self.pending.clear(),
-                _ => self.pending.push(byte),
-            }
-        }
-    }
-}
-
 fn has_marker(text: &str, marker: &str) -> bool {
     let marker = marker.trim_end_matches(['\r', '\n']);
-    text.lines().any(|line| {
-        line == marker
-            || line
-                .strip_prefix('[')
-                .and_then(|rest| rest.split_once("] "))
-                .is_some_and(|(_, message)| message == marker)
-    })
+    text.lines()
+        .any(|line| line == marker || super::message(line) == marker)
 }
 
 impl<P: InputParser> Framed<P> {
-    pub(crate) fn new(parser: P) -> Self {
-        Self {
-            parser,
-            pending: Vec::new(),
-        }
-    }
-
     fn wait_for(
         &mut self,
         serial: &mut dyn SerialPort,
@@ -181,9 +143,12 @@ impl<P: InputParser> Framed<P> {
     }
 }
 
-pub(super) struct CheckedProfile(Frame, Option<Vec<u8>>);
+pub(super) struct Profile(Frame, Option<Vec<u8>>);
 
-impl CheckedProfile {
+impl Profile {
+    pub(super) fn new(frame: Frame) -> Self {
+        Self(frame, None)
+    }
     pub(super) fn attach_combo(&mut self, bundle: Vec<u8>) -> Result<()> {
         ensure!(
             provision::BleRequest::decode_combo(&self.0).is_some()
@@ -195,26 +160,11 @@ impl CheckedProfile {
     }
 }
 
-pub(super) fn verify(profile: Frame, app: &[u8], actual: u128) -> Result<CheckedProfile> {
-    verify_image(app, actual)?;
-    Ok(CheckedProfile(profile, None))
-}
-
-pub(super) fn verify_image(app: &[u8], actual: u128) -> Result<()> {
-    use md5::{Digest, Md5};
-    ensure!(
-        Md5::digest(app)[..] == actual.to_be_bytes(),
-        "application differs from ELF; refusing UART request"
-    );
-    Ok(())
-}
-
 pub(super) fn run(
     serial: &mut dyn SerialPort,
     parser: impl InputParser,
-    CheckedProfile(profile, bundle): CheckedProfile,
+    Profile(profile, bundle): Profile,
     duration: Duration,
-    expect: Option<&str>,
     check: Option<Check>,
 ) -> Result<()> {
     let mut parser = Framed::new(parser);
@@ -302,22 +252,22 @@ pub(super) fn run(
             return Ok(());
         }
         Some(Check::Lan(rounds)) => {
-            return crate::wifi::check::run(serial, &mut parser, remaining(), rounds, RECEIVED);
+            return check::run(serial, &mut parser, remaining(), rounds, RECEIVED);
         }
         Some(Check::Bench(rounds)) => {
-            return crate::wifi::check::bench(serial, &mut parser, remaining(), rounds, RECEIVED);
+            return check::bench(serial, &mut parser, remaining(), rounds, RECEIVED);
         }
         None => {}
     }
     parser.wait_for(serial, remaining().min(Duration::from_secs(3)), RECEIVED)?;
-    capture::run(serial, &mut parser, remaining(), expect, io::stdout())
+    capture::run(serial, &mut parser, remaining(), None, io::stdout())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(unix)]
-    use std::io::Read;
+    use std::io::{Read, Write};
 
     #[cfg(unix)]
     struct Passthrough;
@@ -343,14 +293,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn checked(frame: provision::Frame) -> CheckedProfile {
-        use md5::{Digest, Md5};
-        let app = b"application";
-        verify(frame, app, u128::from_be_bytes(Md5::digest(app).into())).unwrap()
+    fn checked(frame: provision::Frame) -> Profile {
+        Profile::new(frame)
     }
 
     #[cfg(unix)]
-    fn checked_reset() -> CheckedProfile {
+    fn checked_reset() -> Profile {
         checked(provision::sdio_reset())
     }
 
@@ -366,12 +314,10 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn checked_self() -> CheckedProfile {
-        use md5::{Digest, Md5};
-        let app = b"application";
+    fn checked_self() -> Profile {
         let mut frame = provision::encode(b"Test", &[5; 32]).unwrap();
         assert!(provision::enable_self_check(&mut frame));
-        verify(frame, app, u128::from_be_bytes(Md5::digest(app).into())).unwrap()
+        Profile::new(frame)
     }
 
     #[cfg(unix)]
@@ -397,7 +343,6 @@ mod tests {
             Passthrough,
             checked_self(),
             duration,
-            None,
             Some(Check::Board(targets)),
         );
         assert_eq!(responder.join().unwrap().bytes_to_read().unwrap(), 0);
@@ -407,28 +352,18 @@ mod tests {
     #[cfg(unix)]
     const FIRMWARE_ERROR: &str = "[\x1b[31mERROR\x1b[0m] AIC: UART RX failed\r\n";
 
-    #[test]
-    fn refuses_different_application() {
-        let frame = provision::encode(b"Test", &[5; 32]).unwrap();
-        assert!(verify(frame, b"application", 0).is_err());
-    }
-
     #[cfg(unix)]
     #[test]
     fn raw_ready_text_never_triggers_profile_write() {
         use espflash::cli::monitor::parser::serial::Serial;
-        use md5::{Digest, Md5};
         let (mut client, mut peer) = serialport::TTYPort::pair().unwrap();
-        let frame = provision::encode(b"Test", &[5; 32]).unwrap();
-        let app = b"application";
-        let checked = verify(frame, app, u128::from_be_bytes(Md5::digest(app).into())).unwrap();
+        let checked = Profile::new(provision::encode(b"Test", &[5; 32]).unwrap());
         peer.write_all(READY.as_bytes()).unwrap();
         let err = run(
             &mut client,
             Serial,
             checked,
             Duration::from_millis(30),
-            None,
             None,
         )
         .unwrap_err();
@@ -476,7 +411,6 @@ mod tests {
             profile,
             Duration::from_secs(3),
             None,
-            None,
         )
         .unwrap_err();
         responder.join().unwrap();
@@ -519,7 +453,6 @@ mod tests {
                 checked(frame),
                 Duration::from_secs(2),
                 None,
-                None,
             )
             .unwrap();
             assert_eq!(responder.join().unwrap().bytes_to_read().unwrap(), 0);
@@ -556,7 +489,6 @@ mod tests {
                 checked(frame.clone()),
                 Duration::from_millis(80),
                 None,
-                None,
             )
             .unwrap_err();
             assert!(
@@ -585,7 +517,6 @@ mod tests {
             checked(frame),
             Duration::from_secs(2),
             None,
-            None,
         )
         .unwrap();
         assert_eq!(responder.join().unwrap().bytes_to_read().unwrap(), 0);
@@ -613,7 +544,6 @@ mod tests {
             checked_reset(),
             Duration::from_secs(2),
             None,
-            None,
         )
         .unwrap();
         let peer = responder.join().unwrap();
@@ -630,7 +560,6 @@ mod tests {
             Passthrough,
             checked_reset(),
             Duration::from_millis(50),
-            None,
             None,
         )
         .unwrap_err();
@@ -660,7 +589,6 @@ mod tests {
             checked(timing_frame()),
             Duration::from_secs(2),
             None,
-            None,
         )
         .unwrap();
         assert_eq!(responder.join().unwrap().bytes_to_read().unwrap(), 0);
@@ -686,7 +614,6 @@ mod tests {
             checked(timing_frame()),
             Duration::from_millis(150),
             None,
-            None,
         )
         .unwrap_err();
         assert!(err.to_string().contains("timed out"));
@@ -706,7 +633,6 @@ mod tests {
             checked_reset(),
             Duration::from_millis(150),
             None,
-            None,
         )
         .unwrap_err();
         assert!(err.to_string().contains("timed out"));
@@ -725,7 +651,6 @@ mod tests {
             Passthrough,
             checked_reset(),
             Duration::from_secs(2),
-            None,
             None,
         )
         .unwrap_err();
@@ -752,7 +677,6 @@ mod tests {
             Passthrough,
             checked_reset(),
             Duration::from_secs(2),
-            None,
             None,
         )
         .unwrap_err();
@@ -786,7 +710,6 @@ mod tests {
             Passthrough,
             checked_self(),
             Duration::from_secs(2),
-            None,
             Some(Check::Board(targets)),
         )
         .unwrap();
@@ -814,7 +737,6 @@ mod tests {
             Passthrough,
             checked_self(),
             Duration::from_secs(2),
-            None,
             Some(Check::Board(targets)),
         )
         .unwrap_err();
@@ -845,7 +767,6 @@ mod tests {
             Passthrough,
             checked_self(),
             Duration::from_secs(1),
-            None,
             Some(Check::Board(targets)),
         )
         .unwrap_err();
@@ -877,7 +798,6 @@ mod tests {
             Passthrough,
             checked_self(),
             Duration::from_secs(2),
-            None,
             Some(Check::Board(targets)),
         )
         .unwrap();
@@ -961,7 +881,6 @@ mod tests {
             Passthrough,
             checked_self(),
             Duration::from_millis(150),
-            None,
             Some(Check::Board(targets)),
         )
         .unwrap_err();
@@ -984,24 +903,5 @@ mod tests {
         );
         assert!(derive(b"IEEE", &[1; 7]).is_err());
         assert!(derive(b"IEEE", &[1; 64]).is_err());
-    }
-
-    #[test]
-    fn excludes_unframed_markers_and_handles_split_delimiters() {
-        #[derive(Default)]
-        struct Echo;
-        impl InputParser for Echo {
-            fn feed(&mut self, data: &[u8], out: &mut dyn Write) {
-                out.write_all(data).unwrap();
-            }
-        }
-        let mut parser = Framed::<Echo>::default();
-        let mut output = Vec::new();
-        parser.feed(READY.as_bytes(), &mut output);
-        parser.feed(b"\xff", &mut output);
-        parser.feed(b"\0abc", &mut output);
-        assert!(output.is_empty());
-        parser.feed(b"\0raw", &mut output);
-        assert_eq!(output, b"\xff\0abc\0");
     }
 }

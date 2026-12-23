@@ -36,6 +36,7 @@ fn target(package_id: &str, package: &str, kind: &str, name: &str) -> Target {
         package_id: package_id.to_owned(),
         kind: kind.to_owned(),
         name: name.to_owned(),
+        test: None,
     }
 }
 
@@ -494,4 +495,117 @@ fn hardware_defaults_validates_and_merges() {
     let mut bad_console = flash;
     bad_console["metadata"]["board"]["console"] = json!("uart");
     assert!(parse(ws(vec![bad_console, console])).is_err());
+}
+
+#[test]
+fn attaches_tests_per_board_without_cross_board_leakage() {
+    let package = pkg(
+        "w/tst",
+        "firmware-tst",
+        json!([
+            {
+                "name": "lines",
+                "aliases": {"probe": "example:tst-probe"},
+                "tests": {
+                    "example:tst-probe": {
+                        "pass": ["  math: done  ", "booted"],
+                        "timeout_ms": 6000,
+                    },
+                },
+            },
+            {
+                "name": "heartbeat",
+                "aliases": {"probe": "example:tst-probe"},
+                "tests": {
+                    "example:tst-probe": {"irqs_per_second": 43},
+                },
+            },
+            {
+                "name": "plain",
+                "aliases": {"probe": "example:tst-probe"},
+            },
+            {
+                "name": "bin-test",
+                "tests": {
+                    "bin:firmware-tst": {"irqs_per_second": 7},
+                },
+            },
+        ]),
+        vec![exe("firmware-tst", "bin"), exe("tst-probe", "example")],
+    );
+    let catalog = parse(ws(vec![package])).unwrap();
+    assert_eq!(
+        catalog.resolve("lines", "probe").unwrap().test,
+        Some(Test::Lines {
+            pass: vec!["math: done".into(), "booted".into()],
+            timeout_ms: std::num::NonZeroU32::new(6000).unwrap(),
+        })
+    );
+    assert_eq!(
+        catalog.resolve("heartbeat", "probe").unwrap().test,
+        Some(Test::Heartbeat {
+            irqs_per_second: std::num::NonZeroU32::new(43).unwrap(),
+        })
+    );
+    assert_eq!(catalog.resolve("plain", "probe").unwrap().test, None);
+    assert_eq!(
+        catalog
+            .resolve("bin-test", "bin:firmware-tst")
+            .unwrap()
+            .test,
+        Some(Test::Heartbeat {
+            irqs_per_second: std::num::NonZeroU32::new(7).unwrap(),
+        })
+    );
+}
+
+#[test]
+fn rejects_invalid_test_declarations() {
+    let board_with = |tests: Value| {
+        pkg(
+            "w/bad",
+            "firmware-bad",
+            json!({
+                "name": "bad",
+                "aliases": {"probe": "example:bad-probe"},
+                "tests": tests,
+            }),
+            vec![exe("firmware-bad", "bin"), exe("bad-probe", "example")],
+        )
+    };
+    let rejects = |tests: Value| {
+        let package = board_with(tests);
+        assert!(parse(ws(vec![package])).is_err());
+    };
+
+    for key in ["probe", "example:missing", "wifi", "bin:missing"] {
+        rejects(json!({key: {"irqs_per_second": 1}}));
+    }
+    for test in [
+        json!({"pass": [], "timeout_ms": 100}),
+        json!({"pass": [""], "timeout_ms": 100}),
+        json!({"pass": ["   "], "timeout_ms": 100}),
+        json!({"pass": ["a\nb"], "timeout_ms": 100}),
+        json!({"pass": ["a\rb"], "timeout_ms": 100}),
+        json!({"pass": ["a", " a "], "timeout_ms": 100}),
+        json!({"pass": ["a"], "timeout_ms": 0}),
+        json!({"pass": ["a"]}),
+        json!({"pass": ["a"], "timeout_ms": 100, "extra": true}),
+        json!({"pass": "a", "timeout_ms": 100}),
+        json!({"timeout_ms": 100}),
+        json!({"irqs_per_second": 0}),
+        json!({"irqs_per_second": 1, "extra": true}),
+        json!({}),
+        json!({"irqs_per_second": "1"}),
+    ] {
+        rejects(json!({"example:bad-probe": test}));
+    }
+
+    let mut hidden = board_with(json!({"example:hidden": {"irqs_per_second": 1}}));
+    hidden["metadata"]["board"]["targets"] = json!(["example:bad-probe"]);
+    hidden["targets"]
+        .as_array_mut()
+        .unwrap()
+        .push(exe("hidden", "example"));
+    assert!(parse(ws(vec![hidden])).is_err());
 }

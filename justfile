@@ -1,6 +1,6 @@
 set positional-arguments
 
-host := '--locked --target host-tuple -p bluetooth -p board -p board-core -p coprocessor -p demo-ui -p display -p firmware-common -p firmware-coprocessor -p network -p p4-graphics -p p4-runtime -p p4-system -p p4-v1 -p power-management -p ram-hot -p settings -p slint-backend -p touch -p wireless -p p4'
+host := '--locked --target host-tuple -p bluetooth -p board -p board-core -p coprocessor -p demo-ui -p display -p firmware-common -p firmware-coprocessor -p led -p network -p p4-graphics -p p4-runtime -p p4-system -p p4-v1 -p power-management -p ram-hot -p settings -p slint-backend -p touch -p wireless -p p4'
 firmware := '--locked --workspace --exclude p4'
 
 [private]

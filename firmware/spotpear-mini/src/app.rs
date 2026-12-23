@@ -1,7 +1,18 @@
-use crate::{dma_probe::Probe, telemetry, ticks::Ticks, usb};
-use core::{arch::global_asm, panic::PanicInfo};
+use crate::{
+    dma_probe::Probe,
+    glow::{self, Glow},
+    telemetry,
+    ticks::Ticks,
+    usb,
+};
+use core::{
+    arch::global_asm,
+    panic::PanicInfo,
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+};
 
 use embassy_time::{Duration, Instant, Ticker, Timer, with_deadline};
+use led::{Rgb, ws2812b};
 use p4_runtime::{Hart, TaskTime};
 use p4_v1::{Power, Sensor, Startup, Usb, Watchdog, memory, micros};
 use power_management::Speed;
@@ -10,6 +21,54 @@ use static_cell::StaticCell;
 static MONITOR: TaskTime = TaskTime::new();
 static SYSTEM: TaskTime = TaskTime::new();
 static TICKS: Ticks = Ticks::new();
+
+const RGB_DATA: usize = 10;
+const BOOT_BUTTON: usize = 35;
+
+// Only the system task waits on TICKS. The animation consumes its verdict,
+// never the worker's waker. A missing verdict must not leave a live-looking LED.
+const GOOD: u8 = 1;
+const FAILED: u8 = 2;
+static VERDICT: AtomicU8 = AtomicU8::new(0);
+static RMT_OK: AtomicBool = AtomicBool::new(false);
+
+#[embassy_executor::task]
+async fn indicator(mut tx: p4_v1::rmt::Tx, gpio: p4_v1::Gpio) {
+    let mut glow = Glow::default();
+    let mut status = 0;
+    let mut expires = Instant::now() + Duration::from_secs(1);
+    let period = Duration::from_micros(1_000_000 / u64::from(glow::FPS));
+    // Place frames halfway between the 250/500/1000 ms diagnostic deadlines.
+    let mut at = Instant::now() + period / 2;
+    let mut sent = false;
+    loop {
+        Timer::at(at).await;
+        let now = Instant::now();
+        at += period;
+        if at <= now {
+            at = now + period;
+        }
+        let update = VERDICT.swap(0, Ordering::Relaxed);
+        if update != 0 {
+            status = update;
+            expires = now + Duration::from_millis(1250);
+        } else if now >= expires {
+            status = FAILED;
+        }
+        let color = match status {
+            GOOD => glow.next(gpio.is_low(BOOT_BUTTON)),
+            FAILED => Rgb::new(8, 0, 0),
+            _ => Rgb::OFF,
+        };
+        if tx.try_send(&ws2812b::frame(color)).is_err() {
+            RMT_OK.store(false, Ordering::Relaxed);
+            return;
+        }
+        // try_send verifies TX_END for the preceding frame, not the first one.
+        RMT_OK.store(sent, Ordering::Relaxed);
+        sent = true;
+    }
+}
 
 struct Boot {
     id: Option<u32>,
@@ -58,6 +117,9 @@ extern "C" fn run(flash: u32) -> ! {
     // own stack and entry in mini.x/start.S and both FROM_CPU lines reserved.
     let (mut startup, parts) = unsafe { Startup::init() };
     let watchdog = parts.watchdog;
+    let mut gpio = parts.gpio;
+    gpio.input_pull_up(BOOT_BUTTON);
+    let tx = startup.rmt_tx(parts.rmt, &mut gpio, RGB_DATA);
     static PORT: StaticCell<Usb> = StaticCell::new();
     let port: &'static Usb = PORT.init(parts.usb);
     let id = startup.flash_id(parts.flash);
@@ -120,6 +182,7 @@ extern "C" fn run(flash: u32) -> ! {
         worker.spawn(worker_ticks().expect("one worker"));
         spawner.spawn(monitor(port, watchdog, flash != 0, sensor, power).expect("one monitor"));
         spawner.spawn(system(port, boot, slot, probe, power).expect("one system task"));
+        spawner.spawn(indicator(tx, gpio).expect("one RGB indicator"));
     })
 }
 
@@ -195,14 +258,19 @@ async fn system(
             let next = with_deadline(deadline, TICKS.after(ticks)).await;
             // A pending value first noticed by the timeout poll is not proof
             // that the worker's cross-hart wake actually reached this task.
-            let timely = Instant::now() < deadline;
+            let healthy = Instant::now() < deadline && next == Ok(ticks.wrapping_add(1));
+            VERDICT.store(if healthy { GOOD } else { FAILED }, Ordering::Relaxed);
             Timer::at(deadline).await;
             deadline += Duration::from_secs(1);
-            if !timely || next != Ok(ticks.wrapping_add(1)) {
+            if !healthy {
                 usb::report(port, format_args!("fail=core1:tick"));
                 continue;
             }
             ticks = ticks.wrapping_add(1);
+            if !RMT_OK.load(Ordering::Relaxed) {
+                usb::report(port, format_args!("fail=rmt:tx"));
+                continue;
+            }
             let (used, total) = memory::sram();
             let (sp, stack) = p4_runtime::stack_usage();
             let counters = [MONITOR.micros(), SYSTEM.micros()];
@@ -226,7 +294,7 @@ async fn system(
                 1 => usb::report(
                     port,
                     format_args!(
-                        "sram={used}/{total} sp={sp}/{stack} peak={}",
+                        "sram={used}/{total} sp={sp}/{stack} peak={} rmt=ok",
                         memory::stack_peak()
                     ),
                 ),

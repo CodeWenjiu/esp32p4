@@ -6,6 +6,7 @@
 mod app;
 #[cfg(not(test))]
 mod dma_probe;
+mod glow;
 mod telemetry;
 mod ticks;
 #[cfg(not(test))]

@@ -20,6 +20,8 @@ mod clock_plan;
 #[cfg(target_os = "none")]
 pub mod dma;
 #[cfg(target_os = "none")]
+mod gpio;
+#[cfg(target_os = "none")]
 mod interrupt;
 #[cfg(target_os = "none")]
 pub mod memory;
@@ -27,6 +29,8 @@ pub mod memory;
 mod psram;
 #[cfg(target_os = "none")]
 mod random;
+#[cfg(any(target_os = "none", test))]
+pub mod rmt;
 #[cfg(target_os = "none")]
 mod sensor;
 #[cfg(target_os = "none")]
@@ -43,6 +47,7 @@ mod worker;
 #[cfg(target_os = "none")]
 pub use {
     clock::measure_mhz,
+    gpio::Gpio,
     interrupt::{LINE as TIMER_LINE, current_hart, ipi_interrupts, timer_interrupts},
     psram::Memory,
     sensor::Sensor,

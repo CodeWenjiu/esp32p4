@@ -4,6 +4,9 @@ use clap::{
     CommandFactory, FromArgMatches,
     builder::{OsStr, Resettable},
 };
+use wireless::provision::{self, Frame, SdioTiming};
+
+use crate::diagnostics::radio::Check;
 
 use super::*;
 
@@ -85,6 +88,81 @@ fn ram_requires_a_named_target_and_never_accepts_an_external_elf() {
     reject_words("ram spotpear-mini");
     reject_words("ram spotpear-mini mini-v1 --elf arbitrary.elf");
     reject_words("ram spotpear-mini mini-v1 --stub");
+}
+
+#[test]
+fn test_command_is_a_workspace_test_without_flash_options() {
+    let cli = parse(&words(
+        "--port /dev/ttyUSB0 --baud 460800 test espp4-a math --release",
+    ))
+    .unwrap();
+    assert_eq!(
+        (cli.port.as_deref(), cli.baud),
+        (Some("/dev/ttyUSB0"), 460_800)
+    );
+    let r = cli.command.request().unwrap();
+    assert_eq!(r.action, Action::Test);
+    assert_eq!(
+        r.source,
+        Source {
+            board: Some("espp4-a".into()),
+            app: Some("math".into()),
+            elf: None,
+            release: true,
+        }
+    );
+    assert_eq!(
+        (r.mode, r.duration, r.expect.as_ref(), r.provision.as_ref()),
+        (FlashMode::Auto, None, None, None)
+    );
+    assert!(!r.use_stub(u32::MAX));
+    assert!(!Action::Test.updates());
+    for cmd in [
+        "test",
+        "test b --elf /tmp/a.elf",
+        "test b --capture-ms 1000",
+        "test b --expect READY",
+        "test b --flash-mode stub",
+        "test b --app math",
+        "test b --survey",
+    ] {
+        reject_words(cmd);
+    }
+    assert!(parse(&words("test b")).is_ok());
+    assert!(parse(&words("test b app --release")).is_ok());
+}
+
+#[test]
+fn only_flash_and_run_update_the_device() {
+    for (action, updates) in [
+        (Action::Check, false),
+        (Action::Ram, false),
+        (Action::Test, false),
+        (Action::Flash, true),
+        (Action::Run, true),
+        (Action::Probe, false),
+        (Action::Monitor, false),
+    ] {
+        assert_eq!(action.updates(), updates, "{action:?}");
+    }
+}
+
+#[test]
+fn run_leaves_default_monitoring_to_the_image_backend() {
+    let r = req_words("run spotpear-mini mini-v1").unwrap();
+    assert_eq!(
+        (r.action, r.duration, r.expect.as_deref(), r.provision),
+        (Action::Run, None, None, None)
+    );
+    assert_eq!(
+        req_words("run spotpear-mini mini-v1 --capture-ms 250")
+            .unwrap()
+            .duration,
+        Some(Duration::from_millis(250))
+    );
+    assert!(req_words("run spotpear-mini mini-v1 --expect READY").is_err());
+    assert_eq!(req_words("run spotpear-mini").unwrap().duration, None);
+    assert_eq!(req_words("run b").unwrap().duration, None);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! The early Mini is not an esp-hal target. Package only its application;
 //! never feed this image or espflash's default partition table to v3 preflight.
-use std::{io, path::Path, time::Duration};
+use std::{io, time::Duration};
 
 use espflash::{
     cli::monitor::parser::serial::Serial,
@@ -19,10 +19,11 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     capture,
-    cli::{Action, FlashMode as Loader, Request},
+    cli::{Action, FlashMode as Loader, Request, Resolved},
     devices,
-    ram::{BASE, MAX_PAYLOAD, app_receipts},
-    workspace::board::{Console, Hardware},
+    diagnostics::heartbeat,
+    ram::{BASE, MAX_PAYLOAD},
+    workspace::board::{Console, Test},
 };
 
 #[path = "mini_v1_update.rs"]
@@ -59,9 +60,10 @@ impl Image<'_> {
         &self,
         request: &Request,
         port: Option<&str>,
-        binding_path: Option<&Path>,
-        hardware: Hardware,
+        resolved: &Resolved,
     ) -> Result<()> {
+        let binding_path = resolved.binding.as_deref();
+        let hardware = resolved.hardware;
         // The v1.3 ROM aliases Flash addresses above 16 MiB. Only the
         // revision-specific RAM stub can check the entire 32 MiB backup.
         ensure!(
@@ -89,16 +91,26 @@ impl Image<'_> {
         let port = port.ok_or_else(|| miette!("mini-v1 requires --port or ESPFLASH_PORT"))?;
         let file = binding_path.ok_or_else(|| miette!("missing Mini binding path"))?;
         let binding = devices::Binding::load(Some(file))?;
+        let heartbeat = || match resolved.test.as_ref() {
+            Some(Test::Heartbeat { irqs_per_second }) => Ok(*irqs_per_second),
+            _ => Err(miette!(
+                "missing heartbeat test in package.metadata.board.tests"
+            )),
+        };
         if request.action == Action::Ram {
-            return crate::ram::run(&self.ram, port, binding.as_ref());
+            return crate::ram::run(&self.ram, port, binding.as_ref(), heartbeat()?);
         }
+        let test = (request.action == Action::Test)
+            .then(heartbeat)
+            .transpose()?;
+        let duration = request
+            .duration
+            .or_else(|| (request.action == Action::Run).then_some(Duration::from_secs(10)));
         let capture_text = |serial: &mut dyn serialport::SerialPort| {
             capture::run(
                 serial,
                 &mut Serial,
-                request
-                    .duration
-                    .ok_or_else(|| miette!("missing capture duration"))?,
+                duration.ok_or_else(|| miette!("missing capture duration"))?,
                 request.expect.as_deref(),
                 io::stdout().lock(),
             )
@@ -109,7 +121,7 @@ impl Image<'_> {
         }
 
         let mut progress = super::Progress::new();
-        let updating = matches!(request.action, Action::Flash | Action::Run);
+        let updating = request.action.updates();
         let (mut device, update) = devices::checked_usb_flash(
             port,
             binding.as_ref(),
@@ -122,6 +134,9 @@ impl Image<'_> {
                 ));
                 let factory = read_layout(device, updating)?;
                 progress.log(format_args!("original Mini bootloader and partition table verified; factory MD5 {factory:032x}"));
+                if test.is_some() {
+                    super::verify_installed(device, &self.app)?;
+                }
                 let update = if updating {
                     let update = update::Update::prepare(&self.app, file, serial, factory)?;
                     update.check_preserved(|addr, size| Ok(device.checksum_md5(addr, size)?))?;
@@ -151,12 +166,11 @@ impl Image<'_> {
         rom.set_timeout(Duration::from_millis(50))?;
         rom.reset()?;
         let mut serial = rom.into_serial();
-        if request.duration.is_some() {
-            return capture_text(&mut serial);
-        }
-        if request.action == Action::Run {
-            app_receipts(&mut serial).wrap_err("Flash verified, but Mini boot test failed")?;
+        if let Some(irqs) = test {
+            heartbeat::check(&mut serial, heartbeat::APP, irqs)?;
             progress.log("Mini Flash boot passed: 10 SYSTIMER / IRQ / WFI intervals");
+        } else if duration.is_some() {
+            return capture_text(&mut serial);
         }
         Ok(())
     }

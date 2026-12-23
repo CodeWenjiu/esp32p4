@@ -1,5 +1,5 @@
 //! PC as host, ESP32-P4 as a reference coprocessor.
-use crate::{capture, wifi::Framed};
+use crate::capture::{self, Framed};
 use coprocessor::{
     CAP_CHECKSUM, CAP_PACKETS, CAP_STATUS, CAP_SURVEY, Client, Denial, Frame, Link, MAX_PAYLOAD,
     REVISION, Reply, Request, SessionError,
@@ -31,14 +31,8 @@ fn records(text: &str, queue: &mut VecDeque<Record>) -> Result<()> {
         let Some((kind, bytes)) = message.strip_suffix(']').and_then(|s| s.split_once(" [")) else {
             bail!("unexpected coprocessor message; update the example");
         };
-        let mut data = Vec::new();
-        for part in bytes.split(", ") {
-            ensure!(
-                part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit()),
-                "invalid coprocessor byte"
-            );
-            data.push(u8::from_str_radix(part, 16).into_diagnostic()?);
-        }
+        let data = capture::parse_hex_list(bytes)
+            .map_err(|_| miette::miette!("invalid coprocessor byte"))?;
         queue.push_back(match kind {
             "frame" if queue.is_empty() => Record::Control(
                 data.try_into()

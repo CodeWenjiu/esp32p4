@@ -28,6 +28,8 @@ impl Watchdog {
 
 /// Optional devices. Taking a token does not power up its peripheral.
 pub struct Parts {
+    pub gpio: crate::Gpio,
+    pub rmt: esp32p4::RMT,
     pub dma: esp32p4::AXI_DMA,
     pub usb: Usb,
     pub watchdog: Watchdog,
@@ -83,6 +85,12 @@ impl Startup {
                 dual: false,
             };
             let parts = Parts {
+                gpio: crate::Gpio::new(
+                    esp32p4::GPIO::steal(),
+                    esp32p4::IO_MUX::steal(),
+                    esp32p4::LP_IO_MUX::steal(),
+                ),
+                rmt: esp32p4::RMT::steal(),
                 dma: esp32p4::AXI_DMA::steal(),
                 usb: Usb(esp32p4::USB_DEVICE::steal()),
                 watchdog: Watchdog(LP_WDT::steal()),
@@ -113,6 +121,16 @@ impl Startup {
         let spawner = crate::worker::start(&self.hp, &self.pmu)?;
         self.dual = true;
         Ok(spawner)
+    }
+
+    /// Reserve the RMT group for one-shot transmission on channel zero.
+    pub fn rmt_tx(
+        &mut self,
+        regs: esp32p4::RMT,
+        gpio: &mut crate::Gpio,
+        pin: usize,
+    ) -> crate::rmt::Tx {
+        crate::rmt::Tx::new(regs, &self.hp, gpio, pin)
     }
 
     /// Reserve AXI DMA for memory copies. The AHB peripheral DMA is independent.

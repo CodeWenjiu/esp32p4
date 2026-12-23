@@ -120,6 +120,7 @@ mod tests {
             package_id: "id".into(),
             kind: "example".into(),
             name: "demo".into(),
+            test: None,
         };
         let message = |id: &str, kind: &str, name: &str, path: Option<&str>| {
             serde_json::json!({"reason":"compiler-artifact", "package_id":id, "target":{"kind":[kind], "name":name},"executable":path,"fresh":true}).to_string()

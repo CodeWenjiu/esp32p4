@@ -24,7 +24,7 @@ just p4 combo-check DIR      # 离线解析本地 SiFli af8bdb4a U02C 八个 .h 
 
 板型由工作区成员的 `package.metadata.board` 声明，和 Cargo 默认构建成员无关；[一个板型可用多个包，一个包也能为多块板提供目标](docs/board.md#板型与应用声明)。`firmware/` 仅保留 `espp4-a`、`spotpear-mini`、`coprocessor` 三个包。板型 `espp4-a` 的默认且唯一 bin 是 `firmware/espp4-a/src/main.rs`（`bin:espp4-a-beat`；`firmware`、`beat`、`ui` 均选中它）；监控示例在 `firmware/espp4-a/examples/monitor.rs`（target `p4-monitor`，别名 `system`）。`firmware/spotpear-mini`（包 `firmware-spotpear-mini`）提供 v1.3 专用 bin `spotpear-mini-v1`（别名 `mini-v1`）和 v3.x 监控示例 `firmware/spotpear-mini/examples/monitor.rs`（target `spotpear-mini-monitor`，别名 `system` 且为 Mini 默认；v1.3 须显式选 `mini-v1`）。其余示例在 `firmware/espp4-a`，可用 `async`、`display`、`math`、`sdio`、`aic`、`wifi`、`hci`、`ble`、`ble-virtual`、`combo-virtual`、`coprocessor`、`bt-preflight`、`bt-rom` 或 `example:<原名>` 选择。两个监控示例共用 `firmware_common::monitor::run(system, soc, board::dropped_log_frames)`。CLI 默认 debug，推荐 `just p4 run espp4-a --release`。
 
-**`just p4 run` 和 `just p4 flash` 都会烧录设备**（`just p4 run` 烧录后继续监视，`just p4 flash` 不监视；`just p4 probe` 复位但不烧录）。操作设备前先完成下节检查。
+**`just p4 run` 和 `just p4 flash` 都会烧录设备**（`run` 烧录后继续监视且不再自动验收，`flash` 不监视；`probe` 复位但不烧录）。`just p4 test <板型> [应用] [--release]` 需明确复位许可且只用工作区构建；先复位进入 ROM 再核对设备与已装应用镜像，通过后才进入验收，不写 Flash、不创建绑定（Mini 仍须显式端口）。验收元数据与规则见[板型与应用声明](docs/board.md#板型与应用声明)。`just p4 ram` 仍执行严格验收并尝试复位恢复。操作设备前先完成下节检查。
 
 ## 安全前置：确认版本、备份和分区兼容
 
@@ -43,9 +43,9 @@ nix shell nixpkgs#espflash -c espflash board-info
 
 **已接入的 Spotpear Mini 是 v1.3，不能烧录默认的 `system`（v3.x）监控镜像。** 请用 `just p4 check spotpear-mini mini-v1 --release` 离线检查。
 
-`mini-v1` 的 `ram` 和 `run` 使用同一 ELF。`ram` 复位后从 SRAM 临时运行，不写 Flash；`run` 更新 factory 并复位到原厂引导程序。双核版本的 SRAM 下载和 Flash 启动均已实测：连续 10 个 1 s 区间每区间 3 个 SYSTIMER 中断（监控、诊断上报和 worker tick），63 字节 `d2=` 心跳，主机另核对 `core1=ok`（实测示例 `ticks=6 ipi=13/7`，要求 ticks 与两侧 IPI 均 ≥3）与 `dma=1` / `dma=ok irq=5`，验证了 90/180/360 MHz 动态调频、32 MiB PSRAM、硬件 SHA-256、AES-128/256 与 ECO1 AXI DMA；按秒报告[芯片温度、当前主频、空闲时间及 p4-sys 诊断](docs/p4-revisions.md#mini-v1-采样字段)，主机验收时计算启动核忙碌占比。设备操作只接受工作区构建与显式指定的原生 USB 端口（或 `ESPFLASH_PORT`），不接受 `--elf`。未验证断电冷启、v3 监控固件的 `defmt` 和 JTAG 调试。
+`mini-v1` 的 `ram` 和 `run` 使用同一 ELF。`ram` 复位后从 SRAM 运行并严格验收，随后尝试复位恢复，不写 Flash；`run` 更新 factory 后复位并仅监视，不再自动验收，默认采集 10 s 原始 USB 文本（`--capture-ms`/`--expect` 可覆盖，`--expect` 须显式配合 `--capture-ms`）。`mini-v1` 的 `test` 需明确复位许可和显式端口，先复位进入 ROM 核对设备与已装镜像，通过后才严格验收，不写 Flash、不建绑定。设备操作只接受工作区构建与显式原生 USB 端口（或 `ESPFLASH_PORT`），不接受 `--elf`；验收与心跳细节见[兼容性调查](docs/p4-revisions.md)。
 
-`flash`/`run` 前须核对整个 32 MiB 备份与原厂布局，必须使用 rev1 stub（`--flash-mode auto` 或 `stub`），只写经核验的应用所在扇区，前后核验整片并在写入前建立绑定；`run` 不带采集参数时检查上述 10 个间隔及 `p4-sys` 自检回执（`d2=` 时须在首个心跳后收到 `core1=ok` 且 ticks/两侧 IPI ≥3，`dma=1` 时还须收到 `dma=ok irq=5`）。`probe` 在 ROM 下载期间暂停 LP_WDT，只读校验 Flash，复位后可采集；`ram` 与 `probe` 不创建绑定。`monitor` 经 USB 输出纯文本，不主动复位。详见[实板兼容性调查](docs/p4-revisions.md)。
+`mini-v1` 的 `flash`/`run` 前须核对完整 32 MiB 备份与原厂布局，必须使用 rev1 stub（`--flash-mode auto` 或 `stub`），只写经核验的应用所在扇区并在写入前建立绑定；`run` 不再自动验收。严格验收由 `just p4 test` 与 `ram` 执行；`mini-v1` 的 `probe`、`ram` 与 `test` 不创建绑定。`monitor` 经 USB 输出纯文本，不主动复位。详见[实板兼容性调查](docs/p4-revisions.md)。
 
 首次部署或引导程序、分区表不兼容时，需单独使用带 stub 的原版 espflash（`p4` 不负责首次部署，Mini 亦同）。**这可能重写引导程序和分区表**，请先确认版本并备份。以已构建的 ESPP4-A `async_probe` 示例（Cargo target/ELF `espp4-a-async_probe`，Mini 须匹配 32 MiB 容量）为例：
 
@@ -57,13 +57,13 @@ nix shell nixpkgs#espflash -c espflash flash --chip esp32p4 --min-chip-rev 3.0 -
 
 ## 物理设备与本机绑定
 
-`just p4 devices` 默认只列出当前 USB 串口和本机绑定，**不打开串口、不复位**，不把 USB 转串口芯片当作 P4。多块板同时接入时，先核对线缆或对比插拔前后的列表；不要让工具盲探未知串口。另有 `--port <端口>` 配合 `--identify`（复位该串口并从 ROM 查询芯片，不上传 stub）或 `--listen-ms N`（只监听启动横幅，不复位）；两者都拒绝自动扫描串口。串口可用 `--port` 或 `ESPFLASH_PORT` 指定，波特率用 `--baud`，传输方式用 `--flash-mode auto|rom|stub`。
+`just p4 devices` 默认只列出当前 USB 串口和本机绑定，**不打开串口、不复位**，不把 USB 转串口芯片当作 P4。多块板同时接入时，先核对线缆或对比插拔前后的列表；不要让工具盲探未知串口。另有 `--port <端口>` 配合 `--identify`（复位该串口并从 ROM 查询芯片，不上传 stub）或 `--listen-ms N`（只监听启动横幅，不复位）；两者都拒绝自动扫描串口。串口可用 `--port` 或 `ESPFLASH_PORT` 指定，波特率用 `--baud`；`--flash-mode auto|rom|stub` 仅用于 `check`/`flash`/`run`。
 
 - 直接运行 `just p4 run espp4-a`、`just p4 flash espp4-a wifi`、`just p4 probe espp4-a`、`just p4 wifi espp4-a` 或 `just p4 net espp4-a` 等设备命令即可。工具在同一次连接中检查芯片、MAC（已绑定时）、分区表以及需要时的配网镜像，通过后首次自动记录在工作区根目录下的 `.p4flash/<板型>.toml`（目录名沿用历史名称），从子目录启动也复用同一份绑定，后续通过检查时刷新其中的 USB 定位信息；仅更新定位，绑定 MAC 不会自动替换。
 - 未绑定时仅在唯一 USB 串口与板型 console 匹配时自动选择：`uart` 为 CH340X（`1a86:7523`），`usb-serial-jtag`（Mini）为 `303a:1001`；已绑定时按 USB 序列号或 USB 拓扑唯一匹配（无序列号时使用 Linux `/dev/serial/by-path`）。USB 信息只用于定位，芯片出厂 MAC 决定身份，仅 tty 编号变化无需干预。
 - 无法自动选择时，有终端则提示选择序号（无默认），无终端时须用 `--port`/`ESPFLASH_PORT` 指定，不会盲探未知串口。换插孔或转接器后无需解绑；无法唯一匹配或需覆盖时显式指定端口，检查通过后自动刷新 USB 定位信息并保留原 MAC。
 - 通用烧录与诊断在复位后的同一次连接中检查身份，失配时不写 Flash、不发配网数据，显式指定端口也不跳过 MAC；大镜像可能已加载 RAM stub。`monitor` 只按端口线索监听，不验证芯片、不写绑定。独立 `espflash` 不使用此绑定。
-- v1.3 的 `ram` 和 `mini-v1` 设备命令只接受显式指定的原生 USB 端口（或 `ESPFLASH_PORT`），不接受 `--elf`；`ram` 与 `probe` 不创建或刷新绑定，`flash`/`run` 写入前建立绑定。`mini-v1` 的 `probe` 还要求 USB 序列号与 ROM MAC 一致。
+- v1.3 的 `ram` 和 `mini-v1` 设备命令只接受显式指定的原生 USB 端口（或 `ESPFLASH_PORT`），不接受 `--elf`；`test` 同样只接受工作区构建，且在 Mini 上仍须显式端口。`mini-v1` 的 `probe`、`ram` 与 `test` 不创建或刷新绑定，`flash`/`run` 写入前建立绑定。`mini-v1` 的 `probe` 还要求 USB 序列号与 ROM MAC 一致。
 - 更换真正的芯片前须确认目标设备，再运行 `just p4 unbind espp4-a` 删除本机绑定；解绑不操作设备，并保留 `.p4flash/` 目录。
 
 ## 主机工具 `tools/p4`
@@ -75,10 +75,11 @@ nix shell nixpkgs#espflash -c espflash flash --chip esp32p4 --min-chip-rev 3.0 -
 ```sh
 just p4 build <板型> [应用] [--release]      # 仅构建，不访问设备
 just p4 check <板型> [应用] [--release]      # 构建并检查本地 ELF，不打开串口
-just p4 ram spotpear-mini mini-v1 --release --port /dev/ttyACM0 # 复位 v1.3，从 SRAM 运行同一 ELF 并尝试复位恢复
-just p4 run spotpear-mini mini-v1 --release --port /dev/ttyACM0 # 更新 factory 应用并从 Flash 启动，核对 10 个区间
+just p4 test <板型> [应用] [--release]       # 需明确复位许可；先复位进 ROM 核对，通过后验收；不烧录、不建绑定
+just p4 ram spotpear-mini mini-v1 --release --port /dev/ttyACM0 # 复位 v1.3，从 SRAM 运行并严格验收，随后尝试复位恢复
+just p4 run spotpear-mini mini-v1 --release --port /dev/ttyACM0 # 更新 factory 应用并从 Flash 启动；仅监视，默认 10 s 原始文本
 just p4 probe spotpear-mini mini-v1 --release --port /dev/ttyACM0 # 复位 v1.3，只读核对原厂布局并输出 factory MD5
-just p4 run <板型> [应用] [--release]        # 烧录、复位并监视；可限时采集
+just p4 run <板型> [应用] [--release]        # 烧录、复位并监视；不再自动验收
 just p4 flash <板型> [应用] [--release]      # 烧录、复位，不启动监视器
 just p4 probe <板型> [应用] [--release]      # 复位并校验芯片/分区，不烧录
 just p4 monitor <板型> [应用] [--release]    # 仅监听串口，不主动复位
@@ -88,7 +89,7 @@ just p4 unbind <板型>                        # 删除本机绑定，不访问�
 just p4 combo-check DIR                      # 离线解析本地 SiFli af8bdb4a U02C 八个 .h 或同名 .bin，不访问设备
 ```
 
-`just p4` 的 `build/check/run/flash/monitor/probe` 子命令统一通过 `cargo build --message-format=json-render-diagnostics` 解析并定位 ELF，多包板型由元数据决定 `cargo -p`。已有镜像时可用 `--elf PATH` 替代应用选择器，跳过构建（`ram` 与 `mini-v1` 设备命令除外，只接受工作区构建与显式端口或 `ESPFLASH_PORT`）。只有 `just p4 build --elf PATH` 和 `just p4 check --elf PATH` 可省略板型；设备命令仍需指定板型，以便按本机绑定校验 MAC（`monitor` 仅监听，不校验身份或写绑定）。`just p4 check` 只检查本地 ELF，不接受采集选项（`just p4 check --elf PATH` 可直接检查指定镜像）。`just p4 monitor` 默认采集 15000 ms；`just p4 run`、`just p4 probe`、`just p4 monitor` 支持 `--capture-ms N` 和 `--expect TEXT`，指定子串后命中即成功退出，超时未命中则非零退出（`mini-v1` 的 `probe` 在复位回正常启动后采集 USB 文本）。普通采集未指定子串时，固件报错不会自动判失败；无线诊断有额外完成标记，见[无线模块参考](docs/wireless.md)。
+`just p4` 的 `build/check/test/run/flash/monitor/probe` 子命令通过 `cargo build --message-format=json-render-diagnostics` 定位 ELF，多包板型由元数据决定 `cargo -p`。已有镜像可用 `--elf PATH` 跳过构建；`test`、`ram` 与 `mini-v1` 设备命令只接受工作区构建（`ram`/`mini-v1` 及 Mini 上的 `test` 仍须显式端口或 `ESPFLASH_PORT`）。只有 `build --elf` 与 `check --elf` 可省略板型；设备命令仍需板型以校验绑定（`monitor` 只监听，不校验身份或写绑定）。`just p4 check` 只检查本地 ELF，不接受采集选项。`just p4 test` 需明确复位许可：先复位进入 ROM 核对设备与已装镜像，通过后才进入验收，不写 Flash、不创建绑定；验收元数据见[板型与应用声明](docs/board.md#板型与应用声明)。`just p4 ram` 仍严格验收并尝试复位恢复。`monitor` 默认采集 15000 ms；`run`、`probe`、`monitor` 支持 `--capture-ms N` 和 `--expect TEXT`，其中 `run`/`probe` 的 `--expect` 必须显式配合 `--capture-ms`（`mini-v1` 的 `probe` 在复位回正常启动后采集 USB 文本）。`run` 不再自动验收，Mini 无采集参数时默认采集 10 s 原始 USB 文本。普通采集未指定子串时，固件报错不会自动判失败；无线诊断有额外完成标记，见[无线模块参考](docs/wireless.md)。
 
 v3.x HAL 镜像的烧录传输方式按 **factory 应用镜像大小**自动选择，不计 ELF 调试符号：小于 128 KiB 走 ROM（1 KiB 块），其余使用 espflash 的 RAM stub（16 KiB 块，压缩后更小时采用压缩）。stub 每次连接都要先上传到 RAM，并不写入 Flash；128 KiB 是经验阈值，不是实测的最优分界。`just p4 check` 可离线预览所选传输方式；需要对比或回退时用 `--flash-mode auto|rom|stub`（或 `P4FLASH_MODE`）覆盖。`just p4 probe` 始终走 ROM，`just p4 monitor` 不启动下载器。
 
@@ -145,7 +146,7 @@ just p4 sdio espp4-a timing [--mhz 40 --phase 1 --divider 4]
 
 - `firmware/espp4-a/`：ESPP4-A 固件包（`firmware-espp4-a`），包含默认应用 `beat`（[`src/main.rs`](firmware/espp4-a/src/main.rs)，Cargo target/ELF `espp4-a-beat`）、[`examples/monitor.rs`](firmware/espp4-a/examples/monitor.rs)（target `p4-monitor`，别名 `system`）和其他硬件示例（Cargo target/ELF `espp4-a-<原名>`）。`main.rs` 与 [`src/device.rs`](firmware/espp4-a/src/device.rs) 负责初始化具体板、选择监控项、创建 Embassy 任务和事件队列实例、决定 CPU/堆/PSRAM 预留与 BOOT/应用策略；启动、时钟和采样使用 `p4-system` 及其 `runtime` 入口，其下为两代共享的无 HAL `p4-runtime` 执行器；[`src/radio.rs`](firmware/espp4-a/src/radio.rs) 单任务通过唯一 `p4_wifi::sdio::WirelessHost` 持有 SDHOST，Wi-Fi/蓝牙启动路径与 `mux` 组合条件见下文与[无线模块参考](docs/wireless.md)；[`src/wifi.rs`](firmware/espp4-a/src/wifi.rs)、[`src/ble.rs`](firmware/espp4-a/src/ble.rs) 与 [`src/ble_boot.rs`](firmware/espp4-a/src/ble_boot.rs) 实现协议与 BLE bundle 接收/只读诊断，并在裸机 release 由 [`ram-hot.x`](firmware/espp4-a/ram-hot.x) 放置片内 SRAM 热路径（规则见[板级资源](docs/board.md#取用资源)）；示例不使用 Slint、堆或该链接脚本。`esp-bootloader-esp-idf` 仅生成兼容标准启动镜像的应用描述符，不构建或链接 ESP-IDF SDK。
 
-- `firmware/spotpear-mini/`（包 `firmware-spotpear-mini`）：提供 v1.3 专用可启动 bin `spotpear-mini-v1`（别名 `mini-v1`）和 v3.x 默认监控示例 [`examples/monitor.rs`](firmware/spotpear-mini/examples/monitor.rs)（target `spotpear-mini-monitor`，别名 `system`）。[`src/main.rs`](firmware/spotpear-mini/src/main.rs)、[`mini.x`](firmware/spotpear-mini/mini.x) 等保留早期启动与 SRAM/Flash 入口，固件保留任务和 USB 诊断协议；不链接 v3 HAL，复用 `p4-runtime` 的无 HAL 执行器。v1.3 的 PAC 驱动、时钟、中断、计时、片上自检、PSRAM 初始化和 ECO1 AXI GDMA 内存拷贝由 [`crates/platform/p4-v1/`](crates/platform/p4-v1/) 承载。Mini 默认 `system` 仅面向 v3.x，v1.3 须显式选 `mini-v1`；详见[兼容性调查](docs/p4-revisions.md)。
+- `firmware/spotpear-mini/`（包 `firmware-spotpear-mini`）：提供 v1.3 专用可启动 bin `spotpear-mini-v1`（别名 `mini-v1`）和 v3.x 默认监控示例 [`examples/monitor.rs`](firmware/spotpear-mini/examples/monitor.rs)（target `spotpear-mini-monitor`，别名 `system`）。[`src/main.rs`](firmware/spotpear-mini/src/main.rs)、[`mini.x`](firmware/spotpear-mini/mini.x) 等保留早期启动与 SRAM/Flash 入口，固件保留任务和 USB 诊断协议；不链接 v3 HAL，复用 `p4-runtime` 的无 HAL 执行器。v1.3 的 PAC 驱动、时钟、中断、计时、片上自检、PSRAM 初始化和 ECO1 AXI GDMA 内存拷贝由 [`crates/platform/p4-v1/`](crates/platform/p4-v1/) 承载。Mini 默认 `system` 仅面向 v3.x，v1.3 须显式选 `mini-v1`；详见[兼容性调查](docs/p4-revisions.md)。启动核用 `p4_v1` 的 RMT TX0 驱动 GPIO10 板载 WS2812B，并在共享定时器上运行 40 Hz 动画任务：第二核原有节拍经 `system` 校验后才允许动画，4 s 呼吸并循环青绿、冰蓝、淡紫渐变，按住 BOOT 平滑融入暖色、松开恢复，节拍异常常红；灯珠无回读。
 - `firmware/coprocessor/`（包 `firmware-coprocessor`）：纯设备端固件核心库，`Service::handle` 按启动会话处理控制帧，`serve` 处理纯控制请求，`serve_packets` 增加收发队列及异步 `Processor`；不生成镜像、不声明板型，不假设启动代码、无线寄存器或执行器，由 `firmware/espp4-a` 的 `coprocessor` 示例使用。
 
 #### `crates/platform/`
@@ -208,7 +209,7 @@ firmware_common::monitor_boot(devices.boot)
 
 ## 示例用途
 
-运行示例会**烧录设备**，须先确认芯片版本并备份。无线操作细节、限制和排查见 [无线模块参考](docs/wireless.md)。多数示例源码位于 `firmware/espp4-a/examples/`，Cargo target 与 ELF 为 `espp4-a-<原名>`；监控示例 target 保持 `p4-monitor` / `spotpear-mini-monitor`，源码分别在 `firmware/espp4-a/examples/monitor.rs` 与 `firmware/spotpear-mini/examples/monitor.rs`，共用 `firmware_common::monitor::run(system, soc, board::dropped_log_frames)`。短别名与选择器见上文。
+`just p4 run`/`flash` 运行示例会**烧录设备**，须先确认芯片版本并备份；`just p4 test` 不烧录，先复位进入 ROM 核对，通过后验收，需明确复位许可。无线操作细节、限制和排查见 [无线模块参考](docs/wireless.md)。多数示例源码位于 `firmware/espp4-a/examples/`，Cargo target 与 ELF 为 `espp4-a-<原名>`；监控示例 target 保持 `p4-monitor` / `spotpear-mini-monitor`，源码分别在 `firmware/espp4-a/examples/monitor.rs` 与 `firmware/spotpear-mini/examples/monitor.rs`，共用 `firmware_common::monitor::run(system, soc, board::dropped_log_frames)`。短别名与选择器见上文。
 
 | 示例（源码原名） | Cargo target / ELF | 用途与状态 |
 | --- | --- | --- |
@@ -253,8 +254,11 @@ ESP32-P4 v3.2 实测：普通和 `--survey` 两种联测均通过。设备拒绝
 ```sh
 just p4 check espp4-a math --release
 just p4 run espp4-a math --release --capture-ms 6000 --expect 'math: done'
+just p4 test espp4-a math --release                 # 需明确复位许可；先复位进 ROM 核对，通过后验收；不烧录
 just p4 run espp4-a --release --capture-ms 10000 --expect 'UI: Slint ready'  # 恢复默认 UI
 ```
+
+该目标用元数据声明 `pass = ["math: done"]`、`timeout_ms = 6000`；`just p4 test` 按完整可见选择器精确匹配 defmt 消息，允许乱序、出现错误优先判失败。
 
 [示例](firmware/espp4-a/examples/math.rs)用 `mcycle` 计时，预热后取 9 批的中位数，每批 1024 个输入。`cycles` 是每次运算的原始周期数，包含循环、间接调用和结果消费（`identity` 对照）；`max_abs` 和 `different` 分别是相对同输入 `libm` 结果的最大绝对差和数值不同的样本数，均在计时外计算。它们不是全域误差界，也不是 UI 帧率。
 

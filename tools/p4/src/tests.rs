@@ -1,8 +1,8 @@
 use crate::{
     capture, devices,
+    diagnostics::radio as wifi,
     flash::image::{FACTORY, FACTORY_SIZE, TABLE, check_layout, image},
     flash::{Progress, check_security, transport, write_app},
-    wifi,
 };
 use espflash::{image_format::Segment, target::Chip};
 use md5::{Digest, Md5};
@@ -75,6 +75,14 @@ fn security_rejects_secure_boot_download_and_encryption() {
             "security flags {flags:#b} crypt {crypt_count} should be rejected"
         );
     }
+}
+
+#[test]
+fn diagnostics_require_the_exact_installed_application() {
+    let app = b"application";
+    let digest = u128::from_be_bytes(Md5::digest(app).into());
+    assert!(crate::flash::verify_image(app, digest).is_ok());
+    assert!(crate::flash::verify_image(b"other", digest).is_err());
 }
 
 #[test]

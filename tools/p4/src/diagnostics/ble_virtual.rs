@@ -4,7 +4,7 @@ use espflash::cli::monitor::parser::InputParser;
 use miette::{Context, IntoDiagnostic, Result, bail, ensure};
 use serialport::SerialPort;
 use std::{
-    io::{BufRead, BufReader, ErrorKind, Write},
+    io::{BufRead, BufReader, Write},
     process::{Child, Command, Stdio},
     sync::mpsc::{Receiver, TryRecvError, sync_channel},
     thread,
@@ -12,7 +12,7 @@ use std::{
 };
 use wireless::provision::virtual_hci::{Direction::*, MAX};
 
-use crate::wifi::Framed;
+use crate::capture::{self, Framed};
 
 pub(crate) struct Peer {
     child: Child,
@@ -31,7 +31,7 @@ impl Peer {
         let mut child = Command::new("python3")
             .args([
                 "-c",
-                include_str!("../../../crates/connectivity/bluetooth/tests/peer.py"),
+                include_str!("../../../../crates/connectivity/bluetooth/tests/peer.py"),
                 "--stream",
             ])
             .stdin(Stdio::piped())
@@ -72,24 +72,15 @@ impl Peer {
         let input = self.child.stdin.as_mut().expect("piped stdin");
         let start = Instant::now();
         while let Some(left) = duration.checked_sub(start.elapsed()) {
-            serial
-                .set_timeout(left.min(Duration::from_millis(5)))
-                .into_diagnostic()?;
-            match serial.read(&mut raw) {
-                Ok(0) => {
-                    bail!("UART closed during virtual BLE session");
+            let n = capture::read_slice(serial, &mut raw, left.min(Duration::from_millis(5)))?;
+            if n != 0 {
+                decoded.clear();
+                parser.feed(&raw[..n], &mut decoded);
+                let text = String::from_utf8_lossy(&decoded);
+                if state.feed(&console::strip_ansi_codes(&text), input)? {
+                    eprintln!("{}", state.summary());
+                    return Ok(());
                 }
-                Ok(n) => {
-                    decoded.clear();
-                    parser.feed(&raw[..n], &mut decoded);
-                    let text = String::from_utf8_lossy(&decoded);
-                    if state.feed(&console::strip_ansi_codes(&text), input)? {
-                        eprintln!("{}", state.summary());
-                        return Ok(());
-                    }
-                }
-                Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::TimedOut) => (),
-                Err(e) => return Err(e).into_diagnostic(),
             }
             if state.mode.is_none() || state.tx == 0 {
                 continue;
@@ -100,11 +91,7 @@ impl Peer {
                         line.len() <= 520 && line.len().is_multiple_of(2) && line.is_ascii(),
                         "invalid Bumble packet"
                     );
-                    let packet = (0..line.len())
-                        .step_by(2)
-                        .map(|i| u8::from_str_radix(&line[i..i + 2], 16))
-                        .collect::<Result<Vec<_>, _>>()
-                        .into_diagnostic()?;
+                    let packet = capture::parse_hex_string(&line)?;
                     let mut buf = [0; MAX];
                     let frame = ToHost
                         .encode(state.rx, &packet, &mut buf)
@@ -191,11 +178,7 @@ impl Session {
                     self.mode.is_some() && !self.complete,
                     "unexpected virtual HCI packet"
                 );
-                let bytes = payload
-                    .split(", ")
-                    .map(|b| u8::from_str_radix(b, 16))
-                    .collect::<Result<Vec<_>, _>>()
-                    .into_diagnostic()?;
+                let bytes = capture::parse_hex_list(payload)?;
                 let packet = ToController.decode(self.tx, &bytes).ok_or_else(|| {
                     miette::miette!("invalid HCI command/ACL or sequence {}", self.tx)
                 })?;

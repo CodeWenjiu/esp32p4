@@ -2,10 +2,7 @@
 use espflash::{command::Command, connection::Connection, target::Chip};
 use miette::{Context, Result, ensure};
 
-use crate::devices;
-
-mod monitor;
-pub(crate) use monitor::app_receipts;
+use crate::{devices, diagnostics::heartbeat};
 
 // mini.x reserves two 4 KiB stacks at the top of 0x4ff1_0000..0x4ff2_0000,
 // below the ROM's download buffers at 0x4ff2_96b8.
@@ -59,10 +56,15 @@ pub(super) fn download(
     Ok(())
 }
 
-pub(super) fn run(ram: &[u8], port: &str, binding: Option<&devices::Binding>) -> Result<()> {
+pub(super) fn run(
+    ram: &[u8],
+    port: &str,
+    binding: Option<&devices::Binding>,
+    irqs: std::num::NonZeroU32,
+) -> Result<()> {
     devices::with_usb_rom(port, |rom, reader| {
         download(ram, rom, binding)?;
-        monitor::receipts(reader)
+        heartbeat::check(reader, heartbeat::RAM, irqs)
     })?;
     println!("SRAM test passed; reset requested");
     Ok(())
