@@ -2,7 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub mod metrics;
+pub use p4_runtime::telemetry as metrics;
 
 #[cfg(target_os = "none")]
 pub mod p4;

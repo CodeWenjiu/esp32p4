@@ -12,11 +12,12 @@ component Meter inherits Rectangle {
     in property <string> value;
     in property <float> fraction;
     in property <color> accent;
-    width: 400px; height: 40px;
+    in property <float> layout-scale: 1.0;
+    width: 400px; height: 40px * root.layout-scale;
     Text { x: 0px; y: 0px; text: root.label; font-size: 17px; color: Night.text; }
     Text { x: 172px; y: 0px; width: 228px; horizontal-alignment: right;
         text: root.value; font-size: 17px; color: Night.secondary; }
-    Rectangle { x: 0px; y: 32px; width: parent.width; height: 6px;
+    Rectangle { x: 0px; y: 32px * root.layout-scale; width: parent.width; height: 6px * root.layout-scale;
         border-radius: 3px; background: Night.rail;
         Rectangle { x: 0px; width: round(parent.width / 1px * clamp(root.fraction, 0, 1)) * 1px;
             height: parent.height; border-radius: 3px; background: root.accent; }
@@ -24,7 +25,7 @@ component Meter inherits Rectangle {
 }
 
 export component Demo inherits Window {
-    width: 480px; height: 854px;
+    width: 480px; preferred-height: 854px;
     default-font-size: 16px;
     background: Night.base;
     in property <string> chip;
@@ -59,6 +60,9 @@ export component Demo inherits Window {
 
     callback reset-bank <=> pulse.reset-bank;
 
+    // Keep the 854 layout intact; shorten cards and gaps above the 40px footer on shorter windows.
+    private property <float> home-scale: clamp((root.height - 40px) / 814px, 0.0, 1.0);
+
     pulse := Pulse {
         x: 0px; y: 0px; width: parent.width; height: parent.height;
         visible: root.pulse-open;
@@ -81,53 +85,53 @@ export component Demo inherits Window {
         Text { x: 260px; y: 30px; width: 198px; horizontal-alignment: right;
             text: root.chip; letter-spacing: 2px; color: Night.secondary; }
 
-        Rectangle { x: 18px; y: 80px; width: 444px; height: 192px; border-radius: 22px; background: Night.panel;
-            Text { x: 20px; y: 22px; text: "核心 \{root.core-id}  /  负载"; color: Night.secondary; }
-            Text { x: 18px; y: 52px; text: root.load < 0 ? "--" : "\{root.load}%";
+        Rectangle { x: 18px; y: 80px * root.home-scale; width: 444px; height: 192px * root.home-scale; border-radius: 22px; background: Night.panel;
+            Text { x: 20px; y: 22px * root.home-scale; text: "核心 \{root.core-id}  /  负载"; color: Night.secondary; }
+            Text { x: 18px; y: 52px * root.home-scale; text: root.load < 0 ? "--" : "\{root.load}%";
                 font-size: 34px; color: Night.text; }
-            Rectangle { x: 18px; y: 119px; width: 112px; height: 38px; border-radius: 12px; background: Night.blue-panel;
+            Rectangle { x: 18px; y: 119px * root.home-scale; width: 112px; height: 38px * root.home-scale; border-radius: 12px; background: Night.blue-panel;
                 Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center;
                     text: "\{root.mhz} MHz"; font-size: 18px; color: Night.blue; }
             }
             for sample[i] in root.history : Rectangle {
-                x: 160px + i * 11px; y: 134px - self.height; width: 8px;
+                x: 160px + i * 11px; y: 134px * root.home-scale - self.height; width: 8px;
                 height: 4px + round(1.08 * max(sample, 0)) * 1px;
                 background: sample < 0 ? Night.rail : i == root.history.length - 1 ? Night.mint : Night.blue;
                 border-radius: 2px;
             }
-            Text { x: 160px; y: 146px; text: "过去 24 秒"; color: Night.secondary; }
-            Text { x: 335px; y: 146px; width: 88px; horizontal-alignment: right; text: "现在"; color: Night.mint; }
+            Text { x: 160px; y: 146px * root.home-scale; text: "过去 24 秒"; color: Night.secondary; }
+            Text { x: 335px; y: 146px * root.home-scale; width: 88px; horizontal-alignment: right; text: "现在"; color: Night.mint; }
         }
 
-        Rectangle { x: 18px; y: 286px; width: 444px; height: 88px; border-radius: 20px; background: Night.panel;
+        Rectangle { x: 18px; y: 286px * root.home-scale; width: 444px; height: 88px * root.home-scale; border-radius: 20px; background: Night.panel;
             for name[i] in ["界面", "触控", "定时", "按键", "采样", "无线"] : Rectangle {
                 x: 12px + i * 70px; width: 70px; height: parent.height;
-                Text { y: 15px; width: parent.width; horizontal-alignment: center; text: name; color: Night.secondary; }
-                Text { y: 47px; width: parent.width; horizontal-alignment: center; font-size: 17px;
+                Text { y: 15px * root.home-scale; width: parent.width; horizontal-alignment: center; text: name; color: Night.secondary; }
+                Text { y: 47px * root.home-scale; width: parent.width; horizontal-alignment: center; font-size: 17px;
                     text: root.task-load[i] < 0 ? "--" : "\{root.task-load[i] / 10}%";
                     color: i == 0 ? Night.blue : Night.text; }
             }
         }
-        Rectangle { x: 18px; y: 388px; width: 214px; height: 88px; border-radius: 20px; background: Night.rose-panel;
-            Text { x: 20px; y: 12px; text: "芯片温度"; color: Night.rose; }
-            Text { x: 18px; y: 38px; text: "\{root.temperature} °C"; font-size: 28px; color: Night.text; }
+        Rectangle { x: 18px; y: 388px * root.home-scale; width: 214px; height: 88px * root.home-scale; border-radius: 20px; background: Night.rose-panel;
+            Text { x: 20px; y: 12px * root.home-scale; text: "芯片温度"; color: Night.rose; }
+            Text { x: 18px; y: 38px * root.home-scale; text: "\{root.temperature} °C"; font-size: 28px; color: Night.text; }
         }
-        Rectangle { x: 248px; y: 388px; width: 214px; height: 88px; border-radius: 20px; background: Night.mint-panel;
-            Text { x: 20px; y: 12px; text: "运行时间"; color: Night.mint; }
-            Text { x: 18px; y: 38px; width: 180px; text: root.uptime; font-size: 28px; color: Night.text; }
+        Rectangle { x: 248px; y: 388px * root.home-scale; width: 214px; height: 88px * root.home-scale; border-radius: 20px; background: Night.mint-panel;
+            Text { x: 20px; y: 12px * root.home-scale; text: "运行时间"; color: Night.mint; }
+            Text { x: 18px; y: 38px * root.home-scale; width: 180px; text: root.uptime; font-size: 28px; color: Night.text; }
         }
 
-        Rectangle { x: 18px; y: 490px; width: 444px; height: 234px; border-radius: 20px; background: Night.panel;
-            Meter { x: 22px; y: 16px; label: "SRAM 静态预留"; accent: Night.mint;
+        Rectangle { x: 18px; y: 490px * root.home-scale; width: 444px; height: 234px * root.home-scale; border-radius: 20px; background: Night.panel;
+            Meter { x: 22px; y: 16px * root.home-scale; layout-scale: root.home-scale; label: "SRAM 静态预留"; accent: Night.mint;
                 value: "\{root.sram-static-kib} / \{root.sram-capacity-kib} KiB";
                 fraction: root.sram-static-kib / max(1, root.sram-capacity-kib); }
-            Meter { x: 22px; y: 71px; label: "栈采样"; accent: Night.amber;
+            Meter { x: 22px; y: 71px * root.home-scale; layout-scale: root.home-scale; label: "栈采样"; accent: Night.amber;
                 value: "\{root.stack-used-kib} / \{root.stack-capacity-kib} KiB";
                 fraction: root.stack-used-kib / max(1, root.stack-capacity-kib); }
-            Meter { x: 22px; y: 126px; label: "全局堆"; accent: Night.blue;
+            Meter { x: 22px; y: 126px * root.home-scale; layout-scale: root.home-scale; label: "全局堆"; accent: Night.blue;
                 value: "\{root.heap-used-kib} / \{root.heap-capacity-kib} KiB";
                 fraction: root.heap-used-kib / max(1, root.heap-capacity-kib); }
-            Meter { x: 22px; y: 181px; label: "PSRAM 预留"; accent: Night.violet;
+            Meter { x: 22px; y: 181px * root.home-scale; layout-scale: root.home-scale; label: "PSRAM 预留"; accent: Night.violet;
                 value: "\{round(root.psram-reserved-kib * 10 / 1024) / 10} / \{root.psram-capacity-mib} MiB";
                 fraction: root.psram-reserved-kib / max(1, root.psram-capacity-mib * 1024); }
         }
@@ -141,7 +145,7 @@ export component Demo inherits Window {
             launch-pulse => { root.pulse-open = true; }
         }
         // Keep the slider above the page gesture so it owns the entire drag.
-        if root.overview : Rectangle { x: 18px; y: 738px; width: 444px; height: 76px; border-radius: 20px; background: Night.panel;
+        if root.overview : Rectangle { x: 18px; y: 738px * root.home-scale; width: 444px; height: 76px * root.home-scale; border-radius: 20px; background: Night.panel;
             Text { x: 22px; height: parent.height; vertical-alignment: center;
                 text: "屏幕亮度"; font-size: 19px; color: Night.text; }
             Rectangle { x: 150px; y: (parent.height - self.height) / 2; width: 210px; height: 10px; border-radius: 5px; background: Night.rail;

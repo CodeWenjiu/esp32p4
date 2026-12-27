@@ -81,7 +81,7 @@ fn drain<M: RawMutex>(mailbox: &Mailbox<M>, mut deliver: impl FnMut(Event)) {
 
 pub(super) fn dispatch<M: RawMutex>(
     mailbox: &Mailbox<M>,
-    view: &slint_backend::Ui<crate::Demo>,
+    view: &slint_window::Ui<crate::Demo>,
     input: &mut crate::input::Input,
 ) -> Option<Sample> {
     let ui = &view.component;

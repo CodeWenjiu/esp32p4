@@ -153,6 +153,9 @@ component Keyboard inherits Rectangle {
 
 export component WifiPanel inherits Rectangle {
     background: Night.base;
+    // Keep the 854 layout intact; anchor panel bottoms to shorter windows.
+    private property <length> list-height: root.height - 102px;
+    private property <length> detail-height: root.height - 104px;
     WifiIcon { x: 18px; y: 19px; width: 40px; height: 40px; }
     Text { x: 70px; y: 19px; text: "Wi-Fi"; font-size: 32px; color: Night.text; }
     Button { x: 338px; y: 12px; width: 124px; height: 54px;
@@ -163,7 +166,7 @@ export component WifiPanel inherits Rectangle {
         label: "忘记网络"; ink: Night.rose; enabled: !Wifi.busy && Wifi.phase != WifiPhase.dhcp;
         activate => { Wifi.action(WifiAction.forget, 0, ""); } }
     if Wifi.selected < 0 : Rectangle {
-        x: 18px; y: 86px; width: 444px; height: 752px;
+        x: 18px; y: 86px; width: 444px; height: root.list-height;
         Rectangle { x: 0px; y: 0px; width: parent.width; height: 110px; border-radius: 20px;
             background: Wifi.linked ? Night.mint-panel : Night.blue-panel;
             Text { x: 18px; y: 15px; width: 270px; text: Wifi.status; overflow: elide;
@@ -182,12 +185,12 @@ export component WifiPanel inherits Rectangle {
                 text: Wifi.address == "" ? "等待 DHCP" : Wifi.address; color: Night.mint; }
         }
         if Wifi.phase == WifiPhase.ready : Networks {
-            x: 0px; y: 125px; width: parent.width; height: 627px;
+            x: 0px; y: 125px; width: parent.width; height: root.list-height - 125px;
         }
     }
     if Wifi.selected >= 0 : Rectangle {
         property <WifiRow> ap: Wifi.rows[Wifi.selected];
-        x: 12px; y: 86px; width: 456px; height: 750px;
+        x: 12px; y: 86px; width: 456px; height: root.detail-height;
         Rectangle { x: 6px; y: 0px; width: 444px; height: 121px; border-radius: 18px; background: Night.blue-panel;
             Text { x: 18px; y: 18px; width: 408px; overflow: elide; text: ap.name; font-size: 23px; color: Night.text; }
             Text { x: 18px; y: 71px; color: Night.secondary;
@@ -202,7 +205,7 @@ export component WifiPanel inherits Rectangle {
         }
         if ap.secure : Keyboard { x: 0px; y: 269px; width: 456px; height: 319px; }
         if !ap.secure : Text { x: 16px; y: 170px; text: "开放网络没有加密，请确认网络可信。"; color: Night.amber; font-size: 20px; }
-        Button { x: 6px; y: 653px; width: 444px; height: 82px;
+        Button { x: 6px; y: root.detail-height - 97px; width: 444px; height: 82px;
             label: parent.ap.secure && Wifi.length == 0 && Wifi.remembered && Wifi.saved-index == Wifi.selected
                 ? "使用已记住的凭据连接" : parent.ap.secure ? "连接" : "确认连接开放网络";
             enabled: !parent.ap.secure || Wifi.length >= 8

@@ -7,6 +7,7 @@ export enum BluetoothPhase { idle, scanning, empty, ready, connecting, connected
 export global Bluetooth {
     in-out property <bool> enabled;
     in-out property <bool> opened;
+    in-out property <bool> scan-only;
     in-out property <BluetoothPhase> phase;
     in-out property <[BluetoothRow]> rows;
     in-out property <BluetoothRow> peer;
@@ -16,7 +17,11 @@ export global Bluetooth {
         || phase == BluetoothPhase.leaving;
     out property <bool> linked: phase == BluetoothPhase.connected
         || phase == BluetoothPhase.leaving;
-    out property <string> status: phase == BluetoothPhase.idle ? "未连接"
+    out property <string> status: self.scan-only && phase == BluetoothPhase.scanning ? "正在扫描 BLE 广播…"
+        : self.scan-only && phase == BluetoothPhase.empty ? "未发现 BLE 广播"
+        : self.scan-only && phase == BluetoothPhase.ready ? "BLE 广播（仅扫描）"
+        : self.scan-only && phase == BluetoothPhase.idle ? "BLE 仅扫描"
+        : phase == BluetoothPhase.idle ? "未连接"
         : phase == BluetoothPhase.scanning ? "正在搜索…"
         : phase == BluetoothPhase.empty ? "未找到设备"
         : phase == BluetoothPhase.ready ? "选择设备"
@@ -46,19 +51,21 @@ component BluetoothCard inherits Rectangle {
     border-radius: 16px; background: pressed ? Night.control : Night.panel;
     Image { x: 14px; y: 23px; width: 34px; height: 34px;
         source: @image-url("../icons/bluetooth.svg");
-        colorize: !parent.device.connectable ? Night.secondary
+        colorize: !Bluetooth.scan-only && !parent.device.connectable ? Night.secondary
             : parent.device.signal >= -67 ? Night.mint
             : parent.device.signal >= -80 ? Night.amber : Night.rose; }
     Text { x: 60px; y: 10px; width: 256px; overflow: elide; font-size: 21px;
         text: parent.device.name == "" ? "未命名设备" : parent.device.name;
-        color: parent.device.connectable ? Night.text : Night.secondary; }
+        color: Bluetooth.scan-only || parent.device.connectable ? Night.text : Night.secondary; }
     Text { x: 60px; y: 45px; width: 256px; overflow: elide; color: Night.secondary; font-size: 15px;
         text: parent.device.address + "  /  "
             + (parent.device.random ? "随机地址" : "公共地址")
-            + (parent.device.connectable ? "" : "  /  不可连接广播"); }
+            + (Bluetooth.scan-only ? "  /  BLE 广播" : parent.device.connectable ? "" : "  /  不可连接广播"); }
     Text { x: 328px; y: 21px; width: 96px; horizontal-alignment: right; font-size: 15px;
         text: parent.device.signal == 127 ? "—" : "\{parent.device.signal} dBm"; color: Night.secondary; }
-    if !root.device.connectable : Text { x: 328px; y: 45px; width: 96px;
+    if Bluetooth.scan-only : Text { x: 328px; y: 45px; width: 96px;
+        horizontal-alignment: right; font-size: 15px; text: "仅扫描"; color: Night.blue; }
+    if !Bluetooth.scan-only && !root.device.connectable : Text { x: 328px; y: 45px; width: 96px;
         horizontal-alignment: right; font-size: 15px; text: "不可连接"; color: Night.rose; }
 }
 
@@ -81,7 +88,7 @@ component Devices inherits Rectangle {
             BluetoothCard { x: 0px; y: 0px; width: parent.width; height: parent.height;
                 device: parent.device; pressed: hit.pressed; }
             hit := TouchArea { x: 0px; y: 0px; width: parent.width; height: parent.height;
-                enabled: parent.device.connectable;
+                enabled: !Bluetooth.scan-only && parent.device.connectable;
                 clicked => { Bluetooth.action(BluetoothAction.connect, parent.row-index); } }
         }
     }
@@ -94,6 +101,8 @@ component Devices inherits Rectangle {
 
 export component BluetoothPanel inherits Rectangle {
     background: Night.base;
+    // Keep the 854 layout intact; anchor panel bottoms to shorter windows.
+    private property <length> list-height: root.height - 102px;
     private property <bool> blocked: Bluetooth.phase == BluetoothPhase.unavailable
         || Bluetooth.phase == BluetoothPhase.not-enabled
         || Bluetooth.phase == BluetoothPhase.diagnostic
@@ -104,7 +113,7 @@ export component BluetoothPanel inherits Rectangle {
         label: "←  应用";
         activate => { Bluetooth.action(BluetoothAction.back, 0); } }
     Rectangle {
-        x: 18px; y: 86px; width: 444px; height: 752px;
+        x: 18px; y: 86px; width: 444px; height: root.list-height;
         Rectangle { x: 0px; y: 0px; width: parent.width; height: 110px; border-radius: 20px;
             background: Bluetooth.linked ? Night.mint-panel
                 : Bluetooth.phase == BluetoothPhase.failed || Bluetooth.phase == BluetoothPhase.rejected || Bluetooth.phase == BluetoothPhase.lost ? Night.rose-panel
@@ -121,6 +130,10 @@ export component BluetoothPanel inherits Rectangle {
                         : Bluetooth.phase == BluetoothPhase.diagnostic ? "请查看串口日志，重启后退出诊断"
                         : Bluetooth.phase == BluetoothPhase.not-enabled ? "需启动蓝牙组合固件，可返回应用列表"
                         : "需先启动兼容的蓝牙组合固件")
+                    : Bluetooth.scan-only && Bluetooth.phase == BluetoothPhase.idle ? "BLE 仅扫描  /  尚未搜索"
+                    : Bluetooth.scan-only && Bluetooth.phase == BluetoothPhase.scanning ? "正在扫描 BLE 广播"
+                    : Bluetooth.scan-only && Bluetooth.phase == BluetoothPhase.empty ? "未发现 BLE 广播"
+                    : Bluetooth.scan-only && Bluetooth.phase == BluetoothPhase.ready ? "仅扫描 BLE 广播，不建立连接"
                     : Bluetooth.linked ? (Bluetooth.peer.name == "" ? "BLE 连接已建立" : Bluetooth.peer.name)
                     : Bluetooth.phase == BluetoothPhase.idle ? "BLE 2.4 GHz  /  尚未搜索"
                     : Bluetooth.phase == BluetoothPhase.scanning ? "正在查找可连接的 BLE 广播"
@@ -153,7 +166,7 @@ export component BluetoothPanel inherits Rectangle {
                 text: Bluetooth.peer.signal == 127 ? "—" : "\{Bluetooth.peer.signal} dBm"; }
         }
         if Bluetooth.phase == BluetoothPhase.ready : Devices {
-            x: 0px; y: 125px; width: parent.width; height: 627px;
+            x: 0px; y: 125px; width: parent.width; height: root.list-height - 125px;
         }
     }
 }

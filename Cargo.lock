@@ -581,6 +581,7 @@ name = "board-core"
 version = "0.1.0"
 dependencies = [
  "esp-hal",
+ "p4-runtime",
 ]
 
 [[package]]
@@ -1488,12 +1489,13 @@ dependencies = [
 name = "demo-ui"
 version = "0.1.0"
 dependencies = [
- "board-core",
  "display",
  "embassy-sync 0.9.0",
+ "p4-runtime",
  "slint",
  "slint-backend",
  "slint-build",
+ "slint-window",
  "touch",
  "zeroize",
 ]
@@ -6052,6 +6054,7 @@ dependencies = [
  "i-slint-renderer-software",
  "ram-hot",
  "slint",
+ "slint-window",
  "touch",
 ]
 
@@ -6078,6 +6081,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "spin_on",
+]
+
+[[package]]
+name = "slint-window"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "slint",
+ "touch",
 ]
 
 [[package]]

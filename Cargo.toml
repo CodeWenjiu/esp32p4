@@ -31,6 +31,7 @@ wireless = { path = "crates/connectivity/wireless" }
 
 demo-ui = { path = "crates/ui/demo-ui" }
 slint-backend = { path = "crates/ui/slint-backend" }
+slint-window = { path = "crates/ui/slint-window" }
 
 firmware-common = { path = "crates/support/firmware-common" }
 ram-hot = { path = "crates/support/ram-hot" }

@@ -1,0 +1,10 @@
+[package]
+name = "slint-window"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytemuck = { version = "1", default-features = false }
+slint.workspace = true
+touch.workspace = true

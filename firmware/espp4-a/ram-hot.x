@@ -30,7 +30,9 @@ SECTIONS {
     /* At 200 MHz, keep repeated tree walks and temporary clip allocations in SRAM. */
     *(.text.*i_slint_core*item_tree*item_geometry* .text.*get_item_ref* .text.*vtable*VRc*ItemTree*drop*)
     *(.text.*i_slint_core*model*visit_instances* .text.*i_slint_core*model*ensure_children_instantiated*)
-    *(.text.*i_slint_core*TouchArea* .text.*i_slint_core*handle_mouse_grab* .text.*i_slint_core*resolved_font_request*)
+    /* Responsive geometry needs SRAM on every frame. Keep infrequent pointer
+       dispatch in flash rather than reducing the reserved stack. */
+    *(.text.*i_slint_core*resolved_font_request*)
     *(EXCLUDE_FILE (*demo_ui*) .text.*i_slint_renderer_software*fonts*)
     *(EXCLUDE_FILE (*demo_ui*) .text.*i_slint_renderer_software*draw_texture_line*Rgb565Pixel* EXCLUDE_FILE (*demo_ui*) .text.*from_target_texture*)
     __slint_dependency_end = .;

@@ -2,7 +2,7 @@
 //! pointer: adding a finger to a button must never turn its release into a tap.
 use super::{Demo, Grid};
 use slint::{ComponentHandle, Model};
-use slint_backend::Ui;
+use slint_window::Ui;
 use touch::{Point, Report};
 
 #[derive(Default)]
@@ -75,7 +75,12 @@ impl Input {
             view.handle_touch(report);
             return;
         };
-        if !ui.get_pulse_open() || points.iter().any(|p| p.x >= 480 || p.y >= 854) {
+        let window = view.component.window().size();
+        if !ui.get_pulse_open()
+            || points
+                .iter()
+                .any(|p| u32::from(p.x) >= window.width || u32::from(p.y) >= window.height)
+        {
             *self = Self::Suppressed;
             return;
         }

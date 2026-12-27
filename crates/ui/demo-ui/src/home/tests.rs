@@ -594,6 +594,128 @@ fn wifi_flow(view: &Ui<Demo>) {
     draw();
 }
 
+pub(crate) fn wifi_compact_480x800(view: &Ui<Demo>) {
+    use crate::WifiPhase;
+    use crate::wifi::{self, Network, Notice, Request, Security};
+    use std::{cell::RefCell, net::Ipv4Addr, rc::Rc};
+    let ui = &view.component;
+    ui.set_pulse_open(false);
+    ui.set_apps_open(false);
+    ui.window().set_size(slint::PhysicalSize::new(480, 800));
+    let wifi = ui.global::<crate::Wifi>();
+    wifi.set_opened(false);
+    wifi.set_cached(false);
+    wifi::update(ui, Notice::AutoScanning);
+    wifi::update(ui, Notice::Remembered(false));
+    let sent = Rc::new(RefCell::new(Vec::<String>::new()));
+    let log = sent.clone();
+    wifi::bind(ui, move |r| {
+        log.borrow_mut().push(match r {
+            Request::Scan => "scan".to_owned(),
+            Request::Join { index, password } => {
+                format!("join({index},{:?})", String::from_utf8_lossy(password))
+            }
+            Request::Disconnect => "disconnect".to_owned(),
+            Request::Reconnect { index } => format!("reconnect({index})"),
+            Request::Forget => "forget".to_owned(),
+        });
+    });
+    let net = |name: &str, security: Security| Network {
+        ssid: core::array::from_fn(|i| name.as_bytes().get(i).copied().unwrap_or(0)),
+        len: name.len() as u8,
+        bssid: [0; 6],
+        rssi: -55,
+        security,
+    };
+    let mut frame = vec![0u16; 480 * 800];
+    let mut draw = || {
+        ui.window().request_redraw();
+        let _ = view.draw(&mut frame);
+    };
+    draw();
+    tap(view, 240, 780);
+    assert!(ui.get_apps_open());
+    draw();
+    tap(view, 350, 255);
+    assert!(wifi.get_opened() && wifi.get_busy());
+    wifi::update(ui, Notice::Found(net("Lab", Security::Wpa2)));
+    wifi::update(ui, Notice::Found(net("Guest", Security::Open)));
+    wifi::update(ui, Notice::Found(net("Legacy", Security::Unsupported)));
+    wifi::update(ui, Notice::Complete);
+    assert_eq!((wifi.get_busy(), wifi.get_rows().row_count()), (false, 3));
+    draw();
+    // The bottom of the list and its scrollbar fit above the 800px edge.
+    tap(view, 120, 429);
+    assert_eq!(wifi.get_selected(), -1);
+    tap(view, 120, 251);
+    assert_eq!(wifi.get_selected(), 0);
+    draw();
+    tap(view, 400, 39);
+    assert_eq!(wifi.get_selected(), -1);
+    draw();
+    tap(view, 120, 251);
+    draw();
+    tap(view, 33, 514);
+    tap(view, 217, 579);
+    assert_eq!((wifi.get_length(), wifi.get_mask().as_str()), (2, "●●"));
+    tap(view, 417, 644);
+    tap(view, 417, 644);
+    assert_eq!((wifi.get_length(), wifi.get_mask().as_str()), (0, ""));
+    for col in 0..8 {
+        tap(view, 33 + 46 * col, 384);
+    }
+    assert_eq!(wifi.get_length(), 8);
+    tap(view, 240, 726);
+    assert_eq!(wifi.get_selected(), -1);
+    assert_eq!(wifi.get_phase(), WifiPhase::Joining);
+    assert_eq!(wifi.get_network().as_str(), "Lab");
+    assert_eq!(sent.borrow().last().unwrap(), "join(0,\"12345678\")");
+    draw();
+    wifi::update(ui, Notice::Dhcp);
+    assert!(wifi.get_linked() && wifi.get_address().is_empty());
+    wifi::update(ui, Notice::Online(Ipv4Addr::new(192, 168, 4, 20)));
+    assert_eq!(wifi.get_address().as_str(), "192.168.4.20");
+    assert_eq!(wifi.get_status().as_str(), "已连接");
+    draw();
+    tap(view, 381, 141);
+    assert_eq!(wifi.get_phase(), WifiPhase::Leaving);
+    assert_eq!(sent.borrow().last().unwrap(), "disconnect");
+    wifi::update(ui, Notice::Disconnected);
+    assert_eq!(wifi.get_status().as_str(), "已断开");
+    draw();
+    tap(view, 400, 39);
+    assert!(!wifi.get_opened() && ui.get_apps_open());
+    draw();
+    // Reopen, fill all rows, and reach the last card inside the shorter viewport.
+    tap(view, 350, 255);
+    assert_eq!(wifi.get_phase(), WifiPhase::Scanning);
+    assert_eq!(sent.borrow().last().unwrap(), "scan");
+    for i in 0..wifi::MAX_NETWORKS - 1 {
+        let mut ap = net(&format!("Lab {i}"), Security::Wpa2);
+        ap.rssi = -55 - i as i8;
+        wifi::update(ui, Notice::Found(ap));
+    }
+    wifi::update(ui, Notice::Found(net("Guest", Security::Open)));
+    wifi::update(ui, Notice::Complete);
+    draw();
+    for _ in 0..4 {
+        swipe(view, &[(120, 760), (120, 700), (120, 240)]);
+        draw();
+        assert_eq!(wifi.get_selected(), -1);
+    }
+    let bottom = wifi.get_scroll_y();
+    assert!(bottom < -1400.0, "did not reach last network: {bottom}");
+    tap(view, 120, 750);
+    let last = wifi::MAX_NETWORKS - 1;
+    assert_eq!(wifi.get_selected(), last as i32);
+    draw();
+    tap(view, 240, 726);
+    assert_eq!(wifi.get_network().as_str(), "Guest");
+    assert_eq!(wifi.get_selected(), -1);
+    assert_eq!(sent.borrow().last().unwrap(), &format!("join({last},\"\")"));
+    draw();
+}
+
 fn bluetooth_flow(view: &Ui<Demo>) {
     use crate::BluetoothPhase;
     use crate::WifiPhase;

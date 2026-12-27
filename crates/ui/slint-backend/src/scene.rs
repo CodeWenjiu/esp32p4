@@ -7,6 +7,26 @@ use slint::{
     platform::software_renderer::{PhysicalRegion, RepaintBufferType},
 };
 
+pub(crate) fn render_into<C: ComponentHandle>(
+    view: &Ui<C>,
+    pixels: &mut [u16],
+    cache: &mut RenderCache<'_>,
+    accelerator: &mut impl Accelerator,
+    mode: RepaintBufferType,
+) -> Option<PhysicalRegion> {
+    let mut damage = None;
+    view.window().draw_if_needed(|renderer| {
+        renderer.set_repaint_buffer_type(mode);
+        damage = Some(renderer.render_into_buffer(&mut crate::surface::Surface {
+            pixels: bytemuck::cast_slice_mut(pixels),
+            stride: view.window().size().width as usize,
+            accelerator,
+            cache,
+        }));
+    });
+    damage
+}
+
 pub struct Scene<'a> {
     pub(crate) pixels: &'a mut [u16],
     previous: PhysicalRegion,
@@ -35,7 +55,7 @@ impl<'a> Scene<'a> {
     ) -> Option<PhysicalRegion> {
         let damage = self.draw(view, front, cache, accelerator)?;
         if self.pixels.len() == back.len() && back.len() == front.len() {
-            let size = view.window.size();
+            let size = view.window().size();
             Window {
                 left: 0,
                 right: size.width as usize,
@@ -59,7 +79,13 @@ impl<'a> Scene<'a> {
         accelerator: &mut impl Accelerator,
     ) -> Option<PhysicalRegion> {
         match self.prepare(view, cache, accelerator, false) {
-            Prepared::Direct => view.draw_accelerated(back, cache, accelerator),
+            Prepared::Direct => render_into(
+                view,
+                back,
+                cache,
+                accelerator,
+                RepaintBufferType::SwappedBuffers,
+            ),
             Prepared::Idle => None,
             Prepared::Copy(windows) => {
                 for &window in windows.as_slice() {
@@ -87,19 +113,19 @@ impl<'a> Scene<'a> {
         accelerator: &mut impl Accelerator,
         overlay_changed: bool,
     ) -> Prepared {
-        let size = view.window.size();
+        let size = view.window().size();
         let stride = size.width as usize;
         if self.pixels.len() != stride * size.height as usize {
             return Prepared::Direct;
         }
-        let damage = view
-            .render_into(
-                self.pixels,
-                cache,
-                accelerator,
-                RepaintBufferType::ReusedBuffer,
-            )
-            .unwrap_or_default();
+        let damage = render_into(
+            view,
+            self.pixels,
+            cache,
+            accelerator,
+            RepaintBufferType::ReusedBuffer,
+        )
+        .unwrap_or_default();
         self.plan(damage, stride, size.height as usize, overlay_changed)
     }
 

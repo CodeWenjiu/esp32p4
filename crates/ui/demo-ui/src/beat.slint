@@ -41,6 +41,11 @@ export component Pulse inherits Rectangle {
     callback reset-bank(int, bool);
 
     private property <int> base: bank * 32;
+    private property <length> bottom-anchor: 669px;
+    private property <float> bottom-scale: clamp((root.height - root.bottom-anchor) / 185px, 0.0, 1.0);
+    private property <length> hint-y: root.bottom-anchor + (690px - root.bottom-anchor) * root.bottom-scale;
+    private property <length> button-y: root.bottom-anchor + (738px - root.bottom-anchor) * root.bottom-scale;
+    private property <length> button-height: 90px * root.bottom-scale;
 
     for i in 4 : Rectangle {
         x: 20px + i * 9px; y: 46px - i * 7px;
@@ -147,17 +152,17 @@ export component Pulse inherits Rectangle {
     }
 
     Text {
-        x: 18px; y: 690px; width: 444px; horizontal-alignment: center;
+        x: 18px; y: root.hint-y; width: 444px; horizontal-alignment: center;
         text: "轻触音轨可静音  /  多指横滑可同时编辑不同轨道"; color: Night.secondary;
     }
 
-    Key { x: 18px; y: 738px; width: 204px; height: 90px;
+    Key { x: 18px; y: root.button-y; width: 204px; height: root.button-height;
         label: root.playing ? "暂停" : "播放"; type-size: 24px;
         fill: root.playing ? Night.rose-panel : Night.mint-panel;
         ink: root.playing ? Night.rose : Night.mint;
         activate => { root.playing = !root.playing; } }
-    Key { x: 232px; y: 738px; width: 110px; height: 90px;
+    Key { x: 232px; y: root.button-y; width: 110px; height: root.button-height;
         label: "清空"; activate => { root.reset-bank(root.bank, false); } }
-    Key { x: 352px; y: 738px; width: 110px; height: 90px;
+    Key { x: 352px; y: root.button-y; width: 110px; height: root.button-height;
         label: "重置"; activate => { root.reset-bank(root.bank, true); } }
 }

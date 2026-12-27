@@ -1,8 +1,7 @@
 //! One visible Slint window plus optional offscreen tiles, sharing a monotonic clock.
-use crate::{RenderCache, input::Pointer, surface::Surface};
+use crate::input::Pointer;
 use alloc::{boxed::Box, rc::Rc};
 use core::{cell::Cell, time::Duration};
-use display::Accelerator;
 use slint::{
     ComponentHandle, PhysicalSize,
     platform::{
@@ -106,40 +105,13 @@ impl<C: ComponentHandle> Ui<C> {
         damage
     }
 
-    /// Use caller-owned, bounded caches and synchronous raster operations.
-    /// The same cache can be used with both buffers; it never borrows their pixels.
-    pub fn draw_accelerated(
-        &self,
-        pixels: &mut [u16],
-        cache: &mut RenderCache<'_>,
-        accelerator: &mut impl Accelerator,
-    ) -> Option<PhysicalRegion> {
-        self.render_into(
-            pixels,
-            cache,
-            accelerator,
-            RepaintBufferType::SwappedBuffers,
-        )
+    /// Access the same window for custom raster targets, without installing another platform.
+    pub fn window(&self) -> &MinimalSoftwareWindow {
+        &self.window
     }
 
-    pub(super) fn render_into(
-        &self,
-        pixels: &mut [u16],
-        cache: &mut RenderCache<'_>,
-        accelerator: &mut impl Accelerator,
-        mode: RepaintBufferType,
-    ) -> Option<PhysicalRegion> {
-        let mut damage = None;
-        self.window.draw_if_needed(|renderer| {
-            renderer.set_repaint_buffer_type(mode);
-            damage = Some(renderer.render_into_buffer(&mut Surface {
-                pixels: bytemuck::cast_slice_mut(pixels),
-                stride: self.window.size().width as usize,
-                accelerator,
-                cache,
-            }));
-        });
-        damage
+    pub fn set_sliding(&self, active: bool) {
+        self.sliding.set(active);
     }
 
     pub fn wait_ms(&self, until_tick: u64) -> u32 {

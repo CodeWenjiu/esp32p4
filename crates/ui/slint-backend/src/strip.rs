@@ -152,3 +152,21 @@ impl Viewport {
         }
     }
 }
+
+impl slint_window::Overlay for Strip {
+    fn fits(&self, stride: usize, rows: usize) -> bool {
+        self.fits(stride, rows)
+    }
+    fn hide(&mut self) {
+        self.hide()
+    }
+    fn show(
+        &mut self,
+        x: Range<usize>,
+        y: Range<usize>,
+        source_top: usize,
+        paint: &mut dyn FnMut(&mut [u16], usize) -> bool,
+    ) -> bool {
+        self.show(x, y, source_top, paint)
+    }
+}

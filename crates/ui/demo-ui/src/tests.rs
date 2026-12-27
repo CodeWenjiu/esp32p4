@@ -344,6 +344,72 @@ fn edit_patterns_and_transport_by_touch() {
     multi_track(&view);
     bpm_drag(&view);
     home::tests::return_and_resume(&view);
+    compact_480x800(&view);
+}
+
+fn compact_480x800(view: &Ui<Demo>) {
+    let ui = &view.component;
+    ui.set_brightness(60);
+    ui.set_pulse_open(false);
+    ui.set_apps_open(false);
+    ui.set_playing(true);
+    view.component
+        .window()
+        .set_size(PhysicalSize::new(480, 800));
+    let mut frame = vec![0u16; 480 * 800];
+    ui.window().request_redraw();
+    assert!(view.draw(&mut frame));
+
+    view.handle_touch(Report::Single {
+        id: 0,
+        x: 378,
+        y: 725,
+    });
+    assert_eq!(ui.get_brightness(), 100);
+    view.handle_touch(Report::Released);
+    view.handle_touch(Report::Single {
+        id: 0,
+        x: 240,
+        y: 780,
+    });
+    view.handle_touch(Report::Released);
+    assert!(ui.get_apps_open());
+
+    ui.set_apps_open(false);
+    ui.set_pulse_open(true);
+    ui.window().request_redraw();
+    assert!(view.draw(&mut frame));
+    view.handle_touch(Report::Single {
+        id: 0,
+        x: 118,
+        y: 730,
+    });
+    view.handle_touch(Report::Released);
+    assert!(!ui.get_playing());
+
+    let pads = ui.get_pads();
+    ui.invoke_reset_bank(0, false);
+    let mut input = input::Input::default();
+    input.handle(
+        view,
+        Report::Single {
+            id: 7,
+            x: 115,
+            y: 460,
+        },
+    );
+    assert!(input.is_drawing());
+    input.handle(
+        view,
+        Report::Single {
+            id: 7,
+            x: 161,
+            y: 800,
+        },
+    );
+    assert_eq!(pads.row_data(1), Some(false));
+    assert!(!input.is_drawing());
+    home::tests::wifi_compact_480x800(view);
 }
 
 fn multi_track(view: &Ui<Demo>) {

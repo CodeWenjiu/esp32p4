@@ -5,15 +5,16 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-board-core.workspace = true
+p4-runtime.workspace = true
 embassy-sync = "0.9"
 slint.workspace = true
-slint-backend.workspace = true
+slint-window.workspace = true
 touch.workspace = true
 zeroize = { version = "1.8", default-features = false }
 
 [dev-dependencies]
 display.workspace = true
+slint-backend.workspace = true
 
 [build-dependencies]
 slint-build = "1.19.1"

@@ -3,6 +3,7 @@
 
 pub mod dma;
 pub mod psram;
+pub mod telemetry;
 
 #[cfg(target_os = "none")]
 mod executor;

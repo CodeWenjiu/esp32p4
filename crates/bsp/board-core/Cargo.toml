@@ -4,5 +4,8 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[dependencies]
+p4-runtime.workspace = true
+
 [target.'cfg(target_os = "none")'.dependencies]
 esp-hal = { workspace = true, features = ["unstable"] }

@@ -3,7 +3,7 @@
 use crate::{Demo, Wifi, WifiAction, WifiPhase, WifiRow};
 use core::{cell::RefCell, net::Ipv4Addr};
 use slint::{ComponentHandle, Model, SharedString, VecModel};
-use slint_backend::{Offscreen, Strip, Ui};
+use slint_window::{Offscreen, Overlay, Ui};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const MAX_NETWORKS: usize = 24;
@@ -25,7 +25,7 @@ pub(crate) struct ListCache {
 }
 
 impl ListCache {
-    pub(crate) fn update(&mut self, view: &Ui<Demo>, strip: &mut Strip) {
+    pub(crate) fn update(&mut self, view: &Ui<Demo>, strip: &mut dyn Overlay) {
         let wifi = view.component.global::<Wifi>();
         let ready =
             wifi.get_opened() && wifi.get_phase() == WifiPhase::Ready && wifi.get_selected() < 0;
@@ -73,7 +73,7 @@ impl ListCache {
         let Some(tile) = self.tile.as_ref() else {
             return;
         };
-        let cached = strip.show(18..462, 211..211 + HEIGHT, top, |pixels, stride| {
+        let cached = strip.show(18..462, 211..211 + HEIGHT, top, &mut |pixels, stride| {
             let mut painted = false;
             for i in top / PITCH..(top + HEIGHT).div_ceil(PITCH) {
                 if self.valid & (1 << i) != 0 {

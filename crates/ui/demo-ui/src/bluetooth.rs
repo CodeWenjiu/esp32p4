@@ -67,17 +67,27 @@ fn start_scan(bluetooth: &Bluetooth) {
     bluetooth.set_phase(BluetoothPhase::Scanning);
 }
 
-/// Bind the BLE page and start it in the idle state. Selection is only
-/// accepted after a completed scan, and blocked or busy actions are ignored.
-pub fn bind(ui: &Demo, submit: impl Fn(Request) + 'static) {
-    let weak = ui.as_weak();
+fn prepare(ui: &Demo, scan_only: bool) -> Bluetooth<'_> {
     let bluetooth = ui.global::<Bluetooth>();
     bluetooth.set_enabled(true);
     bluetooth.set_opened(false);
+    bluetooth.set_scan_only(scan_only);
     bluetooth.set_phase(BluetoothPhase::Idle);
     bluetooth.set_rows(VecModel::from_slice(&[]));
     bluetooth.set_peer(empty_row());
     bluetooth.set_scroll_y(0.0);
+    bluetooth
+}
+
+/// Bind the BLE page and start it in the idle state. Selection is only
+/// accepted after a completed scan, and blocked or busy actions are ignored.
+pub fn bind(ui: &Demo, submit: impl Fn(Request) + 'static) {
+    bind_mode(ui, false, submit);
+}
+
+fn bind_mode(ui: &Demo, scan_only: bool, submit: impl Fn(Request) + 'static) {
+    let weak = ui.as_weak();
+    let bluetooth = prepare(ui, scan_only);
     bluetooth.on_action(move |action, index| {
         let Some(ui) = weak.upgrade() else { return };
         let bluetooth = ui.global::<Bluetooth>();
@@ -93,6 +103,14 @@ pub fn bind(ui: &Demo, submit: impl Fn(Request) + 'static) {
         }
         let phase = bluetooth.get_phase();
         if blocked(phase) || bluetooth.get_busy() {
+            return;
+        }
+        if scan_only
+            && matches!(
+                action,
+                BluetoothAction::Connect | BluetoothAction::Disconnect
+            )
+        {
             return;
         }
         if bluetooth.get_linked() {
@@ -131,6 +149,12 @@ pub fn bind(ui: &Demo, submit: impl Fn(Request) + 'static) {
             BluetoothAction::Disconnect | BluetoothAction::Back => {}
         }
     });
+}
+
+/// Bind the BLE page in observe-only mode: it scans for BLE broadcasts and
+/// never connects. Scanning is allowed regardless of Wi-Fi state.
+pub fn bind_scanner(ui: &Demo, scan: impl Fn() + 'static) {
+    bind_mode(ui, true, move |_| scan());
 }
 
 impl Device {
@@ -240,11 +264,12 @@ pub fn update(ui: &Demo, notice: Notice) {
 pub(crate) mod tests {
     use super::*;
     use crate::{BluetoothAction, BluetoothPhase, Event, Mailbox};
-    use core::cell::RefCell;
+    use core::cell::{Cell, RefCell};
     use embassy_sync::blocking_mutex::raw::NoopRawMutex;
-    use slint::ComponentHandle;
+    use slint::{ComponentHandle, PhysicalSize};
     use slint_backend::Ui;
     use std::rc::Rc;
+    use touch::Report;
 
     fn device(name: &str, address: [u8; 6], random: bool, rssi: i8, connectable: bool) -> Device {
         Device {
@@ -264,6 +289,27 @@ pub(crate) mod tests {
             log.borrow_mut().push(request)
         });
         sent
+    }
+
+    fn bind_scanner_for(view: &Ui<crate::Demo>) -> Rc<Cell<usize>> {
+        let scans = Rc::new(Cell::new(0));
+        let count = scans.clone();
+        bind_scanner(&view.component, move || count.set(count.get() + 1));
+        scans
+    }
+
+    fn tap(view: &Ui<crate::Demo>, x: u16, y: u16) {
+        let mut input = crate::input::Input::default();
+        input.handle(view, Report::Single { id: 0, x, y });
+        input.handle(view, Report::Released);
+    }
+
+    fn swipe(view: &Ui<crate::Demo>, points: &[(u16, u16)]) {
+        let mut input = crate::input::Input::default();
+        for &(x, y) in points {
+            input.handle(view, Report::Single { id: 0, x, y });
+        }
+        input.handle(view, Report::Released);
     }
 
     #[test]
@@ -562,5 +608,116 @@ pub(crate) mod tests {
         assert_eq!(bt.get_phase(), BluetoothPhase::Unavailable);
         update(ui, Notice::Ready);
         assert_eq!(bt.get_phase(), BluetoothPhase::Idle);
+        scanner_flow(view);
+    }
+
+    fn scanner_flow(view: &Ui<crate::Demo>) {
+        let ui = &view.component;
+        let wifi = ui.global::<crate::Wifi>();
+        let bt = ui.global::<Bluetooth>();
+        crate::wifi::update(ui, crate::wifi::Notice::Disconnected);
+        ui.window().set_size(PhysicalSize::new(480, 800));
+        let scans = bind_scanner_for(view);
+        assert!(bt.get_scan_only());
+        assert!(!bt.get_opened());
+        assert_eq!(bt.get_phase(), BluetoothPhase::Idle);
+        assert_eq!(bt.get_status().as_str(), "BLE 仅扫描");
+        let mut frame = vec![0u16; 480 * 800];
+        let mut draw = || {
+            ui.window().request_redraw();
+            let _ = view.draw(&mut frame);
+        };
+        draw();
+
+        // Wi-Fi on DHCP no longer blocks BLE scanning.
+        crate::wifi::update(ui, crate::wifi::Notice::Dhcp);
+        assert!(wifi.get_linked() && wifi.get_address().is_empty());
+        bt.invoke_action(BluetoothAction::Open, 0);
+        assert!(bt.get_opened());
+        assert_eq!(bt.get_phase(), BluetoothPhase::Scanning);
+        assert_eq!(bt.get_status().as_str(), "正在扫描 BLE 广播…");
+        assert_eq!(scans.get(), 1);
+
+        let public = device(
+            "Mesh",
+            [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01],
+            false,
+            -42,
+            true,
+        );
+        let locked = device(
+            "Locked",
+            [0x10, 0x20, 0x30, 0x40, 0x50, 0x60],
+            false,
+            -70,
+            false,
+        );
+        update(ui, Notice::Found(public));
+        update(ui, Notice::Found(locked));
+        update(ui, Notice::Complete);
+        assert_eq!(bt.get_phase(), BluetoothPhase::Ready);
+        assert_eq!(bt.get_rows().row_count(), 2);
+        assert_eq!(bt.get_status().as_str(), "BLE 广播（仅扫描）");
+        draw();
+
+        // Scan-only mode never connects, including from a tapped row.
+        bt.invoke_action(BluetoothAction::Connect, 0);
+        bt.invoke_action(BluetoothAction::Disconnect, 0);
+        tap(view, 120, 251);
+        assert_eq!(bt.get_phase(), BluetoothPhase::Ready);
+        assert_eq!(bt.get_peer().name.as_str(), "");
+        assert_eq!(scans.get(), 1);
+
+        // Online Wi-Fi keeps its address across rescans.
+        crate::wifi::update(
+            ui,
+            crate::wifi::Notice::Online(core::net::Ipv4Addr::new(192, 168, 4, 20)),
+        );
+        assert!(wifi.get_linked());
+        assert_eq!(wifi.get_address().as_str(), "192.168.4.20");
+        draw();
+        tap(view, 381, 141);
+        assert_eq!(scans.get(), 2);
+        assert_eq!(bt.get_phase(), BluetoothPhase::Scanning);
+        assert_eq!(wifi.get_address().as_str(), "192.168.4.20");
+
+        // All broadcast rows remain scrollable at 480x800, but never connect.
+        for i in 0..MAX_DEVICES {
+            let mut found = public;
+            found.rssi = -42 - i as i8;
+            update(ui, Notice::Found(found));
+        }
+        update(ui, Notice::Complete);
+        assert_eq!(bt.get_phase(), BluetoothPhase::Ready);
+        assert_eq!(bt.get_rows().row_count(), MAX_DEVICES);
+        draw();
+        for _ in 0..4 {
+            swipe(view, &[(120, 760), (120, 700), (120, 240)]);
+            draw();
+            assert_eq!(bt.get_phase(), BluetoothPhase::Ready);
+        }
+        let bottom = bt.get_scroll_y();
+        assert!(bottom < -1400.0, "did not reach last device: {bottom}");
+        tap(view, 120, 750);
+        assert_eq!(bt.get_phase(), BluetoothPhase::Ready);
+        assert_eq!(bt.get_peer().name.as_str(), "");
+        assert_eq!(scans.get(), 2);
+        assert_eq!(wifi.get_address().as_str(), "192.168.4.20");
+
+        // The 854 layout keeps its original rescan button and back behavior.
+        ui.window().set_size(PhysicalSize::new(480, 854));
+        let mut frame = vec![0u16; 480 * 854];
+        ui.window().request_redraw();
+        let _ = view.draw(&mut frame);
+        tap(view, 381, 141);
+        assert_eq!(scans.get(), 3);
+        assert_eq!(bt.get_phase(), BluetoothPhase::Scanning);
+        assert_eq!(wifi.get_address().as_str(), "192.168.4.20");
+        tap(view, 400, 39);
+        assert!(!bt.get_opened());
+
+        let _ = bind_for(view);
+        assert!(!bt.get_scan_only());
+        assert_eq!(bt.get_status().as_str(), "未连接");
     }
 }

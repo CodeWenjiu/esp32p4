@@ -10,6 +10,9 @@ display.workspace = true
 i-slint-renderer-software.workspace = true
 ram-hot.workspace = true
 slint.workspace = true
+slint-window.workspace = true
+
+[dev-dependencies]
 touch.workspace = true
 
 [target.'cfg(target_os = "none")'.dependencies]

@@ -12,16 +12,16 @@ mod home;
 mod input;
 pub mod wifi;
 
-pub use board_core::metrics::SystemMemory;
 use embassy_sync::blocking_mutex::raw::RawMutex;
 pub use events::{Contact, Event, Mailbox};
+pub use p4_runtime::telemetry::SystemMemory;
 use slint::{ComponentHandle, Model, VecModel};
-use slint_backend::{Slide, Ui, Update};
+use slint_window::{Slide, Ui, Update};
 
 /// Poll time per thousand wall-clock units, in UI, touch, alarm, button, monitor, Wi-Fi order.
-pub type TaskLoad = board_core::metrics::TaskLoad<6>;
+pub type TaskLoad = p4_runtime::telemetry::TaskLoad<6>;
 /// System telemetry sample using the UI's six task loads.
-pub type Sample = board_core::metrics::Sample<6>;
+pub type Sample = p4_runtime::telemetry::Sample<6>;
 
 slint::include_modules!();
 
@@ -93,7 +93,9 @@ impl App {
     pub const STRIP_BYTES: usize = wifi::STRIP_BYTES;
 
     /// After dispatch, before the scene is prepared. Other screens use normal Slint damage.
-    pub fn paint_strip(&mut self, view: &Ui<Demo>, strip: &mut slint_backend::Strip) {
+    // Keep the tile renderer in demo-ui. The P4 SRAM layout selects only the
+    // live renderer instantiated in firmware, not a second offscreen copy.
+    pub fn paint_strip(&mut self, view: &Ui<Demo>, strip: &mut dyn slint_window::Overlay) {
         self.list.update(view, strip);
     }
 

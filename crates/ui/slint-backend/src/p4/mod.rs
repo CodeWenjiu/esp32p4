@@ -130,17 +130,23 @@ pub async fn run<C: ComponentHandle, F: Future<Output = ()>, G: Future, L>(
             motion = Some((direction, ready));
         }
         let slices = motion.and_then(|(direction, start)| {
-            direction.slices(width, height, (ready - start).as_millis())
+            crate::slide::compositor::slices(direction, width, height, (ready - start).as_millis())
         });
         if slices.is_none() {
             motion = None;
         }
-        view.sliding.set(motion.is_some());
+        view.set_sliding(motion.is_some());
         let submitted = match plan {
             Prepared::Direct => {
                 let _permit = render_permit().await;
-                view.draw_accelerated(frame.pixels(), &mut cache, &mut raster)
-                    .is_some()
+                crate::scene::render_into(
+                    &view,
+                    frame.pixels(),
+                    &mut cache,
+                    &mut raster,
+                    platform::software_renderer::RepaintBufferType::SwappedBuffers,
+                )
+                .is_some()
             }
             Prepared::Idle => false,
             Prepared::Copy(windows) => {
