@@ -1,29 +1,20 @@
-use crate::{
-    dma_probe::Probe,
+//! Cooperative Embassy tasks for the v1.3 heartbeat, diagnostics, and status LED.
+
+use super::{BOOT_BUTTON, boot::Boot, dma_probe::Probe, radio, usb};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use embassy_time::{Duration, Instant, Ticker, Timer, with_deadline};
+use firmware_spotpear_mini::{
     glow::{self, Glow},
     telemetry,
     ticks::Ticks,
-    usb,
 };
-use core::{
-    arch::global_asm,
-    panic::PanicInfo,
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
-};
-
-use embassy_time::{Duration, Instant, Ticker, Timer, with_deadline};
 use led::{Rgb, ws2812b};
 use p4_runtime::{Hart, TaskTime};
-use p4_v1::{Power, Sensor, Startup, Usb, Watchdog, memory, micros};
-use power_management::Speed;
-use static_cell::StaticCell;
+use p4_v1::{Power, Sensor, Usb, Watchdog, memory, micros};
 
 static MONITOR: TaskTime = TaskTime::new();
 static SYSTEM: TaskTime = TaskTime::new();
 static TICKS: Ticks = Ticks::new();
-
-const RGB_DATA: usize = 10;
-const BOOT_BUTTON: usize = 35;
 
 // Only the system task waits on TICKS. The animation consumes its verdict,
 // never the worker's waker. A missing verdict must not leave a live-looking LED.
@@ -33,7 +24,14 @@ static VERDICT: AtomicU8 = AtomicU8::new(0);
 static RMT_OK: AtomicBool = AtomicBool::new(false);
 
 #[embassy_executor::task]
-async fn indicator(mut tx: p4_v1::rmt::Tx, gpio: p4_v1::Gpio) {
+pub(super) async fn indicator(
+    mut tx: p4_v1::rmt::Tx,
+    mut gpio: p4_v1::Gpio,
+    port: &'static Usb,
+    mut ext: Option<radio::Ext>,
+    spawner: embassy_executor::Spawner,
+) {
+    let mut trigger = radio::Trigger::default();
     let mut glow = Glow::default();
     let mut status = 0;
     let mut expires = Instant::now() + Duration::from_secs(1);
@@ -43,6 +41,13 @@ async fn indicator(mut tx: p4_v1::rmt::Tx, gpio: p4_v1::Gpio) {
     let mut sent = false;
     loop {
         Timer::at(at).await;
+        if ext.is_some()
+            && trigger.requested(port)
+            && let Some(mut ext) = ext.take()
+        {
+            ext.host.attach(&mut gpio, [18, 19, 14, 15, 16, 17]);
+            spawner.spawn(radio::run(port, ext).expect("one radio"));
+        }
         let now = Instant::now();
         at += period;
         if at <= now {
@@ -57,7 +62,7 @@ async fn indicator(mut tx: p4_v1::rmt::Tx, gpio: p4_v1::Gpio) {
         }
         let color = match status {
             GOOD => glow.next(gpio.is_low(BOOT_BUTTON)),
-            FAILED => Rgb::new(8, 0, 0),
+            FAILED => Rgb::new(255, 0, 0),
             _ => Rgb::OFF,
         };
         if tx.try_send(&ws2812b::frame(color)).is_err() {
@@ -70,124 +75,8 @@ async fn indicator(mut tx: p4_v1::rmt::Tx, gpio: p4_v1::Gpio) {
     }
 }
 
-struct Boot {
-    id: Option<u32>,
-    sha_us: Option<u32>,
-    aes: bool,
-    rates: [u32; 3],
-    psram_ms: [u32; 3],
-    ram: Result<&'static str, &'static str>,
-    reserved: usize,
-    rng: bool,
-    reset: u32,
-    wdt: bool,
-}
-
-global_asm!(
-    include_str!("start.S"),
-    main = sym run, fault = sym usb::fault, line = const p4_v1::TIMER_LINE,
-);
-
-// esp_app_desc_t, independent of esp-bootloader-esp-idf's v3 HAL dependency.
-// espflash supplies the ELF SHA-256 at 0x90 when packaging the application.
-#[used]
-#[unsafe(link_section = ".flash.appdesc")]
-static APP_DESC: [u8; 256] = {
-    const fn put(desc: &mut [u8; 256], offset: usize, bytes: &[u8]) {
-        assert!(bytes.len() < 32);
-        let mut i = 0;
-        while i < bytes.len() {
-            desc[offset + i] = bytes[i];
-            i += 1;
-        }
-    }
-    let mut desc = [0; 256];
-    put(&mut desc, 0, &0xabcd5432u32.to_le_bytes());
-    put(&mut desc, 16, env!("CARGO_PKG_VERSION").as_bytes());
-    put(&mut desc, 48, env!("CARGO_BIN_NAME").as_bytes());
-    put(&mut desc, 112, b"Rust");
-    put(&mut desc, 178, &u16::MAX.to_le_bytes());
-    desc[180] = 16; // log2(64 KiB MMU page)
-    desc
-};
-
-extern "C" fn run(flash: u32) -> ! {
-    // SAFETY: start.S installed the ECO1 vectors in low SRAM with MIE masked.
-    // The ROM relinquished peripherals and PSRAM. Hart 1 is parked, with its
-    // own stack and entry in mini.x/start.S and both FROM_CPU lines reserved.
-    let (mut startup, parts) = unsafe { Startup::init() };
-    let watchdog = parts.watchdog;
-    let mut gpio = parts.gpio;
-    gpio.input_pull_up(BOOT_BUTTON);
-    let tx = startup.rmt_tx(parts.rmt, &mut gpio, RGB_DATA);
-    static PORT: StaticCell<Usb> = StaticCell::new();
-    let port: &'static Usb = PORT.init(parts.usb);
-    let id = startup.flash_id(parts.flash);
-    let aes = startup.test_aes(parts.aes);
-    let mut sha = startup.sha256(parts.sha);
-    let mut ram = startup.probe_psram(parts.psram);
-    let rng = startup.sample_adc(parts.adc).is_some();
-    let dma = startup.dma(parts.dma);
-    let worker = startup.start_worker().expect("core1 launch");
-    let chip = startup
-        .finish(Some(parts.tsens))
-        .expect("unexpected clock tree");
-    let power = chip.power();
-    let mut rates = [0; 3];
-    let mut psram_ms = [0; 3];
-    let mut boost = power.request_min_cpu(Speed::MIN);
-    for (i, mhz) in [90, 180, 360].into_iter().enumerate() {
-        boost.set_min(Speed::from_mhz(mhz).unwrap());
-        rates[i] = p4_v1::measure_mhz();
-        if flash == 0
-            && let Ok(memory) = &mut ram
-        {
-            let start = micros();
-            if let Err(err) = memory.verify_all(mhz, || watchdog.feed()) {
-                ram = Err(err);
-            }
-            psram_ms[i] = ((micros() - start) / 1000) as u32;
-        }
-    }
-    let start = micros();
-    let sha_us = sha.self_test().then(|| (micros() - start) as u32);
-    let mut slot = None;
-    let mut probe = None;
-    let mut reserved = 0;
-    let ram = ram.and_then(|memory| {
-        let mut pool = memory.into_reservations();
-        slot = Some(pool.reserve_future().ok_or("reserve")?);
-        probe = Some(Probe::new(dma, &mut pool).ok_or("dma-reserve")?);
-        reserved = pool.reserved_bytes();
-        Ok(if flash == 0 {
-            "32MiB/full"
-        } else {
-            "32MiB/pages"
-        })
-    });
-    let boot = Boot {
-        id,
-        sha_us,
-        aes,
-        rates,
-        psram_ms,
-        ram,
-        reserved,
-        rng,
-        reset: parts.reset_reason,
-        wdt: watchdog.is_enabled(),
-    };
-    drop(boost);
-    chip.run(|spawner, sensor| {
-        worker.spawn(worker_ticks().expect("one worker"));
-        spawner.spawn(monitor(port, watchdog, flash != 0, sensor, power).expect("one monitor"));
-        spawner.spawn(system(port, boot, slot, probe, power).expect("one system task"));
-        spawner.spawn(indicator(tx, gpio).expect("one RGB indicator"));
-    })
-}
-
 #[embassy_executor::task]
-async fn worker_ticks() {
+pub(super) async fn worker_ticks() {
     // Stagger the shared comparator: worker at .25 s, report at .50 s, monitor
     // at the second. Each tick must wake the sleeping boot task via its waker.
     Timer::after_millis(250).await;
@@ -203,7 +92,7 @@ async fn worker_ticks() {
 }
 
 #[embassy_executor::task]
-async fn monitor(
+pub(super) async fn monitor(
     port: &'static Usb,
     watchdog: Watchdog,
     flash: bool,
@@ -235,7 +124,7 @@ async fn monitor(
 }
 
 #[embassy_executor::task]
-async fn system(
+pub(super) async fn system(
     port: &'static Usb,
     boot: Boot,
     slot: Option<p4_runtime::psram::FutureSlot<512>>,
@@ -332,7 +221,7 @@ async fn system(
                 }
                 7 => {
                     let [slow, mid, fast] = boot.psram_ms;
-                    usb::report(port, format_args!("psram_ms={slow}/{mid}/{fast}"))
+                    usb::report(port, format_args!("psram_ms={slow}/{mid}/{fast}"));
                 }
                 _ => usb::report(
                     port,
@@ -353,9 +242,4 @@ async fn system(
         Some(slot) => slot.store(report).await,
         None => report.await,
     }
-}
-
-#[panic_handler]
-fn panic(_: &PanicInfo<'_>) -> ! {
-    usb::fault(u32::MAX, 0)
 }

@@ -11,8 +11,8 @@ Cache_Invalidate_Addr = 0x4fc003e4;
 Cache_WriteBack_Addr = 0x4fc003f4;
 MEMORY {
     DROM (r)  : ORIGIN = 0x40000020, LENGTH = 256
-    IROM (rx) : ORIGIN = 0x40010020, LENGTH = 32
-    SRAM (rwx): ORIGIN = 0x4ff10000, LENGTH = 64K
+    IROM (rx) : ORIGIN = 0x40010020, LENGTH = 512K - 32
+    SRAM (rwx): ORIGIN = 0x4ff10000, LENGTH = 96K
 }
 PHDRS {
     desc PT_LOAD FLAGS(4);
@@ -21,10 +21,18 @@ PHDRS {
     ram PT_LOAD FLAGS(6);
 }
 SECTIONS {
-    /* The P4 bootloader requires exactly two MMU mappings. Neither is
-     * referenced after the Flash trampoline branches into SRAM. */
+    /* Keep both boot and the SRAM diagnostic self-contained. Only the
+     * Flash application accepts the USB trigger for the mapped radio task. */
     .flash.appdesc : { KEEP(*(.flash.appdesc)) } > DROM :desc
-    .p4.v1_3.entry : { KEEP(*(.flash.entry)) } > IROM :entry
+    .p4.v1_3.entry : {
+        KEEP(*(.flash.entry))
+        *(.text.*5radio* .text.*7network* .text.*7smoltcp* .text.*6hosted* .text.*6sdhost*)
+        *libsmoltcp-*.rlib:*(.text.* .rodata.*)
+        *libnetwork-*.rlib:*(.text.* .rodata.*)
+        *libwireless-*.rlib:*(.text.* .rodata.*)
+        *libsha2-*.rlib:*(.text.* .rodata.*)
+        . = ALIGN(4);
+    } > IROM :entry
     .text : {
         KEEP(*(.ram.entry))
         *(.text .text.*)
@@ -49,7 +57,7 @@ SECTIONS {
 }
 _stack_top = ORIGIN(SRAM) + LENGTH(SRAM);
 _stack_start_cpu0 = _stack_top;
-_stack_end_cpu0 = _stack_start_cpu0 - 4K;
+_stack_end_cpu0 = _stack_start_cpu0 - 16K;
 _stack_start_cpu1 = _stack_end_cpu0;
 _stack_end_cpu1 = _stack_start_cpu1 - 4K;
 _sram_start = ORIGIN(SRAM);

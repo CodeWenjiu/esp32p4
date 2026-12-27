@@ -1,6 +1,6 @@
 set positional-arguments
 
-host := '--locked --target host-tuple -p bluetooth -p board -p board-core -p coprocessor -p demo-ui -p display -p firmware-common -p firmware-coprocessor -p led -p network -p p4-graphics -p p4-runtime -p p4-system -p p4-v1 -p power-management -p ram-hot -p settings -p slint-backend -p touch -p wireless -p p4'
+host_libs := '--locked --target host-tuple -p bluetooth -p board -p board-core -p coprocessor -p demo-ui -p display -p firmware-common -p firmware-coprocessor -p firmware-spotpear-mini -p led -p network -p p4-graphics -p p4-runtime -p p4-system -p p4-v1 -p panel-profiles -p power-management -p ram-hot -p settings -p slint-backend -p slint-window -p touch -p wireless'
 firmware := '--locked --workspace --exclude p4'
 
 [private]
@@ -28,13 +28,14 @@ fmt:
 
 # 主机测试，可追加测试过滤条件
 test *args:
-    cargo test {{ host }} "$@"
-    cargo test --locked --target host-tuple -p firmware-spotpear-mini --bin spotpear-mini-v1 "$@"
+    cargo test {{ host_libs }} --lib --tests "$@"
+    cargo test --locked --target host-tuple -p p4 "$@"
 
 # 检查裸机及主机代码，警告视作错误
 lint:
     cargo clippy {{ firmware }} --bins --lib --examples -- -D warnings
-    cargo clippy {{ host }} --all-targets -- -D warnings
+    cargo clippy {{ host_libs }} --lib --tests -- -D warnings
+    cargo clippy --locked --target host-tuple -p p4 --all-targets -- -D warnings
 
 # 完整本地验证，不访问设备
 check: _format build release test lint

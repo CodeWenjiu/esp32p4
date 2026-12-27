@@ -51,6 +51,9 @@ slint = { version = "=1.19.1", default-features = false, features = ["compat-1-1
 [profile.dev]
 opt-level = 2
 
+# Keep the Mini's ROM-loadable diagnostic below both hart stacks with debug assertions.
+[profile.dev.package.firmware-spotpear-mini]
+opt-level = "s"
 
 [profile.dev.package.p4]
 opt-level = 0

@@ -10,15 +10,26 @@ description = "Spotpear ESP32-P4 Mini (32 MiB Flash, 32 MiB PSRAM, USB Serial/JT
 flash_mib = 32
 console = "usb-serial-jtag"
 default = "example:spotpear-mini-monitor"
-aliases = { mini-v1 = "bin:spotpear-mini-v1", system = "example:spotpear-mini-monitor" }
+aliases = { mini-v1 = "bin:spotpear-mini-v1", mini-ext = "bin:spotpear-mini-v1", ui = "bin:spotpear-mini-ui", system = "example:spotpear-mini-monitor" }
 
 # 40 + 3 IRQs per second.
 [package.metadata.board.tests."bin:spotpear-mini-v1"]
 irqs_per_second = 43
 
+[lib]
+bench = false
+doctest = false
+
 [[bin]]
 name = "spotpear-mini-v1"
 path = "src/main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "spotpear-mini-ui"
+path = "src/ui_main.rs"
+test = false
 bench = false
 
 [[example]]
@@ -27,18 +38,32 @@ path = "examples/monitor.rs"
 
 [dependencies]
 atomic-waker = "1.1"
-embassy-executor.workspace = true
-embassy-time.workspace = true
 led.workspace = true
 p4-v1.workspace = true
+panel-profiles.workspace = true
+
+[target.'cfg(target_os = "none")'.dependencies]
+defmt.workspace = true
+demo-ui.workspace = true
+embassy-executor.workspace = true
+embassy-sync = "0.9"
+embedded-alloc = { version = "0.7", default-features = false, features = ["llff"] }
+slint.workspace = true
+slint-window.workspace = true
+touch.workspace = true
+embassy-time.workspace = true
+network.workspace = true
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = { version = "0.10", default-features = false }
 p4-runtime.workspace = true
 power-management.workspace = true
 static_cell = "2"
+wireless.workspace = true
+zeroize = { version = "1.8", default-features = false }
 
 # Only the v3.x monitor uses the HAL. The v1.3 binary boots directly from the PAC.
 [target.'cfg(target_os = "none")'.dev-dependencies]
 board.workspace = true
-defmt.workspace = true
 esp-hal = { workspace = true, features = ["defmt", "unstable"] }
 firmware-common.workspace = true
 p4-system.workspace = true

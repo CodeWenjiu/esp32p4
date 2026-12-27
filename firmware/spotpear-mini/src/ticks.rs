@@ -39,8 +39,16 @@ impl Ticks {
     }
 }
 
+impl Default for Ticks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     use std::{
         pin::pin,

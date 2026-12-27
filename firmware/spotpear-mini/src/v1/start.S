@@ -29,6 +29,16 @@ _ram_start:
     addi t0, t0, 4
     j 1b
 2:
+    beqz a0, 4f
+    /* Invalidate stale L1 DCache + L2 Cache lines left at 0x4000_0000 by the
+     * 2nd-stage bootloader (same workaround as esp-hal's esp32p4 riscv_preinit). */
+    mv s0, a0
+    li a0, 0x30
+    li a1, 0x40000000
+    li a2, 0x04000000
+    call Cache_Invalidate_Addr
+    mv a0, s0
+4:
     la a1, {main}
     j .Lvectors_init
 
@@ -66,7 +76,8 @@ __p4_v1_start_worker:
     .word __p4_v1_timer
     .word __p4_v1_dma
     .word __p4_v1_ipi
-    .rept 45 - {line}
+    .word __p4_v1_vdma
+    .rept 44 - {line}
     .word .Lfault
     .endr
 .option pop

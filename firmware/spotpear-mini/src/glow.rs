@@ -6,16 +6,16 @@ const BREATH: u32 = 4 * FPS;
 const INHALE: u32 = BREATH * 2 / 5;
 const STOP: u32 = 5 * FPS;
 const COOL: [Rgb; 4] = [
-    Rgb::new(1, 22, 14),
-    Rgb::new(3, 15, 28),
-    Rgb::new(20, 6, 28),
-    Rgb::new(6, 10, 30),
+    Rgb::new(12, 255, 162),
+    Rgb::new(27, 137, 255),
+    Rgb::new(182, 55, 255),
+    Rgb::new(51, 85, 255),
 ];
 const WARM: [Rgb; 4] = [
-    Rgb::new(28, 10, 2),
-    Rgb::new(28, 5, 7),
-    Rgb::new(25, 3, 16),
-    Rgb::new(28, 6, 5),
+    Rgb::new(255, 91, 18),
+    Rgb::new(255, 46, 64),
+    Rgb::new(255, 31, 163),
+    Rgb::new(255, 55, 46),
 ];
 
 // Cubic smoothstep in Q8: zero slope at both ends, without a float runtime.
@@ -70,18 +70,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn both_palettes_reach_full_scale() {
+        for pressed in [false, true] {
+            let mut glow = Glow::default();
+            let peak = (0..4 * STOP)
+                .map(|_| {
+                    let color = glow.next(pressed);
+                    color.red.max(color.green).max(color.blue)
+                })
+                .max();
+            assert_eq!(peak, Some(255));
+        }
+    }
+
+    #[test]
     fn breathes_without_blackouts_or_jumps_including_button_reversals() {
         let mut glow = Glow::default();
         let first = glow.next(false);
         let mut last = first;
         let mut warm = false;
         for frame in 1..=4 * STOP {
+            let previous_warmth = glow.warmth;
             let color = glow.next((60..68).contains(&frame) || (73..310).contains(&frame));
-            warm |= color.red > 20 && color.blue < 10;
+            warm |= color.red > 200 && color.blue < 90;
             assert_ne!(color, Rgb::OFF);
-            assert!(color.red.abs_diff(last.red) <= 3);
-            assert!(color.green.abs_diff(last.green) <= 3);
-            assert!(color.blue.abs_diff(last.blue) <= 3);
+            // Allow up to 10% per frame during the half-second BOOT fade.
+            let limit = if glow.warmth != previous_warmth {
+                26
+            } else {
+                8
+            };
+            assert!(color.red.abs_diff(last.red) <= limit);
+            assert!(color.green.abs_diff(last.green) <= limit);
+            assert!(color.blue.abs_diff(last.blue) <= limit);
             last = color;
         }
         assert!(warm);

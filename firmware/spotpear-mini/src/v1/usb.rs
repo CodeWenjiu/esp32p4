@@ -1,9 +1,9 @@
 //! Single short CDC packet per sample. A disconnected host must never block WFI.
-use crate::telemetry::decimal;
 use core::{
     fmt::{self, Write},
     sync::atomic::{AtomicU32, Ordering},
 };
+use firmware_spotpear_mini::telemetry::decimal;
 use p4_v1::Usb;
 
 static DROPPED: AtomicU32 = AtomicU32::new(0);
