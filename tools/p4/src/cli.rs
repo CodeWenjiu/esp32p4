@@ -223,6 +223,10 @@ impl FlashCommand {
 }
 
 impl Source {
+    pub fn is_mini_ext(&self) -> bool {
+        self.is_workspace_build("spotpear-mini") && self.app.as_deref() == Some("mini-ext")
+    }
+
     pub fn is_workspace_build(&self, board: &str) -> bool {
         self.elf.is_none() && self.board.as_deref() == Some(board)
     }

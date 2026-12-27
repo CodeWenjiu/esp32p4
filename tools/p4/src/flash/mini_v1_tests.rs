@@ -115,7 +115,8 @@ fn accepts_mini_v1_and_extracts_ram() {
     let output = image(&elf).unwrap().unwrap();
     assert_eq!(output.app.addr, 0x10000);
     assert_eq!(output.app.size(), 0x10050);
-    assert_eq!(output.ram, [&TEXT_BYTES[..], &DATA_BYTES[..]].concat());
+    let ram = output.ram.as_deref().expect("mini-v1 SRAM image");
+    assert_eq!(ram, [&TEXT_BYTES[..], &DATA_BYTES[..]].concat());
 
     let app = output.app.data();
     assert_eq!(&app[..4], &[0xe9, 4, 2, 0x40]);
@@ -128,7 +129,7 @@ fn accepts_mini_v1_and_extracts_ram() {
     assert_eq!(&segments[0].2[..4], &0xabcd_5432u32.to_le_bytes());
     assert_eq!(segments[0].2[180], 16);
     assert_eq!(segments[1].0, BASE);
-    assert_eq!(segments[1].2, output.ram.as_slice());
+    assert_eq!(segments[1].2, ram);
     assert_eq!(segments[2].0, 0);
     assert!(segments[2].2.iter().all(|&b| b == 0));
     assert_eq!(segments[3].2, &ENTRY_BYTES[..]);
@@ -149,11 +150,26 @@ fn accepts_mini_v1_and_extracts_ram() {
 }
 
 #[test]
+fn mini_ui_is_flash_only_and_requires_its_own_descriptor() {
+    let mut elf = build();
+    let marker = STRINGS + 16;
+    elf[marker..marker + UI_MARKER.len()].copy_from_slice(UI_MARKER);
+    elf[marker + UI_MARKER.len()] = 0;
+    assert!(image(&elf).is_err());
+    elf[APP_DESC + 48..APP_DESC + 64].copy_from_slice(b"spotpear-mini-ui");
+    let output = image(&elf).unwrap().unwrap();
+    assert!(output.ram.is_none());
+    assert_eq!(output.app.addr, FACTORY);
+    assert_eq!(&output.app.data()[15..19], &[103, 0, 103, 0]);
+}
+
+#[test]
 fn rejects_corrupted_app_checksum_tail_and_segment_header() {
     let elf = build();
     let output = image(&elf).unwrap().unwrap();
     let app = output.app.data();
     let desc = &app[32..32 + 256];
+    let ram = output.ram.as_deref().expect("mini-v1 SRAM image");
     for (at, rehash, what) in [
         (app.len() - 33, true, "checksum"),
         (app.len() - 1, false, "SHA-256"),
@@ -169,7 +185,7 @@ fn rejects_corrupted_app_checksum_tail_and_segment_header() {
             digest.copy_from_slice(&Sha256::digest(body));
         }
         assert!(
-            validate(&bad, desc, &output.ram, &ENTRY_BYTES[..]).is_err(),
+            validate(&bad, desc, ram, &ENTRY_BYTES[..]).is_err(),
             "accepted corrupted {what}"
         );
     }
@@ -380,5 +396,111 @@ fn probe_layout_stops_at_first_bad_region_or_transport_error() {
                 "continued after failure at call {fail_at} (transport={transport})"
             );
         }
+    }
+}
+
+fn pack_mini_app(desc: &[u8], ram: &[u8], entry: &[u8]) -> Vec<u8> {
+    let gap = PAGE + 0x20 - (32 + desc.len()) - 16;
+    let (first, rest) = ram.split_at(ram.len().min(gap));
+    let count = if first.len() == gap && rest.is_empty() {
+        3
+    } else {
+        4
+    };
+    let mut app = vec![0; 24];
+    app[..4].copy_from_slice(&[0xe9, count, 2, 0x40]);
+    app[4..8].copy_from_slice(&super::ENTRY.to_le_bytes());
+    app[12..14].copy_from_slice(&Chip::Esp32p4.id().to_le_bytes());
+    app[15..17].copy_from_slice(&REV.to_le_bytes());
+    app[17..19].copy_from_slice(&REV.to_le_bytes());
+    app[23] = 1;
+    let mut xor = 0xef;
+    for (addr, payload) in [
+        (DESC, desc),
+        (BASE, first),
+        (super::ENTRY, entry),
+        (BASE + first.len() as u32, rest),
+    ] {
+        if payload.is_empty() {
+            continue;
+        }
+        app.extend_from_slice(&addr.to_le_bytes());
+        app.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        app.extend_from_slice(payload);
+        xor = payload.iter().fold(xor, |sum, &byte| sum ^ byte);
+    }
+    let end = (app.len() + 1).next_multiple_of(16);
+    app.resize(end, 0);
+    app[end - 1] = xor;
+    let digest = Sha256::digest(&app);
+    app.extend_from_slice(&digest);
+    app
+}
+
+fn reseal_mini_app(app: &mut [u8]) {
+    let mut xor = 0xef;
+    let mut at = 24;
+    for _ in 0..app[1] {
+        let len = u32::from_le_bytes(app[at + 4..at + 8].try_into().unwrap()) as usize;
+        xor = app[at + 8..at + 8 + len]
+            .iter()
+            .fold(xor, |sum, &byte| sum ^ byte);
+        at += 8 + len;
+    }
+    let end = (at + 1).next_multiple_of(16);
+    assert_eq!(app.len(), end + 32);
+    app[at..end - 1].fill(0);
+    app[end - 1] = xor;
+    let digest = Sha256::digest(&app[..end]);
+    app[end..].copy_from_slice(&digest);
+}
+
+#[test]
+fn validates_synthetic_70_kib_ram_with_espflash_split_segments() {
+    let desc: Vec<u8> = (0..256usize).map(|i| (i * 3 + 0x40) as u8).collect();
+    let ram: Vec<u8> = (0..70usize * 1024)
+        .map(|i| (i * 5 + i / 257) as u8)
+        .collect();
+    let entry = ENTRY_BYTES;
+    let gap = PAGE + 0x20 - (32 + desc.len()) - 16;
+    assert_eq!(gap, 65264);
+
+    let app = pack_mini_app(&desc, &ram, &entry);
+    validate(&app, &desc, &ram, &entry).unwrap();
+
+    let (addrs, offsets, lens): (Vec<_>, Vec<_>, Vec<_>) = {
+        let segments = packed_segments(&app);
+        (
+            segments.iter().map(|s| s.0).collect(),
+            segments.iter().map(|s| s.1 as usize).collect(),
+            segments.iter().map(|s| s.2.len()).collect(),
+        )
+    };
+    assert_eq!(addrs, [DESC, BASE, super::ENTRY, BASE + gap as u32]);
+    assert_eq!(lens, [desc.len(), gap, entry.len(), ram.len() - gap]);
+
+    for (index, what) in [
+        (0, "app descriptor"),
+        (1, "SRAM first segment"),
+        (2, "Flash entry"),
+        (3, "SRAM second segment"),
+    ] {
+        let header = offsets[index] - 8;
+        let mut wrong_addr = app.clone();
+        let addr = u32::from_le_bytes(wrong_addr[header..header + 4].try_into().unwrap()) ^ 4;
+        wrong_addr[header..header + 4].copy_from_slice(&addr.to_le_bytes());
+        reseal_mini_app(&mut wrong_addr);
+        assert!(
+            validate(&wrong_addr, &desc, &ram, &entry).is_err(),
+            "accepted wrong address for {what}"
+        );
+
+        let mut wrong_content = app.clone();
+        wrong_content[offsets[index]] ^= 1;
+        reseal_mini_app(&mut wrong_content);
+        assert!(
+            validate(&wrong_content, &desc, &ram, &entry).is_err(),
+            "accepted wrong content for {what}"
+        );
     }
 }

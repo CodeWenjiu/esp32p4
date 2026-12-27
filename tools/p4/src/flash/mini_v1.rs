@@ -26,6 +26,8 @@ use crate::{
     workspace::board::{Console, Test},
 };
 
+#[path = "mini_ext.rs"]
+mod mini_ext;
 #[path = "mini_v1_update.rs"]
 mod update;
 
@@ -40,20 +42,28 @@ const REV: u16 = 103;
 const DESC: u32 = 0x4000_0020;
 const ENTRY: u32 = 0x4001_0020;
 const MARKER: &[u8] = b".p4.v1_3.entry";
+const UI_MARKER: &[u8] = b".p4.v1_3.ui";
 const PAGE: usize = 0x10000;
 
 pub(crate) struct Image<'a> {
     pub(crate) app: Segment<'a>,
-    pub(crate) ram: Vec<u8>,
+    pub(crate) ram: Option<Vec<u8>>,
 }
 
 impl Image<'_> {
     pub(crate) fn describe(&self) {
-        println!(
-            "ESP32-P4 v1.3 only: {} bytes at {FACTORY:#x} (app only, 16 MiB header on 32 MiB Flash), {} bytes at {BASE:#x} in SRAM",
-            self.app.size(),
-            self.ram.len()
-        );
+        if let Some(ram) = &self.ram {
+            println!(
+                "ESP32-P4 v1.3 only: {} bytes at {FACTORY:#x} (app only, 16 MiB header on 32 MiB Flash), {} bytes at {BASE:#x} in SRAM",
+                self.app.size(),
+                ram.len()
+            );
+        } else {
+            println!(
+                "ESP32-P4 v1.3 only: {} bytes at {FACTORY:#x} (Flash-XIP app only, 16 MiB header on 32 MiB Flash)",
+                self.app.size()
+            );
+        }
     }
 
     pub(crate) fn execute(
@@ -70,10 +80,7 @@ impl Image<'_> {
             request.mode != Loader::Rom,
             "mini-v1 updates require the v1.3 RAM stub to verify all 32 MiB of Flash"
         );
-        ensure!(
-            request.provision.is_none(),
-            "mini-v1 has no radio diagnostics"
-        );
+        let ext = mini_ext::prepare(request)?;
         ensure!(
             binding_path.is_none()
                 || (hardware.console == Console::UsbSerialJtag && hardware.flash_mib == 32),
@@ -91,6 +98,12 @@ impl Image<'_> {
         let port = port.ok_or_else(|| miette!("mini-v1 requires --port or ESPFLASH_PORT"))?;
         let file = binding_path.ok_or_else(|| miette!("missing Mini binding path"))?;
         let binding = devices::Binding::load(Some(file))?;
+        if ext.is_some() {
+            ensure!(
+                binding.is_some(),
+                "mini-v1 ext requires an existing verified USB binding"
+            );
+        }
         let heartbeat = || match resolved.test.as_ref() {
             Some(Test::Heartbeat { irqs_per_second }) => Ok(*irqs_per_second),
             _ => Err(miette!(
@@ -98,7 +111,11 @@ impl Image<'_> {
             )),
         };
         if request.action == Action::Ram {
-            return crate::ram::run(&self.ram, port, binding.as_ref(), heartbeat()?);
+            let ram = self
+                .ram
+                .as_deref()
+                .ok_or_else(|| miette!("this v1.3 image is Flash-XIP only; use flash or run"))?;
+            return crate::ram::run(ram, port, binding.as_ref(), heartbeat()?);
         }
         let test = (request.action == Action::Test)
             .then(heartbeat)
@@ -134,7 +151,7 @@ impl Image<'_> {
                 ));
                 let factory = read_layout(device, updating)?;
                 progress.log(format_args!("original Mini bootloader and partition table verified; factory MD5 {factory:032x}"));
-                if test.is_some() {
+                if test.is_some() || ext.is_some() {
                     super::verify_installed(device, &self.app)?;
                 }
                 let update = if updating {
@@ -169,6 +186,8 @@ impl Image<'_> {
         if let Some(irqs) = test {
             heartbeat::check(&mut serial, heartbeat::APP, irqs)?;
             progress.log("Mini Flash boot passed: 10 SYSTIMER / IRQ / WFI intervals");
+        } else if let Some(job) = ext {
+            return mini_ext::run(&mut serial, job);
         } else if duration.is_some() {
             return capture_text(&mut serial);
         }
@@ -242,6 +261,9 @@ pub(crate) fn image(bytes: &[u8]) -> Result<Option<Image<'_>>> {
     let file = ElfFile32::<LittleEndian>::parse(bytes).into_diagnostic()?;
     let e = file.endian();
     let sections = file.elf_section_table();
+    if sections.section_by_name(e, UI_MARKER).is_some() {
+        return ui_image(bytes, &file);
+    }
     if sections.section_by_name(e, MARKER).is_none() {
         return Ok(None);
     }
@@ -276,7 +298,12 @@ pub(crate) fn image(bytes: &[u8]) -> Result<Option<Image<'_>>> {
                 && p.p_paddr(e) == addr
                 && p.p_flags(e) == flags
                 && p.p_memsz(e) >= len
-                && p.p_memsz(e) <= MAX_PAYLOAD
+                && p.p_memsz(e)
+                    <= if addr == ENTRY {
+                        512 * 1024 - 32
+                    } else {
+                        MAX_PAYLOAD
+                    }
                 && (flags.contains(elf::PF_W) || p.p_memsz(e) == len)
                 && len.is_multiple_of(4)
                 && sections.section_name(e, s) == Ok(name)
@@ -317,7 +344,7 @@ pub(crate) fn image(bytes: &[u8]) -> Result<Option<Image<'_>>> {
     let flash_entry = [0x0010_0513u32, 0x0ff0_0317, 0xfe03_0067].map(u32::to_le_bytes);
     let ram_entry = [0x0000_0513u32, 0x3004_7073].map(u32::to_le_bytes);
     ensure!(
-        entry == flash_entry.as_flattened() && text.starts_with(ram_entry.as_flattened()),
+        entry.starts_with(flash_entry.as_flattened()) && text.starts_with(ram_entry.as_flattened()),
         "unexpected v1.3 Flash or SRAM entry"
     );
     ensure!(
@@ -359,15 +386,79 @@ pub(crate) fn image(bytes: &[u8]) -> Result<Option<Image<'_>>> {
     let mut packaged_desc = desc.to_vec();
     packaged_desc[0x90..0xb0].copy_from_slice(&Sha256::digest(bytes));
     validate(buf, &packaged_desc, &ram, entry)?;
-    Ok(Some(Image { app, ram }))
+    Ok(Some(Image {
+        app,
+        ram: Some(ram),
+    }))
 }
 
-// mini.x emits two one-page mappings. The intervening gap holds the complete
-// contiguous SRAM payload and one zero segment, never a third MMU mapping.
+fn ui_image<'a>(bytes: &'a [u8], file: &ElfFile32<'a, LittleEndian>) -> Result<Option<Image<'a>>> {
+    let e = file.endian();
+    let header = file.elf_header();
+    let sections = file.elf_section_table();
+    let (_, ui_sec) = sections
+        .section_by_name(e, UI_MARKER)
+        .ok_or_else(|| miette!("missing .p4.v1_3.ui"))?;
+    let entry = header.e_entry(e);
+    ensure!(
+        header.e_machine(e) == elf::EM_RISCV
+            && header.e_type(e) == elf::ET_EXEC
+            && entry == ui_sec.sh_addr(e)
+            && (DESC + 256..0x40f0_0000).contains(&entry),
+        "expected v1.3 UI RISC-V executable in ROM, got entry {entry:#x}"
+    );
+    let (_, desc_sec) = sections
+        .section_by_name(e, b".flash.appdesc")
+        .ok_or_else(|| miette!("missing .flash.appdesc"))?;
+    let desc = desc_sec.data(e, bytes).into_diagnostic()?;
+    ensure!(
+        desc_sec.sh_addr(e) == DESC
+            && desc.len() == 256
+            && desc[..4] == 0xabcd_5432u32.to_le_bytes()
+            && desc[48..].starts_with(b"spotpear-mini-ui\0")
+            && desc[180] == 16,
+        "expected Mini v1 UI application descriptor and 64 KiB pages"
+    );
+    let settings = FlashSettings::new(
+        Some(FlashMode::Dio),
+        Some(FlashSize::_16Mb),
+        Some(FlashFrequency::_40Mhz),
+    );
+    let config = FlashData::new(settings, REV, None, Chip::Esp32p4, XtalFrequency::_40Mhz);
+    let format = IdfBootloaderFormat::new(bytes, &config, None, None, None, None)?;
+    let mut apps = format.ota_segments();
+    let mut app = apps
+        .next()
+        .ok_or_else(|| miette!("missing v1.3 UI application"))?;
+    ensure!(
+        apps.next().is_none() && app.addr == FACTORY && (56..=FACTORY_SIZE).contains(&app.size()),
+        "unexpected Mini UI factory application layout"
+    );
+    let buf = app.data_mut();
+    ensure!(
+        buf[17..19] == 199u16.to_le_bytes(),
+        "unexpected early bootloader range"
+    );
+    buf[17..19].copy_from_slice(&REV.to_le_bytes());
+    let (body, digest) = buf.split_at_mut(buf.len() - 32);
+    digest.copy_from_slice(&Sha256::digest(body));
+    Ok(Some(Image { app, ram: None }))
+}
+
+// espflash fills the gap between the two MMU mappings with SRAM. A larger
+// payload continues immediately after the mapped trampoline, not in a third mapping.
 fn validate(app: &[u8], desc: &[u8], ram: &[u8], entry: &[u8]) -> Result<()> {
+    let gap = PAGE + 0x20 - (32 + desc.len()) - 16;
+    let (first, rest) = ram.split_at(ram.len().min(gap));
+    let padding = gap - first.len();
+    let count = if padding == 0 && rest.is_empty() {
+        3
+    } else {
+        4
+    };
     ensure!(
         app.len() >= 56
-            && app[..4] == [0xe9, 4, 2, 0x40]
+            && app[..4] == [0xe9, count, 2, 0x40]
             && app[4..8] == ENTRY.to_le_bytes()
             && app[12..14] == Chip::Esp32p4.id().to_le_bytes()
             && app[15..17] == REV.to_le_bytes()
@@ -377,9 +468,21 @@ fn validate(app: &[u8], desc: &[u8], ram: &[u8], entry: &[u8]) -> Result<()> {
     );
     let mut cursor = 24;
     let mut xor = 0xef;
-    for (addr, expected) in [(DESC, desc), (BASE, ram), (0, &[][..]), (ENTRY, entry)] {
+    let segments = [
+        (DESC, desc),
+        (BASE, first),
+        (0, &[][..]),
+        (ENTRY, entry),
+        (BASE + first.len() as u32, rest),
+    ];
+    for (addr, expected) in segments {
+        if addr == 0 && padding == 0 || addr != 0 && expected.is_empty() {
+            continue;
+        }
         let len = if addr == 0 {
-            PAGE + 0x20 - 16 - cursor
+            padding
+                .checked_sub(8)
+                .ok_or_else(|| miette!("undersized Mini padding"))?
         } else {
             expected.len()
         };

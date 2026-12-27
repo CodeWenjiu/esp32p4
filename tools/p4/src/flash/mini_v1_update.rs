@@ -32,6 +32,8 @@ fn md5(bytes: &[u8]) -> u128 {
 
 pub(super) struct Update {
     data: Vec<u8>,
+    written_len: usize,
+    already_installed: bool,
     factory: u128,
     preserved: [(u32, u32, u128); 3],
     receipt: PathBuf,
@@ -71,29 +73,50 @@ impl Update {
                     md5(&backup[start as usize..end as usize]),
                 )
             });
-        let factory = &mut backup[FACTORY as usize..FACTORY_END as usize];
-        let original = md5(factory);
+        let factory_slice = &mut backup[FACTORY as usize..FACTORY_END as usize];
+        let original = md5(factory_slice);
         let mut data = app.data().to_vec();
         data.resize(data.len().next_multiple_of(SECTOR), 0xff);
+        let written_len = data.len();
         ensure!(
-            app.addr == FACTORY && !data.is_empty() && data.len() <= factory.len(),
+            app.addr == FACTORY && !data.is_empty() && data.len() <= factory_slice.len(),
             "Mini update would exceed the factory partition"
         );
-        factory[..data.len()].copy_from_slice(&data);
-        let factory = md5(factory);
+        let mut restore_to = written_len;
+        let last = match fs::read_to_string(&receipt) {
+            Ok(value) => Some(value),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err).into_diagnostic(),
+        };
+        let mut expected_factory = factory_slice.to_vec();
+        expected_factory[..written_len].copy_from_slice(&data);
+        let factory = md5(&expected_factory);
         if current != original && current != factory {
-            let last = match fs::read_to_string(&receipt) {
-                Ok(value) => Some(value),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-                Err(err) => return Err(err).into_diagnostic(),
-            };
+            let mut parts = last.as_deref().unwrap_or("").split_ascii_whitespace();
+            let rec_sha = parts.next();
+            let rec_md5 = parts.next();
+            let rec_len = parts.next().and_then(|s| s.parse::<usize>().ok());
             ensure!(
-                last.as_deref() == Some(&format!("{backup_sha} {current:032x}\n")),
+                rec_sha == Some(backup_sha.as_str())
+                    && rec_md5 == Some(format!("{current:032x}").as_str()),
                 "unknown factory contents; expected the backup, this image or the last verified Mini update"
             );
+            if let Some(prev_len) = rec_len
+                && prev_len > written_len
+                && prev_len <= factory_slice.len()
+            {
+                restore_to = prev_len;
+            }
+        }
+        if restore_to > written_len {
+            // Restore sectors beyond the new smaller app back to the original backup so
+            // the full factory partition MD5 stays deterministic across app sizes.
+            data.extend_from_slice(&factory_slice[written_len..restore_to]);
         }
         Ok(Self {
             data,
+            written_len,
+            already_installed: current == factory,
             factory,
             preserved,
             receipt,
@@ -117,6 +140,16 @@ impl Update {
     }
 
     pub(super) fn write(self, device: &mut Flasher, progress: &mut Progress) -> Result<()> {
+        // Preflight has checked the entire factory partition, all preserved
+        // regions and the connected MAC. Recover an interrupted receipt without
+        // a second erase/write cycle when the image is already identical.
+        if self.already_installed {
+            progress.log(format_args!(
+                "factory MD5 {:032x} verified; other Flash regions unchanged; skipping write",
+                self.factory
+            ));
+            return self.record();
+        }
         progress.log(format_args!(
             "backup matched; rev1 RAM stub update limited to {FACTORY:#x}..{:#x}",
             FACTORY as usize + self.data.len()
@@ -138,7 +171,18 @@ impl Update {
         progress.log(format_args!(
             "factory MD5 {actual:032x} verified; other Flash regions unchanged"
         ));
-        fs::write(self.receipt, format!("{} {actual:032x}\n", self.backup_sha)).into_diagnostic()
+        self.record()
+    }
+
+    fn record(self) -> Result<()> {
+        fs::write(
+            self.receipt,
+            format!(
+                "{} {:032x} {}\n",
+                self.backup_sha, self.factory, self.written_len
+            ),
+        )
+        .into_diagnostic()
     }
 }
 
@@ -332,7 +376,8 @@ mod tests {
         let update = fx.prepare(&app, original).unwrap();
         let same = update.factory;
         assert_ne!(same, original);
-        fx.prepare(&app, same).unwrap();
+        assert!(!update.already_installed);
+        assert!(fx.prepare(&app, same).unwrap().already_installed);
         let unknown = 0x1234_5678_9abc_def0_fedc_ba98_7654_3210u128;
         let err = rejected(fx.prepare(&app, unknown));
         assert!(err.contains("unknown factory contents"));

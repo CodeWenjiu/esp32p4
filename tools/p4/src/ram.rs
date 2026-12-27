@@ -4,10 +4,10 @@ use miette::{Context, Result, ensure};
 
 use crate::{devices, diagnostics::heartbeat};
 
-// mini.x reserves two 4 KiB stacks at the top of 0x4ff1_0000..0x4ff2_0000,
+// mini.x reserves 16 KiB boot and 4 KiB worker stacks at the top of 0x4ff1_0000..0x4ff2_8000,
 // below the ROM's download buffers at 0x4ff2_96b8.
 pub(super) const BASE: u32 = 0x4ff1_0000;
-pub(super) const MAX_PAYLOAD: u32 = 56 * 1024;
+pub(super) const MAX_PAYLOAD: u32 = 76 * 1024;
 
 pub(super) fn download(
     ram: &[u8],
