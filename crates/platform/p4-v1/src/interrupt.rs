@@ -9,6 +9,7 @@ use p4_runtime::Hart;
 pub const LINE: usize = 17;
 const DMA_LINE: usize = LINE + 1;
 const IPI_LINE: usize = LINE + 2;
+const VDMA_LINE: usize = LINE + 3;
 const CFG: *mut u32 = 0x2080_0000 as _;
 const THRESHOLD: *mut u32 = 0x2080_0008 as _;
 const CTRL: *mut u32 = 0x2080_1000 as _;
@@ -108,6 +109,45 @@ __p4_v1_ipi:
     lw t0, 0(sp)
     addi sp, sp, 16
     mret
+.balign 4
+.global __p4_v1_vdma
+__p4_v1_vdma:
+    addi sp, sp, -64
+    sw ra, 0(sp)
+    sw t0, 4(sp)
+    sw t1, 8(sp)
+    sw t2, 12(sp)
+    sw a0, 16(sp)
+    sw a1, 20(sp)
+    sw a2, 24(sp)
+    sw a3, 28(sp)
+    sw a4, 32(sp)
+    sw a5, 36(sp)
+    sw a6, 40(sp)
+    sw a7, 44(sp)
+    sw t3, 48(sp)
+    sw t4, 52(sp)
+    sw t5, 56(sp)
+    sw t6, 60(sp)
+    call p4_v1_vdma_isr
+    lw ra, 0(sp)
+    lw t0, 4(sp)
+    lw t1, 8(sp)
+    lw t2, 12(sp)
+    lw a0, 16(sp)
+    lw a1, 20(sp)
+    lw a2, 24(sp)
+    lw a3, 28(sp)
+    lw a4, 32(sp)
+    lw a5, 36(sp)
+    lw a6, 40(sp)
+    lw a7, 44(sp)
+    lw t3, 48(sp)
+    lw t4, 52(sp)
+    lw t5, 56(sp)
+    lw t6, 60(sp)
+    addi sp, sp, 64
+    mret
 .option pop
 .popsection
 "#,
@@ -192,7 +232,7 @@ pub fn init_worker(matrix: INTERRUPT_CORE1) {
     }
 }
 
-pub fn init(matrix: INTERRUPT_CORE0, dma: bool, dual: bool) {
+pub fn init(matrix: INTERRUPT_CORE0, dma: bool, vdma: bool, dual: bool) {
     init_local();
     // SAFETY: only route sources with matching entries in the vector table.
     unsafe {
@@ -214,6 +254,12 @@ pub fn init(matrix: INTERRUPT_CORE0, dma: bool, dual: bool) {
                     .modify(|_, w| w.map().bits(DMA_LINE as u8));
             }
             CTRL.add(DMA_LINE).write_volatile(0x3f01_0100);
+        }
+        if vdma {
+            matrix
+                .core_0_intr_map(Interrupt::DMA as usize)
+                .modify(|_, w| w.map().bits(VDMA_LINE as u8));
+            CTRL.add(VDMA_LINE).write_volatile(0x3f01_0100);
         }
         asm!("fence iorw, iorw", options(nostack));
         riscv::interrupt::machine::enable();

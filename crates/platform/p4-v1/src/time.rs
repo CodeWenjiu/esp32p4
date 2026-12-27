@@ -105,6 +105,7 @@ pub fn prepare_sleep() {
     t.conf().modify(|_, w| w.target0_work_en().clear_bit());
     t.int_clr().write(|w| w.target(0).clear_bit_by_one());
     loop {
+        crate::dsi::next_deadline();
         let now = micros();
         let at = critical_section::with(|cs| CLOCK.0.borrow_ref_mut(cs).next_expiration(now))
             .min(crate::dma::next_deadline(now));

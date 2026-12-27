@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Derived from Waveshare ESP32-P4 platform BSP (`waveshare/esp32_p4_platform`,
+// Apache-2.0 / MIT):
+// Source: https://github.com/waveshareteam/Waveshare-ESP32-components/blob/main/bsp/esp32_p4_platform/esp32_p4_platform.c
+//
+// Modified: converted `vendor_specific_init_default[]` for `4.3-DSI-TOUCH-A`
+// (480x800 ST7701) and `CONFIG_BSP_LCD_TYPE_480_800_4_INCH_A` (480x800
+// 4-inch ST7701, from `esp32-p4-mini` `esp32_p4_platform.c`) into static
+// `Profile`s. Only panel data is ported.
+
+use crate::{Command, Profile, Timing};
+
+/// Waveshare 4.3-DSI-TOUCH-A portrait module (480x800, 2-lane MIPI DSI, ST7701).
+pub const PORTRAIT_480X800: Profile = Profile {
+    width: 480,
+    height: 800,
+    lanes: 2,
+    lane_mbps: 500,
+    pixel_clock_mhz: 30,
+    horizontal: Timing {
+        sync: 12,
+        back_porch: 42,
+        front_porch: 42,
+    },
+    vertical: Timing {
+        sync: 8,
+        back_porch: 2,
+        front_porch: 60,
+    },
+    low_power_vact: true,
+    command_ack: false,
+    reset_ms: [10, 10, 120],
+    init: INIT,
+};
+
+/// Waveshare 4-inch DSI-TOUCH-A portrait module (480x800, ST7701).
+///
+/// Reuses `PORTRAIT_480X800` timings and power settings, with the 4-inch
+/// initialization sequence.
+pub const WAVESHARE_4_DSI_TOUCH_A: Profile = Profile {
+    init: INIT_4_INCH,
+    ..PORTRAIT_480X800
+};
+
+const INIT: &[Command] = &[
+    // Software reset, then select Command 1 before RGB565 pixel format.
+    (0x01, &[], 20),
+    (0xFF, &[0x77, 0x01, 0x00, 0x00, 0x00], 0),
+    (0x36, &[0x00], 0),
+    (0x3A, &[0x55], 0),
+    // Vendor page 3 (BK3)
+    (0xFF, &[0x77, 0x01, 0x00, 0x00, 0x13], 0),
+    (0xEF, &[0x08], 0),
+    // Vendor page 0 (BK0)
+    (0xFF, &[0x77, 0x01, 0x00, 0x00, 0x10], 0),
+    (0xC0, &[0x63, 0x00], 0),
+    (0xC1, &[0x0D, 0x02], 0),
+    (0xC2, &[0x17, 0x08], 0),
+    (0xCC, &[0x10], 0),
+    (
+        0xB0,
+        &[
+            0x40, 0xC9, 0x94, 0x0E, 0x10, 0x05, 0x0B, 0x09, 0x08, 0x26, 0x04, 0x52, 0x10, 0x69,
+            0x6B, 0x69,
+        ],
+        0,
+    ),
+    (
+        0xB1,
+        &[
+            0x40, 0xD2, 0x98, 0x0C, 0x92, 0x07, 0x09, 0x08, 0x07, 0x25, 0x02, 0x0E, 0x0C, 0x6E,
+            0x78, 0x55,
+        ],
+        0,
+    ),
+    // Vendor page 1 (BK1)
+    (0xFF, &[0x77, 0x01, 0x00, 0x00, 0x11], 0),
+    (0xB0, &[0x5D], 0),
+    (0xB1, &[0x4E], 0),
+    (0xB2, &[0x87], 0),
+    (0xB3, &[0x80], 0),
+    (0xB5, &[0x4E], 0),
+    (0xB7, &[0x85], 0),
+    (0xB8, &[0x21], 0),
+    (0xB9, &[0x10, 0x1F], 0),
+    (0xBB, &[0x03], 0),
+    (0xBC, &[0x00], 0),
+    (0xC1, &[0x78], 0),
+    (0xC2, &[0x78], 0),
+    (0xD0, &[0x88], 0),
+    (0xE0, &[0x00, 0x3A, 0x02], 0),
+    (
+        0xE1,
+        &[
+            0x04, 0xA0, 0x00, 0xA0, 0x05, 0xA0, 0x00, 0xA0, 0x00, 0x40, 0x40,
+        ],
+        0,
+    ),
+    (
+        0xE2,
+        &[
+            0x30, 0x00, 0x40, 0x40, 0x32, 0xA0, 0x00, 0xA0, 0x00, 0xA0, 0x00, 0xA0, 0x00,
+        ],
+        0,
+    ),
+    (0xE3, &[0x00, 0x00, 0x33, 0x33], 0),
+    (0xE4, &[0x44, 0x44], 0),
+    (
+        0xE5,
+        &[
+            0x09, 0x2E, 0xA0, 0xA0, 0x0B, 0x30, 0xA0, 0xA0, 0x05, 0x2A, 0xA0, 0xA0, 0x07, 0x2C,
+            0xA0, 0xA0,
+        ],
+        0,
+    ),
+    (0xE6, &[0x00, 0x00, 0x33, 0x33], 0),
+    (0xE7, &[0x44, 0x44], 0),
+    (
+        0xE8,
+        &[
+            0x08, 0x2D, 0xA0, 0xA0, 0x0A, 0x2F, 0xA0, 0xA0, 0x04, 0x29, 0xA0, 0xA0, 0x06, 0x2B,
+            0xA0, 0xA0,
+        ],
+        0,
+    ),
+    (0xEB, &[0x00, 0x00, 0x4E, 0x4E, 0x00, 0x00, 0x00], 0),
+    (0xEC, &[0x08, 0x01], 0),
+    (
+        0xED,
+        &[
+            0xB0, 0x2B, 0x98, 0xA4, 0x56, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xF7, 0x65, 0x4A, 0x89,
+            0xB2, 0x0B,
+        ],
+        0,
+    ),
+    (0xEF, &[0x08, 0x08, 0x08, 0x45, 0x3F, 0x54], 0),
+    // Return to Command 1 page, sleep out, display on.
+    (0xFF, &[0x77, 0x01, 0x00, 0x00, 0x00], 0),
+    (0x11, &[], 120),
+    (0x29, &[], 20),
+];
+
+const INIT_4_INCH: &[Command] = &[
+    // Shared reset and command/page setup before the 4-inch vendor sequence.
+    (0x01, &[], 20),
+    (0xFF, &[0x77, 0x01, 0x00, 0x00, 0x00], 0),
+    (0x36, &[0x00], 0),
+    (0x3A, &[0x55], 0),
+    // CONFIG_BSP_LCD_TYPE_480_800_4_INCH_A
+    (0x11, &[], 120),
+    // Vendor page 3 (BK3)
+    (0xFF, &[0x77, 0x01, 0x00, 0x00, 0x13], 0),
+    (0xEF, &[0x08], 0),
+    // Vendor page 0 (BK0)
+    (0xFF, &[0x77, 0x01, 0x00, 0x00, 0x10], 0),
+    (0xC0, &[0x63, 0x00], 0),
+    (0xC1, &[0x0C, 0x02], 0),
+    (0xC2, &[0x01, 0x07], 0),
+    (0xCC, &[0x10], 0),
+    (
+        0xB0,
+        &[
+            0xCD, 0x18, 0x1F, 0x0F, 0x13, 0x08, 0x09, 0x08, 0x08, 0x24, 0x03, 0x10, 0x0E, 0x21,
+            0x24, 0x0B,
+        ],
+        0,
+    ),
+    (
+        0xB1,
+        &[
+            0xC3, 0x0F, 0x18, 0x0B, 0x0F, 0x05, 0x09, 0x09, 0x08, 0x24, 0x06, 0x13, 0x13, 0x28,
+            0x2D, 0x15,
+        ],
+        0,
+    ),
+    // Vendor page 1 (BK1)
+    (0xFF, &[0x77, 0x01, 0x00, 0x00, 0x11], 0),
+    (0xB0, &[0x5D], 0),
+    (0xB1, &[0x3F], 0),
+    (0xB2, &[0x82], 0),
+    (0xB3, &[0x80], 0),
+    (0xB5, &[0x45], 0),
+    (0xB7, &[0x85], 0),
+    (0xB8, &[0x21], 0),
+    (0xB9, &[0x10, 0x1F], 0),
+    (0xBB, &[0x03], 0),
+    (0xBC, &[0x3E], 0),
+    (0xC1, &[0x78], 0),
+    (0xC2, &[0x78], 0),
+    (0xD0, &[0x88], 100),
+    (0xE0, &[0x00, 0x00, 0x02], 0),
+    (
+        0xE1,
+        &[
+            0x04, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x20, 0x20,
+        ],
+        0,
+    ),
+    (
+        0xE2,
+        &[
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ],
+        0,
+    ),
+    (0xE3, &[0x00, 0x00, 0x33, 0x00], 0),
+    (0xE4, &[0x22, 0x00], 0),
+    (
+        0xE5,
+        &[
+            0x04, 0x34, 0x9A, 0xA0, 0x06, 0x34, 0x9A, 0xA0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ],
+        0,
+    ),
+    (0xE6, &[0x00, 0x00, 0x33, 0x00], 0),
+    (0xE7, &[0x22, 0x00], 0),
+    (
+        0xE8,
+        &[
+            0x05, 0x34, 0x9A, 0xA0, 0x07, 0x34, 0x9A, 0xA0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ],
+        0,
+    ),
+    (0xEB, &[0x02, 0x00, 0x40, 0x40, 0x00, 0x00, 0x00], 0),
+    (0xEC, &[0x00, 0x00], 0),
+    (
+        0xED,
+        &[
+            0xFA, 0x45, 0x0B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xB0,
+            0x54, 0xAF,
+        ],
+        0,
+    ),
+    // Return to Command 1 page, display on.
+    (0xFF, &[0x77, 0x01, 0x00, 0x00, 0x00], 200),
+    (0x29, &[], 0),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::{PORTRAIT_480X800, WAVESHARE_4_DSI_TOUCH_A};
+    use crate::Command;
+
+    const COMMAND1: &[u8] = &[0x77, 0x01, 0x00, 0x00, 0x00];
+
+    fn commands_with(opcode: u8) -> impl Iterator<Item = &'static Command> {
+        PORTRAIT_480X800
+            .init
+            .iter()
+            .filter(move |cmd| cmd.0 == opcode)
+    }
+
+    #[test]
+    fn profile_timings_and_power_mode() {
+        let profile = &PORTRAIT_480X800;
+        assert_eq!(profile.width, 480);
+        assert_eq!(profile.height, 800);
+        assert_eq!(profile.lanes, 2);
+        assert_eq!(profile.lane_mbps, 500);
+        assert_eq!(profile.pixel_clock_mhz, 30);
+        assert_eq!(
+            (
+                profile.horizontal.sync,
+                profile.horizontal.back_porch,
+                profile.horizontal.front_porch,
+            ),
+            (12, 42, 42)
+        );
+        assert_eq!(
+            (
+                profile.vertical.sync,
+                profile.vertical.back_porch,
+                profile.vertical.front_porch,
+            ),
+            (8, 2, 60)
+        );
+        assert!(profile.low_power_vact);
+        assert!(!profile.command_ack);
+        assert_eq!(profile.reset_ms, [10, 10, 120]);
+    }
+
+    #[test]
+    fn init_starts_with_reset_command1_and_pixel_format() {
+        let init = PORTRAIT_480X800.init;
+        assert_eq!(init[0], (0x01, &[][..], 20));
+        assert_eq!(init[1], (0xFF, COMMAND1, 0));
+        assert_eq!(init[2], (0x36, &[0x00][..], 0));
+        assert_eq!(init[3], (0x3A, &[0x55][..], 0));
+    }
+
+    #[test]
+    fn init_selects_vendor_pages_in_order() {
+        let mut pages = commands_with(0xFF).map(|cmd| cmd.1);
+        let expected = [
+            COMMAND1,
+            &[0x77, 0x01, 0x00, 0x00, 0x13][..],
+            &[0x77, 0x01, 0x00, 0x00, 0x10][..],
+            &[0x77, 0x01, 0x00, 0x00, 0x11][..],
+            COMMAND1,
+        ];
+        for page in expected {
+            assert_eq!(pages.next(), Some(page));
+        }
+        assert_eq!(pages.next(), None);
+
+        let init = PORTRAIT_480X800.init;
+        let bk3 = init
+            .iter()
+            .position(|cmd| *cmd == (0xFF, &[0x77, 0x01, 0x00, 0x00, 0x13][..], 0))
+            .unwrap();
+        let bk0 = init
+            .iter()
+            .position(|cmd| *cmd == (0xFF, &[0x77, 0x01, 0x00, 0x00, 0x10][..], 0))
+            .unwrap();
+        let bk1 = init
+            .iter()
+            .position(|cmd| *cmd == (0xFF, &[0x77, 0x01, 0x00, 0x00, 0x11][..], 0))
+            .unwrap();
+        let return_command1 = init
+            .iter()
+            .rposition(|cmd| *cmd == (0xFF, COMMAND1, 0))
+            .unwrap();
+        assert!(bk3 < bk0 && bk0 < bk1 && bk1 < return_command1);
+        assert_eq!(init[bk3 + 1], (0xEF, &[0x08][..], 0));
+    }
+
+    #[test]
+    fn init_ends_with_sleep_out_and_display_on() {
+        let init = PORTRAIT_480X800.init;
+        let len = init.len();
+        assert_eq!(init[len - 3], (0xFF, COMMAND1, 0));
+        assert_eq!(init[len - 2], (0x11, &[][..], 120));
+        assert_eq!(init[len - 1], (0x29, &[][..], 20));
+        assert_eq!(commands_with(0x3A).count(), 1);
+    }
+
+    #[test]
+    fn four_inch_init_sequence_is_distinct() {
+        let init = WAVESHARE_4_DSI_TOUCH_A.init;
+        assert_eq!(init.len(), 42);
+        assert_eq!(init[..4], PORTRAIT_480X800.init[..4]);
+        assert_eq!(init[4], (0x11, &[][..], 120));
+        assert_eq!(init[8], (0xC0, &[0x63, 0x00][..], 0));
+        assert_eq!(init[27], (0xD0, &[0x88][..], 100));
+        assert_eq!(init[40], (0xFF, COMMAND1, 200));
+        assert_eq!(init[41], (0x29, &[][..], 0));
+    }
+}

@@ -29,8 +29,15 @@ impl Watchdog {
 /// Optional devices. Taking a token does not power up its peripheral.
 pub struct Parts {
     pub gpio: crate::Gpio,
+    pub i2c0: esp32p4::I2C0,
     pub rmt: esp32p4::RMT,
+    pub sdhost: esp32p4::SDHOST,
     pub dma: esp32p4::AXI_DMA,
+    pub dsi: (
+        esp32p4::MIPI_DSI_HOST,
+        esp32p4::MIPI_DSI_BRIDGE,
+        esp32p4::DMA,
+    ),
     pub usb: Usb,
     pub watchdog: Watchdog,
     pub flash: esp32p4::SPI1,
@@ -52,6 +59,7 @@ pub struct Startup {
     bus: analog::Bus,
     matrix: INTERRUPT_CORE0,
     dma_enabled: bool,
+    vdma_enabled: bool,
     dual: bool,
 }
 
@@ -60,6 +68,8 @@ impl Startup {
     /// Call once from low SRAM on the ECO1 boot hart with MIE masked, the
     /// second hart parked, the early ROM symbols and CLIC vectors installed.
     /// All listed peripherals and the entire PSRAM mapping must be unused.
+    /// If using DSI, VO3 must supply only the idle MIPI PHY (no active CSI);
+    /// the legacy Mini 2.5 V setting may be powered down for calibration.
     /// For dual-core operation reserve both FROM_CPU sources (0 and 1), both
     /// interrupt matrices, a private stack, and the worker ROM entry/vectors.
     pub unsafe fn init() -> (Self, Parts) {
@@ -82,6 +92,7 @@ impl Startup {
                 efuse: EFUSE::steal(),
                 matrix: INTERRUPT_CORE0::steal(),
                 dma_enabled: false,
+                vdma_enabled: false,
                 dual: false,
             };
             let parts = Parts {
@@ -90,8 +101,15 @@ impl Startup {
                     esp32p4::IO_MUX::steal(),
                     esp32p4::LP_IO_MUX::steal(),
                 ),
+                i2c0: esp32p4::I2C0::steal(),
                 rmt: esp32p4::RMT::steal(),
+                sdhost: esp32p4::SDHOST::steal(),
                 dma: esp32p4::AXI_DMA::steal(),
+                dsi: (
+                    esp32p4::MIPI_DSI_HOST::steal(),
+                    esp32p4::MIPI_DSI_BRIDGE::steal(),
+                    esp32p4::DMA::steal(),
+                ),
                 usb: Usb(esp32p4::USB_DEVICE::steal()),
                 watchdog: Watchdog(LP_WDT::steal()),
                 flash: esp32p4::SPI1::steal(),
@@ -133,10 +151,49 @@ impl Startup {
         crate::rmt::Tx::new(regs, &self.hp, gpio, pin)
     }
 
+    /// Initialize I2C0 in 100 kHz master mode on the requested SDA/SCL pins.
+    pub fn i2c0(
+        &mut self,
+        regs: esp32p4::I2C0,
+        gpio: &mut crate::Gpio,
+        sda: usize,
+        scl: usize,
+    ) -> crate::i2c::I2c {
+        crate::i2c::I2c::new(regs, &self.hp, gpio, sda, scl)
+    }
+
+    /// Prepare the SDHOST clock tree before DFS takes ownership. Pads remain disconnected.
+    pub fn sdhost(&mut self, regs: esp32p4::SDHOST) -> crate::sdhost::Host {
+        crate::sdhost::Host::new(regs, &self.hp, &self.aon)
+    }
+
     /// Reserve AXI DMA for memory copies. The AHB peripheral DMA is independent.
     pub fn dma(&mut self, regs: esp32p4::AXI_DMA) -> crate::dma::Dma {
         self.dma_enabled = true;
         crate::dma::Dma::new(regs, &self.hp)
+    }
+
+    /// Power up the MIPI DSI D-PHY and initialize command-mode transport.
+    pub fn dsi(
+        &mut self,
+        peripherals: (
+            esp32p4::MIPI_DSI_HOST,
+            esp32p4::MIPI_DSI_BRIDGE,
+            esp32p4::DMA,
+        ),
+        lanes: u8,
+        lane_mbps: u16,
+    ) -> Result<crate::dsi::Dsi, crate::dsi::Error> {
+        let bus = crate::dsi::Dsi::new(
+            peripherals,
+            &self.hp,
+            &self.pmu,
+            &self.efuse,
+            lanes,
+            lane_mbps,
+        )?;
+        self.vdma_enabled = true;
+        Ok(bus)
     }
 
     pub fn flash_id(&self, flash: esp32p4::SPI1) -> Option<u32> {
@@ -172,6 +229,7 @@ impl Startup {
         Some(System {
             matrix: self.matrix,
             dma_enabled: self.dma_enabled,
+            vdma_enabled: self.vdma_enabled,
             dual: self.dual,
             power: POWER.init(Power::new(clock)),
             sensor,
@@ -182,6 +240,7 @@ impl Startup {
 pub struct System {
     matrix: INTERRUPT_CORE0,
     dma_enabled: bool,
+    vdma_enabled: bool,
     dual: bool,
     power: &'static Power,
     sensor: Option<Sensor>,
@@ -193,7 +252,7 @@ impl System {
     }
 
     pub fn run(self, init: impl FnOnce(Spawner, Option<Sensor>)) -> ! {
-        interrupt::init(self.matrix, self.dma_enabled, self.dual);
+        interrupt::init(self.matrix, self.dma_enabled, self.vdma_enabled, self.dual);
         p4_runtime::run_on(
             p4_runtime::Hart::Boot,
             |spawner| init(spawner, self.sensor),

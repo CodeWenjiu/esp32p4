@@ -391,7 +391,7 @@ impl Psram {
 
 pub const SIZE: u32 = 32 * 1024 * 1024;
 const PAGE: u32 = 64 * 1024;
-const BASE: u32 = 0x4800_0000;
+pub(crate) const BASE: u32 = 0x4800_0000;
 const UNCACHED: u32 = BASE + 0x4000_0000;
 
 pub struct Memory {

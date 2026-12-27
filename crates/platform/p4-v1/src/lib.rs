@@ -20,7 +20,13 @@ mod clock_plan;
 #[cfg(target_os = "none")]
 pub mod dma;
 #[cfg(target_os = "none")]
+pub mod dsi;
+#[cfg(any(target_os = "none", test))]
+mod dsi_plan;
+#[cfg(target_os = "none")]
 mod gpio;
+#[cfg(target_os = "none")]
+pub mod i2c;
 #[cfg(target_os = "none")]
 mod interrupt;
 #[cfg(target_os = "none")]
@@ -31,6 +37,8 @@ mod psram;
 mod random;
 #[cfg(any(target_os = "none", test))]
 pub mod rmt;
+#[cfg(target_os = "none")]
+pub mod sdhost;
 #[cfg(target_os = "none")]
 mod sensor;
 #[cfg(target_os = "none")]

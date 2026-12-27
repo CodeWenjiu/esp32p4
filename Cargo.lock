@@ -1610,6 +1610,7 @@ dependencies = [
  "embedded-hal-async",
  "esp-hal",
  "p4-graphics",
+ "panel-profiles",
 ]
 
 [[package]]
@@ -4933,6 +4934,7 @@ version = "0.1.0"
 dependencies = [
  "critical-section",
  "embassy-executor",
+ "embassy-time",
  "embassy-time-driver",
  "embassy-time-queue-utils",
  "esp32p4",
@@ -4956,6 +4958,10 @@ dependencies = [
  "wireless",
  "zeroize",
 ]
+
+[[package]]
+name = "panel-profiles"
+version = "0.1.0"
 
 [[package]]
 name = "parking"

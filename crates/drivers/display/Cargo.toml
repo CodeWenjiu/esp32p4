@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+panel-profiles.workspace = true
 p4-graphics.workspace = true
 
 [target.'cfg(target_os = "none")'.dependencies]

@@ -4,6 +4,16 @@ use esp32p4::{USB_DEVICE, usb_device::RegisterBlock};
 pub struct Usb(pub(crate) USB_DEVICE);
 
 impl Usb {
+    /// Consume one byte from EP1 OUT on the foreground hart.
+    pub fn try_read(&self) -> Option<u8> {
+        self.0
+            .ep1_conf()
+            .read()
+            .serial_out_ep_data_avail()
+            .bit()
+            .then(|| self.0.ep1().read().rdwr_byte().bits())
+    }
+
     /// Queue a single short packet, or drop the entire packet on backpressure.
     pub fn try_send(&self, packet: &[u8]) -> bool {
         send(&self.0, packet)

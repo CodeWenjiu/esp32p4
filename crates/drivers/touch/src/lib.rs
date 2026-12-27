@@ -2,6 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod gt911;
 pub mod st7123;
 
 /// Maximum number of simultaneous contacts a reported sample can carry.

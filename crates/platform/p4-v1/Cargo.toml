@@ -7,6 +7,7 @@ publish.workspace = true
 [target.'cfg(target_os = "none")'.dependencies]
 critical-section = { version = "1", features = ["restore-state-u32"] }
 embassy-executor.workspace = true
+embassy-time.workspace = true
 embassy-time-driver.workspace = true
 embassy-time-queue-utils.workspace = true
 esp32p4 = "0.5"

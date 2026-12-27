@@ -20,6 +20,7 @@ board-core = { path = "crates/bsp/board-core" }
 
 display = { path = "crates/drivers/display" }
 led = { path = "crates/drivers/led" }
+panel-profiles = { path = "crates/drivers/panel-profiles" }
 touch = { path = "crates/drivers/touch" }
 
 bluetooth = { path = "crates/connectivity/bluetooth" }

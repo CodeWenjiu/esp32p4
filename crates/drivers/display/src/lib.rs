@@ -5,38 +5,13 @@ pub use p4_graphics::{Accelerator, Mask};
 
 #[cfg(target_os = "none")]
 pub mod p4;
+pub use panel_profiles::{Command, Profile, Timing, st7701};
 pub mod st7102;
-
-/// Command, parameter bytes and post-command delay in milliseconds.
-pub type Command = (u8, &'static [u8], u32);
-
-#[derive(Clone, Copy, Debug)]
-pub struct Timing {
-    pub sync: u16,
-    pub back_porch: u16,
-    pub front_porch: u16,
-}
-
-/// MIPI DSI panel data, independent of the host controller and wiring.
-pub struct Profile {
-    pub width: usize,
-    pub height: usize,
-    pub lanes: u8,
-    pub lane_mbps: u16,
-    pub pixel_clock_mhz: u16,
-    pub horizontal: Timing,
-    pub vertical: Timing,
-    pub low_power_vact: bool,
-    /// Request a bus turnaround for acknowledgement of DCS initialization writes.
-    pub command_ack: bool,
-    /// Before, during, and after the active-low reset pulse.
-    pub reset_ms: [u32; 3],
-    pub init: &'static [Command],
-}
 
 #[cfg(test)]
 mod tests {
     use crate::st7102::PORTRAIT_480X854;
+    use crate::st7701::PORTRAIT_480X800;
     use p4_graphics::{ALIGN, Layout};
 
     #[test]
@@ -75,5 +50,14 @@ mod tests {
             assert_eq!((band.start * st7102.width() * 2) % ALIGN, 0);
             assert_eq!((band.end * st7102.width() * 2) % ALIGN, 0);
         }
+    }
+
+    #[test]
+    fn st7701_frame_size_is_cache_line_aligned() {
+        let layout = Layout::new(PORTRAIT_480X800.width, PORTRAIT_480X800.height).unwrap();
+        assert_eq!(layout.width(), 480);
+        assert_eq!(layout.height(), 800);
+        assert_eq!(layout.frame_bytes(), 480 * 800 * 2);
+        assert_eq!(layout.frame_bytes() % ALIGN, 0);
     }
 }
