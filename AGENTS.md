@@ -30,7 +30,8 @@
 - 无线芯片使用 SDMMC Slot 1（D0–D3：GPIO14–17，CLK：GPIO18，CMD：GPIO19），与 TF 卡 Slot 0 共享 SDHOST。不要让两个驱动同时独占控制器。GPIO54 的复位极性和时序未确认，不要主动驱动。
 - SDIO 枚举不等于 Wi-Fi 连接。未确认芯片和协议前，不猜测私有寄存器，不修改厂商二进制或绕过授权。禁止写入 eFuse `BLOCK_KEY5`。
 - 裸机 `cargo run`（含示例）的 runner 是 `just p4 check --elf`，只检查镜像，不烧录。烧录须显式使用 `just p4 flash` 或 `just p4 run`。不设全仓库统一的芯片版本门槛。烧录前确认目标固件与实际芯片兼容，提醒备份原固件和数据。`p4` 只更新已部署兼容引导程序和默认分区表的板卡，不负责首次部署；默认分区布局可能与厂商不同。
-- `just build`、`just check` 只面向全工程。内部主机工具 `tools/p4` 统一通过 `just p4 <子命令>` 调用，不为各子命令新增 recipe。`just p4 check <板型> [应用]` 检查本地镜像；`just p4 devices` 默认只枚举。会复位设备的操作（含 `probe`、`wifi`、`net`、`ble`、`ble-virtual`、`coprocessor`、`sdio`、`devices --identify`）及更新应用的 `flash`、`run` 均须用户明确许可。
+- `just build`、`just check` 只面向全工程。内部主机工具 `tools/p4` 统一通过 `just p4 <子命令>` 调用，不为各子命令新增 recipe。`just p4 check <板型> [应用]` 检查本地镜像，`just p4 devices` 默认只枚举。
+- 为完成当前任务，可直接复位目标设备、运行会复位设备的诊断或烧录应用，无需逐次询问用户。保留设备绑定、芯片兼容性、备份和分区校验。
 
 ## 本地验证
 
