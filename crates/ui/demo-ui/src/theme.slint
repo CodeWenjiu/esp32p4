@@ -18,3 +18,16 @@ export global Night {
     out property <[color]> lanes: [rose, amber, mint, violet];
     out property <[color]> lane-panels: [rose-panel, #393229, mint-panel, violet-panel];
 }
+
+export component Button inherits Rectangle {
+    in property <string> label;
+    in property <color> ink: Night.text;
+    in property <color> fill: Night.control;
+    in property <bool> enabled: true;
+    callback activate();
+    border-radius: 12px;
+    background: hit.pressed ? Night.rail : root.enabled ? root.fill : Night.panel;
+    Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center;
+        text: root.label; font-size: 19px; color: root.enabled ? root.ink : Night.secondary; }
+    hit := TouchArea { enabled: root.enabled; clicked => { root.activate(); } }
+}

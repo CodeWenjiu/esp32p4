@@ -6,7 +6,11 @@ pub mod pins {
     pub const RGB_DATA: usize = 10;
 }
 
+pub mod clock;
+pub mod course;
 pub mod glow;
 pub mod panel;
+pub mod profile;
+pub mod reconnect;
 pub mod telemetry;
 pub mod ticks;

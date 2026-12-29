@@ -16,7 +16,7 @@
 - 命令解析出应用后，以其所属包决定 cargo `-p`，因此多包板型无需额外选包。不同包不能贡献同名可执行目标（即使分属不同板型）；同一包的同一目标可被多个板型复用，但仅在该 ELF 的接线、BSP 外设/引脚假设、协议和运行行为对目标板都确实兼容时才安全，否则应拆分或改用不同目标名。
 - 可选 `tests` 为可见可执行目标声明 `just p4 test` 验收条件；键必须是该板型可见的完整选择器（`bin:`/`example:`），不能用别名。每个条件只能是 `pass` 加非零 `timeout_ms`（精确 defmt 消息数组，需全部命中，顺序不限，出现错误优先判失败），或非零 `irqs_per_second`（Mini 的 `b2=` 严格心跳验收，含 RMT、双核与 DMA）。
 
-`just p4 boards` 显示合并后的板型和包清单；主机工具（crate `p4`）由 `just p4` 直接调用，读取同一份元数据并通过 `cargo build --message-format=json-render-diagnostics` 定位 ELF；它消费 `firmware-common` 的 host 部分（含 `flash_layout`），不再依赖 `board`。在 `firmware/*` 下新增包或在现有包新增目标并声明元数据后，无需修改 `justfile` 或脚本。顶层 `just build` 和 `just check` 只面向全工程；单板构建与检查用 `just p4 build espp4-a [应用]`、`just p4 check espp4-a [应用]`；复位验收用 `just p4 test <板型> [应用] [--release]`，需明确复位许可且不烧录，见下文。`just p4 check --elf PATH` 不指定板型时使用 16 MiB 默认参数；已有 Mini ELF 请用 `just p4 check spotpear-mini --elf PATH` 按 32 MiB 检查。
+`just p4 boards` 显示合并后的板型和包清单；主机工具（crate `p4`）由 `just p4` 直接调用，读取同一份元数据并通过 `cargo build --message-format=json-render-diagnostics` 定位 ELF；它消费 `firmware-common` 的 host 部分（含 `flash_layout`），不再依赖 `board`。在 `firmware/*` 下新增包或在现有包新增目标并声明元数据后，无需修改 `justfile` 或脚本。顶层 `just build` 和 `just check` 只面向全工程；单板构建与检查用 `just p4 build espp4-a [应用]`、`just p4 check espp4-a [应用]`；复位验收用 `just p4 test <板型> [应用] [--release]`，该命令不烧录，见下文。`just p4 check --elf PATH` 不指定板型时使用 16 MiB 默认参数；已有 Mini ELF 请用 `just p4 check spotpear-mini --elf PATH` 按 32 MiB 检查。
 
 以下 TOML 仅为元数据格式示意，名称和目标均为占位，不代表对应板卡已支持；真实板卡仍须先完成硬件确认与 BSP。
 
@@ -62,7 +62,7 @@ timeout_ms = 6000
 irqs_per_second = 43
 ```
 
-`just p4 test <板型> [应用] [--release]` 使用这些条件：需明确复位许可且只用工作区构建；先复位进入 ROM 核对设备与已装应用镜像，通过后才进入验收，不写 Flash、不创建绑定。Mini 仍须显式端口（普通板型按 console 选择串口）。`run`/`probe` 的 `--expect` 须显式配合 `--capture-ms`。此前实板验证的是固件（SRAM/Flash 路径、`b2` 心跳、RMT、双核与 DMA），不是该命令本身。
+`just p4 test <板型> [应用] [--release]` 只用工作区构建。命令会先复位进入 ROM 核对设备与已装应用镜像，通过后才进入验收，不写 Flash、不创建绑定。Mini v1.3 根据[本机绑定](../README.md#物理设备与本机绑定)选择原生 USB 端口，未绑定时须显式指定。`run`/`probe` 的 `--expect` 须显式配合 `--capture-ms`。此前实板验证的是固件（SRAM/Flash 路径、`b2` 心跳、RMT、双核与 DMA），不是该命令本身。
 
 ## 取用资源
 
@@ -220,12 +220,12 @@ system.run(soc.runtime, |ctx| {
 | v1.3 | [`ui`](../firmware/spotpear-mini/src/ui_main.rs)（独立 Flash-only bin `spotpear-mini-ui`，别名 `ui`），仅 Flash XIP | 同上（`p4-v1`），Slint UI 经 EXT 屏与触控；Wi-Fi/BLE 仅在首次 UI 请求时接线 GPIO14–19，共用单个 SDIO 所有者，WPA2 PBKDF2 用第二核 worker |
 | v3.x | [`system`](../firmware/spotpear-mini/examples/monitor.rs)，板型默认示例 | HAL TIMG、USB `defmt`，启动时检查 PSRAM |
 
-`just p4 check spotpear-mini mini-v1 --release` 离线检查同一 ELF 的 factory 应用与 SRAM 载荷（96 KiB 窗口，boot/worker 栈 16/4 KiB，静态载荷上限 76 KiB）；`just p4 check spotpear-mini ui --release` 离线检查独立 Flash-only UI bin。布局、启动路径与实板验证见[实板记录](p4-revisions.md#双核-sram-下载与-flash-启动实测)。`mini-v1`/`mini-ext` 的设备操作要求工作区构建和显式原生 USB 端口，不能用 `--elf`。`test` 先复位进入 ROM 核对设备与已装镜像，通过后按元数据 `irqs_per_second = 43` 验收，不写 Flash、不建绑定；`ram` 同样严格验收并尝试复位恢复；`run` 烧录并仅监视，默认采集 10 s 原始 USB 文本（`--capture-ms`/`--expect` 可覆盖，`--expect` 须显式配合 `--capture-ms`）。`flash`/`run` 仍要求原厂布局、完整 32 MiB 备份和 rev1 RAM stub；`check`/`flash`/`run` 均拒绝 `--flash-mode rom`。plain `mini-v1` 的 `probe` 保持原只读布局核对，`mini-ext` 的 `probe`/`net` 会校验绑定和已装镜像，仅 Flash + USB 显式触发 Slot 1 GPIO14–19 探测（不驱动 GPIO54），RAM 只跑旧自检；实测详见[mini-ext](p4-revisions.md#mini-ext-实测)。`ui` 默认不占用 GPIO14–19，仅在首次 UI 无线请求时接上 Slot 1 并建立 EXT 会话，仍不驱动 GPIO54。
+`just p4 check spotpear-mini mini-v1 --release` 离线检查同一 ELF 的 factory 应用与 SRAM 载荷（96 KiB 窗口，boot/worker 栈 16/4 KiB，静态载荷上限 76 KiB）；`just p4 check spotpear-mini ui --release` 离线检查独立 Flash-only UI bin。布局、启动路径与实板验证见[实板记录](p4-revisions.md#双核-sram-下载与-flash-启动实测)。v1.3 的 `mini-v1`、`mini-ext` 和 `ui` 设备操作要求工作区构建，不能用 `--elf`。已有本机绑定时工具自动定位唯一匹配的原生 USB 端口，匹配不到或匹配不唯一时停止。未绑定时须用 `--port` 或 `ESPFLASH_PORT` 指定端口，指定端口仍会核对已有绑定。`test` 先复位进入 ROM 核对设备与已装镜像，通过后按元数据 `irqs_per_second = 43` 验收，不写 Flash、不建绑定；`ram` 同样严格验收并尝试复位恢复；`run` 烧录并仅监视，默认采集 10 s 原始 USB 文本（`--capture-ms`/`--expect` 可覆盖，`--expect` 须显式配合 `--capture-ms`）。`flash`/`run` 仍要求原厂布局、完整 32 MiB 备份和 rev1 RAM stub；`check`/`flash`/`run` 均拒绝 `--flash-mode rom`。plain `mini-v1` 的 `probe` 保持原只读布局核对，`mini-ext` 的 `probe`/`net` 会校验绑定和已装镜像，仅 Flash + USB 显式触发 Slot 1 GPIO14–19 探测（不驱动 GPIO54），RAM 只跑旧自检；实测详见[mini-ext](p4-revisions.md#mini-ext-实测)。`ui` 默认不占用 GPIO14–19，仅在首次 UI 无线请求时接上 Slot 1 并建立 EXT 会话，仍不驱动 GPIO54。
 
 [`board::spotpear::Mini`](../crates/bsp/board/src/spotpear.rs) 对应 Spotpear ESP32-P4 Mini（32 MiB Flash、32 MiB PSRAM），字段为 `boot`、`debug_rx`、`psram`、`rgb_data`、`rmt`、`rmt_tx`、`sdhost`、`usb_hs` 与 `p3`，不假定接有显示、触控或无线模块。
 
 - `boot`：GPIO35，上拉，低电平有效。
-- `debug_rx`：GPIO24/25 原生 USB Serial/JTAG 的串行接收半部，实现 `Console::try_read`。发送半部通过 512 B 无堆队列和 USB 包发送完成中断输出 `defmt`，不等待主机打开端口；队列满时丢弃整条新日志，并在监控中报告累计丢帧数。即使 panic 也不阻塞等待 USB，因此最后一条日志可能不完整。未绑定时，主机仅在唯一 USB 串口为 `303a:1001` 时自动选择。
+- `debug_rx`：GPIO24/25 原生 USB Serial/JTAG 的串行接收半部，实现 `Console::try_read`。发送半部通过 512 B 无堆队列和 USB 包发送完成中断输出 `defmt`，不等待主机打开端口；队列满时丢弃整条新日志，并在监控中报告累计丢帧数。即使 panic 也不阻塞等待 USB，因此最后一条日志可能不完整。对 v3.x HAL 应用，未绑定时主机仅在唯一 USB 串口为 `303a:1001` 时自动选择。
 - `rgb_data`/`rmt`/`rmt_tx`：v3 BSP 仅预留 GPIO10 和 RMT TX0。v1.3 `mini-v1` 的 Core 0（启动核）用 RMT TX0 的 40 MHz 晶振时钟驱动板载 WS2812B，并在共享定时器上运行 40 Hz 动画任务；Core 1 原有每秒节拍经 `system` 校验后才允许动画。正常时 4 s 呼吸并循环青绿、冰蓝、淡紫渐变，运行时按住 BOOT 平滑融入暖色、松开恢复；节拍超时或序号异常常红。灯珠锁存最后一种颜色，RMT 发送完成只证明外设执行了波形，不能回读颜色；这不是看门狗。详见[复用 v1.3 平台](p4-revisions.md#复用-v13-平台)。
 - `p3`：扩展排针 P3 引脚 3–12，按物理顺序为 GPIO7、8、14–19、6、54；GPIO7/8 与 P2 共用。P3 是扩展排针，不是板载 SDIO 设备；只有 `mini-ext` 诊断或 `ui` 首次无线请求才占用 GPIO14–19，GPIO54 不驱动。
 - `psram`：32 MiB 原始 PSRAM token；默认监控示例启动时记录 PSRAM 容量与预留。Mini 不写设置区。

@@ -17,10 +17,22 @@ use serialport::{SerialPortType, UsbPortInfo};
 
 use crate::workspace::board::{Console, valid_board_name};
 
+#[cfg(unix)]
+pub(crate) mod mini_course;
+#[cfg(unix)]
+pub(crate) mod mini_course_check;
+#[cfg(unix)]
+pub(crate) mod mini_key_status;
+#[cfg(unix)]
+pub(crate) mod mini_profile;
+#[cfg(unix)]
+pub(crate) mod mini_setup;
+
 #[cfg(test)]
 mod tests;
 
 const DIRECTORY: &str = ".p4flash";
+const NATIVE_USB: (u16, u16) = (0x303a, 0x1001);
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,7 +129,7 @@ fn choose<'a>(
     } else if let [port] = ports {
         let expected = match console {
             Console::Uart => (0x1a86, 0x7523),
-            Console::UsbSerialJtag => (0x303a, 0x1001),
+            Console::UsbSerialJtag => NATIVE_USB,
         };
         if (port.usb.vid, port.usb.pid) == expected {
             return Ok(port);
@@ -202,7 +214,14 @@ impl Binding {
             return false;
         }
         match self.serial.as_deref() {
-            Some(serial) if !serial.is_empty() => port.usb.serial_number.as_deref() == Some(serial),
+            Some(serial) if !serial.is_empty() => {
+                port.usb.serial_number.as_deref().is_some_and(|s| {
+                    s == serial
+                        || ((port.usb.vid, port.usb.pid) == NATIVE_USB
+                            && serial.eq_ignore_ascii_case(&self.mac)
+                            && s.eq_ignore_ascii_case(serial))
+                })
+            }
             _ => self.location.is_some() && self.location == port.location,
         }
     }
@@ -410,43 +429,53 @@ fn identify(port: &Port) -> Result<()> {
     Ok(())
 }
 
-fn native_usb(name: &str) -> Result<Port> {
-    let port = lookup(&ports()?, name)?.clone();
+// Mini operations may reset the board or send credentials. Never fall back
+// to another port, even if it is the only attached USB device.
+fn native_usb<'a>(
+    ports: &'a [Port],
+    name: Option<&str>,
+    binding: Option<&Binding>,
+) -> Result<&'a Port> {
+    let port = match name {
+        Some(name) => lookup(ports, name)?,
+        None => binding
+            .ok_or_else(|| miette::miette!("unbound Mini requires --port or ESPFLASH_PORT"))?
+            .locate(ports)?,
+    };
     ensure!(
-        (port.usb.vid, port.usb.pid) == (0x303a, 0x1001),
+        (port.usb.vid, port.usb.pid) == NATIVE_USB,
         "expected native USB Serial/JTAG (303a:1001)"
     );
+    if let Some(binding) = binding {
+        binding.verify(usb_serial(port)?)?;
+    }
     Ok(port)
 }
 
 pub(super) fn with_usb_rom(
-    name: &str,
+    name: Option<&str>,
+    binding: Option<&Binding>,
     action: impl FnOnce(&mut Connection, &mut dyn Read) -> Result<()>,
 ) -> Result<()> {
-    with_rom(&native_usb(name)?, action)
+    with_rom(native_usb(&ports()?, name, binding)?, action)
 }
 
-fn bound_usb(name: &str, binding: Option<&Binding>) -> Result<(Port, String)> {
-    let port = native_usb(name)?;
-    let serial = port
-        .usb
+fn usb_serial(port: &Port) -> Result<&str> {
+    port.usb
         .serial_number
         .as_deref()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| miette::miette!("missing native USB serial number"))?
-        .to_ascii_lowercase();
-    if let Some(binding) = binding {
-        binding.verify(&serial)?;
-    }
-    Ok((port, serial))
+        .ok_or_else(|| miette::miette!("missing native USB serial number"))
 }
 
 pub(super) fn listen_usb(
-    name: &str,
+    name: Option<&str>,
     binding: Option<&Binding>,
-) -> Result<impl serialport::SerialPort> {
-    let (port, _) = bound_usb(name, binding)?;
-    serialport::new(port.name, 115200)
+) -> Result<impl serialport::SerialPort + use<>> {
+    let ports = ports()?;
+    let port = native_usb(&ports, name, binding)?;
+    usb_serial(port)?;
+    serialport::new(&port.name, 115200)
         .preserve_dtr_on_open()
         .open_native()
         .into_diagnostic()
@@ -455,15 +484,17 @@ pub(super) fn listen_usb(
 // A failed preflight must leave download mode. After preflight the caller owns
 // the connection and must not request a boot if a write or verification fails.
 pub(super) fn checked_usb_flash<T>(
-    name: &str,
+    name: Option<&str>,
     binding: Option<&Binding>,
     use_stub: bool,
     check: impl FnOnce(&mut Flasher, &str, &Port) -> Result<T>,
 ) -> Result<(Flasher, T)> {
-    let (port, serial) = bound_usb(name, binding)?;
+    let ports = ports()?;
+    let port = native_usb(&ports, name, binding)?;
+    let serial = usb_serial(port)?.to_ascii_lowercase();
     // try_connect performs ROM sync and SPI detection itself. Keep the
     // connection even on failure so the board can leave download mode.
-    let (rom, _reader) = open_rom(&port)?;
+    let (rom, _reader) = open_rom(port)?;
     let mut device =
         match Flasher::try_connect(rom, use_stub, false, false, Some(Chip::Esp32p4), None) {
             Ok(device) => device,
@@ -472,7 +503,7 @@ pub(super) fn checked_usb_flash<T>(
                 return reset_after_probe(rom, Err(err.into()));
             }
         };
-    match check(&mut device, &serial, &port) {
+    match check(&mut device, &serial, port) {
         Ok(value) => Ok((device, value)),
         Err(err) => reset_after_probe(device.into_connection(), Err(err)),
     }

@@ -665,3 +665,17 @@ fn synthetic_wifi_profile_key_checks_redaction_and_storage() {
     assert_eq!(reopened.current(), value);
     assert_eq!(nor.violations(), 0);
 }
+
+#[test]
+fn wifi_usb_record_is_canonical_and_device_bound() {
+    let profile = WifiProfile::wrap(&[1; 32], &[2; 32]).unwrap();
+    let mut record = profile.record();
+    let round_trip = WifiProfile::from_record(&record).unwrap();
+    assert_eq!(round_trip, profile);
+    assert!(round_trip.open(&[3; 32]).is_none());
+    assert!(WifiProfile::from_record(&record[..58]).is_none());
+    record[58] = b'B'; // Non-zero trailing bits.
+    assert!(WifiProfile::from_record(&record).is_none());
+    record[58] = b'=';
+    assert!(WifiProfile::from_record(&record).is_none());
+}

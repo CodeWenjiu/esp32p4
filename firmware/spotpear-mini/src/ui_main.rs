@@ -3,8 +3,12 @@
 #![no_main]
 
 mod radio;
+mod ui_course;
+mod ui_course_setup;
+mod ui_https;
 mod ui_input;
 mod ui_radio;
+mod ui_vault;
 
 use core::{
     arch::global_asm,
@@ -20,13 +24,16 @@ use firmware_spotpear_mini::{
     panel::{PANEL, PIXELS, power_on},
     pins::{BOOT_BUTTON, RGB_DATA},
 };
-use p4_runtime::TaskTime;
-use p4_v1::{Memory, Power, Sensor, Startup, Usb, Watchdog, dsi, i2c, micros};
+use p4_runtime::{TaskTime, psram::Psram};
+use p4_v1::{Power, Sensor, Startup, Usb, Watchdog, dsi, i2c, micros};
 use power_management::Speed;
 use slint_window::Ui;
 use static_cell::StaticCell;
 
-const HEAP_BYTES: usize = 128 * 1024;
+// On RV32 the full AP list -> WPA2 keyboard transition can fail an 8 KiB
+// allocation even with 30 KiB free in a fragmented 128 KiB first-fit heap.
+// Reserve headroom in PSRAM, separate from the frames and radio buffers.
+const HEAP_BYTES: usize = 256 * 1024;
 #[global_allocator]
 static HEAP: LlffHeap = LlffHeap::empty();
 static EVENTS: Mailbox<CriticalSectionRawMutex> = Mailbox::new();
@@ -140,19 +147,13 @@ struct Panel {
 fn init_panel(
     bus: Result<dsi::Dsi, dsi::Error>,
     i2c: &mut i2c::I2c,
-    memory: Result<Memory, &'static str>,
-    host: p4_v1::sdhost::Host,
-    samples: Option<[u32; 8]>,
+    pool: &mut Psram,
     watchdog: &Watchdog,
     port: &Usb,
-) -> Option<(Panel, Option<radio::Ext>)> {
+) -> Option<Panel> {
     let mut bus = bus
         .inspect_err(|e| log(port, format_args!("DSI: {e:?}")))
         .ok()?;
-    let mut pool = memory
-        .inspect_err(|e| log(port, format_args!("PSRAM: {e}")))
-        .ok()?
-        .into_reservations();
     let frames = pool.reserve(PIXELS * 2 * size_of::<u16>()).or_else(|| {
         log(port, format_args!("no space for frame buffers"));
         None
@@ -168,7 +169,7 @@ fn init_panel(
         static _sram_start: u8;
         static _stack_start_cpu0: u8;
     }
-    let ext = radio::Ext::new(host, &mut pool, samples);
+    ui_course::init(pool)?;
     let memory = SystemMemory {
         sram_capacity_bytes: (&raw const _stack_start_cpu0) as usize
             - (&raw const _sram_start) as usize,
@@ -188,14 +189,11 @@ fn init_panel(
             .ok()?;
         delay_ms(ms, watchdog);
     }
-    Some((
-        Panel {
-            bus,
-            frames,
-            memory,
-        },
-        ext,
-    ))
+    Some(Panel {
+        bus,
+        frames,
+        memory,
+    })
 }
 
 const VIDEO: dsi::VideoConfig = dsi::VideoConfig {
@@ -260,7 +258,48 @@ async fn monitor(power: &'static Power, sensor: Option<Sensor>) {
 }
 
 #[embassy_executor::task]
-async fn ui(panel: Panel, initial: Sample, port: &'static Usb, watchdog: Watchdog, wireless: bool) {
+async fn ui(
+    panel: Option<Panel>,
+    initial: Sample,
+    port: &'static Usb,
+    watchdog: Watchdog,
+    wireless: Option<ui_radio::Mode>,
+) {
+    if let Some(panel) = panel {
+        render(panel, initial, port, &watchdog, wireless).await;
+    }
+    // Keep servicing the watchdog and draining events if the display fails.
+    ui_radio::headless();
+    let mut report_at = 0;
+    loop {
+        watchdog.feed();
+        report_health(port, "off", micros(), &mut report_at);
+        let _ = with_timeout(Duration::from_millis(100), EVENTS.receive()).await;
+    }
+}
+
+// A monitor may attach long after DHCP and the first time query. Keep each
+// report within one short USB packet, with no network or account identifiers.
+fn report_health(port: &Usb, display: &str, now: u64, report_at: &mut u64) {
+    if now >= *report_at {
+        *report_at = now + 10_000_000;
+        let frames = dsi::frames_done();
+        let clock = ui_radio::clock_state(now / 1000);
+        let course = ui_course::health();
+        log(
+            port,
+            format_args!("ui={display} frames={frames} ntp={clock} course={course}"),
+        );
+    }
+}
+
+async fn render(
+    panel: Panel,
+    initial: Sample,
+    port: &'static Usb,
+    watchdog: &Watchdog,
+    wireless: Option<ui_radio::Mode>,
+) {
     let mut app = App::new(
         Config {
             chip: "ESP32-P4 Mini",
@@ -275,8 +314,9 @@ async fn ui(panel: Panel, initial: Sample, port: &'static Usb, watchdog: Watchdo
         || core::time::Duration::from_micros(micros()),
         demo_ui::create,
     );
-    if wireless {
-        ui_radio::bind(&view.component);
+    if let Some(mode) = wireless {
+        ui_radio::bind(&view.component, mode);
+        demo_ui::courses::bind(&view.component, ui_course_setup::request);
     }
     let mut video = match panel.bus.start_video(VIDEO, panel.frames) {
         Ok(video) => video,
@@ -286,12 +326,14 @@ async fn ui(panel: Panel, initial: Sample, port: &'static Usb, watchdog: Watchdo
         }
     };
     let mut last_frame = 0;
+    let mut report_at = micros() + 10_000_000;
     let mut check = micros() + 1_000_000;
     let mut draws = 0u32;
     loop {
         watchdog.feed();
         let now = micros();
         if now >= check {
+            report_health(port, "on", now, &mut report_at);
             let frames = dsi::frames_done();
             if frames == last_frame || video.dma_error() != 0 {
                 log(
@@ -314,6 +356,10 @@ async fn ui(panel: Panel, initial: Sample, port: &'static Usb, watchdog: Watchdo
             .measure(async {
                 slint::platform::update_timers_and_animations();
                 let update = app.tick(&EVENTS, &view, now / 1000);
+                if wireless.is_some() {
+                    let link = ui_radio::update(&view.component, now / 1000);
+                    ui_course::update(&view.component, now / 1000, link);
+                }
                 ui_input::set_brightness(update.brightness);
                 if let Some(back) = video.try_back_buffer_mut()
                     && view.draw(back)
@@ -372,6 +418,7 @@ extern "C" fn main(_flash: u32) -> ! {
     let memory = startup.probe_psram(parts.psram);
     parts.watchdog.feed();
     let samples = startup.sample_adc(parts.adc);
+    let vault = ui_vault::Vault::new(startup.hmac(parts.sha), startup.local_setup_mac());
     let host = startup.sdhost(parts.sdhost);
     let bus = startup.dsi(parts.dsi, PANEL.lanes, PANEL.lane_mbps);
     let worker = startup
@@ -384,18 +431,33 @@ extern "C" fn main(_flash: u32) -> ! {
     let power = chip.power();
     let _cpu = power.request_min_cpu(Speed::from_mhz(360).expect("ECO1 frequency"));
     let _bus = power.lock_bus();
-    let panel = init_panel(bus, &mut i2c, memory, host, samples, &parts.watchdog, port);
+    // Reserve the EXT task independently of the panel. Cold boot with a saved
+    // network must work even if the backlight or DSI initialization fails.
+    let mut pool = memory
+        .inspect_err(|e| log(port, format_args!("PSRAM: {e}")))
+        .ok()
+        .map(|memory| memory.into_reservations());
+    let ext = pool.as_mut().and_then(|pool| {
+        Some(ui_radio::Radio {
+            ext: radio::Ext::new(host, pool, samples)?,
+            vault,
+            scratch: pool.reserve(ui_https::SCRATCH)?,
+        })
+    });
+    let panel = pool
+        .as_mut()
+        .and_then(|pool| init_panel(bus, &mut i2c, pool, &parts.watchdog, port));
     chip.run(|spawner, sensor| {
-        let (panel, ext) = panel.unzip();
-        let ext = ext.flatten().zip(worker).map(|(ext, worker)| {
+        let ext = ext.zip(worker).map(|(ext, worker)| {
             worker.spawn(ui_radio::derive().expect("one WPA2 worker"));
             ext
         });
-        let wireless = ext.is_some();
+        let wireless = ext.as_ref().map(ui_radio::Radio::mode);
         spawner.spawn(ui_input::indicator(tx, gpio, port, ext, spawner).expect("indicator"));
-        if let Some(panel) = panel {
-            let initial = sample(power, sensor.as_ref());
-            spawner.spawn(ui(panel, initial, port, parts.watchdog, wireless).expect("UI"));
+        let initial = sample(power, sensor.as_ref());
+        let display = panel.is_some();
+        spawner.spawn(ui(panel, initial, port, parts.watchdog, wireless).expect("UI"));
+        if display {
             spawner.spawn(ui_input::panel(i2c, port).expect("panel I/O"));
             spawner.spawn(monitor(power, sensor).expect("telemetry"));
         }

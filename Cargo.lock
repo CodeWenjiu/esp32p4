@@ -1059,6 +1059,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7704b5fdd17b18ae31c4c1da5a2e0305a2bf17b5249300a9ee9ed7b72114c636"
 
 [[package]]
+name = "course-schedule"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+ "serde",
+ "serde-json-core",
+ "zeroize",
+]
+
+[[package]]
 name = "cpp_demangle"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1491,11 +1501,13 @@ version = "0.1.0"
 dependencies = [
  "display",
  "embassy-sync 0.9.0",
+ "encoding_rs",
  "p4-runtime",
  "slint",
  "slint-backend",
  "slint-build",
  "slint-window",
+ "swash",
  "touch",
  "zeroize",
 ]
@@ -2082,7 +2094,7 @@ dependencies = [
  "esp-metadata-generated 0.7.0",
  "esp-rom-sys",
  "jiff 0.2.46",
- "sha2",
+ "sha2 0.11.3",
  "strum 0.27.2",
 ]
 
@@ -2421,7 +2433,7 @@ dependencies = [
  "regex",
  "serde",
  "serialport",
- "sha2",
+ "sha2 0.11.3",
  "slip-codec",
  "strum 0.28.0",
  "thiserror 2.0.21",
@@ -2563,22 +2575,27 @@ version = "0.1.0"
 dependencies = [
  "atomic-waker",
  "board",
+ "course-schedule",
  "defmt 1.2.0",
  "demo-ui",
  "embassy-executor",
+ "embassy-futures",
  "embassy-sync 0.9.0",
  "embassy-time",
  "embedded-alloc",
+ "embedded-io-async 0.7.0",
  "esp-hal",
  "firmware-common",
  "led",
  "network",
  "p4-runtime",
  "p4-system",
+ "p4-tls",
  "p4-v1",
  "panel-profiles",
  "pbkdf2",
  "power-management",
+ "settings",
  "sha1",
  "slint",
  "slint-window",
@@ -3073,6 +3090,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
 dependencies = [
  "hash32",
+ "serde_core",
  "stable_deref_trait",
 ]
 
@@ -4348,7 +4366,9 @@ dependencies = [
 name = "network"
 version = "0.1.0"
 dependencies = [
+ "embedded-io-async 0.7.0",
  "smoltcp",
+ "zeroize",
 ]
 
 [[package]]
@@ -4885,17 +4905,23 @@ dependencies = [
  "clap",
  "console",
  "coprocessor",
+ "course-schedule",
+ "embedded-io-async 0.7.0",
  "espflash",
  "firmware-common",
+ "getrandom",
  "md-5 0.11.0",
  "miette",
+ "network",
  "object 0.40.0",
+ "p4-tls",
  "pbkdf2",
  "serde",
  "serde_json",
  "serialport",
+ "settings",
  "sha1",
- "sha2",
+ "sha2 0.11.3",
  "toml",
  "wireless",
  "zeroize",
@@ -4943,9 +4969,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "p4-tls"
+version = "0.1.0"
+dependencies = [
+ "course-schedule",
+ "embedded-io-async 0.7.0",
+ "network",
+ "zeroize",
+]
+
+[[package]]
 name = "p4-v1"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "critical-section",
  "embassy-executor",
  "embassy-time",
@@ -4956,6 +4993,7 @@ dependencies = [
  "power-management",
  "riscv",
  "static_cell",
+ "zeroize",
 ]
 
 [[package]]
@@ -5775,6 +5813,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde-json-core"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "58ec3c8fe427f45ee3aaa0ebb9f0d9ab8ae9ad05d12047fe7249ae5ea9374ff0"
+dependencies = [
+ "ryu",
+ "serde",
+]
+
+[[package]]
 name = "serde_core"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5873,7 +5921,10 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "aes-kw",
+ "base64",
  "crc32fast",
+ "hmac",
+ "sha2 0.10.9",
  "zeroize",
 ]
 
@@ -5882,6 +5933,17 @@ name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
@@ -7577,7 +7639,7 @@ dependencies = [
  "hmac",
  "network",
  "sha1",
- "sha2",
+ "sha2 0.11.3",
  "zeroize",
 ]
 

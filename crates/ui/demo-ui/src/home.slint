@@ -2,9 +2,11 @@ import { Pulse } from "beat.slint";
 export { Grid } from "beat.slint";
 import { Night } from "theme.slint";
 import { Navigation } from "apps.slint";
+import { Courses, CoursePanel } from "courses.slint";
+export { Courses, CourseRow, CoursePhase } from "courses.slint";
 import { Wifi, WifiPanel } from "wifi.slint";
 import { Bluetooth, BluetoothPanel } from "bluetooth.slint";
-export { Wifi, WifiRow, WifiAction, WifiPhase, NetworkTile } from "wifi.slint";
+export { Wifi, WifiRow, WifiAction, WifiPhase, WifiExport, NetworkTile } from "wifi.slint";
 export { Bluetooth, BluetoothRow, BluetoothAction, BluetoothPhase } from "bluetooth.slint";
 
 component Meter inherits Rectangle {
@@ -48,7 +50,7 @@ export component Demo inherits Window {
     in-out property <int> brightness: 60;
     in-out property <bool> pulse-open: false;
     in-out property <bool> apps-open;
-    out property <bool> overview: !root.pulse-open && !Wifi.opened && !Bluetooth.opened && !root.apps-open;
+    out property <bool> overview: !root.pulse-open && !Wifi.opened && !Bluetooth.opened && !Courses.opened && !root.apps-open;
     in-out property <int> bpm <=> pulse.bpm;
     in-out property <bool> playing <=> pulse.playing;
     in-out property <int> bank <=> pulse.bank;
@@ -71,6 +73,7 @@ export component Demo inherits Window {
     }
 
     if Wifi.opened : WifiPanel { x: 0px; y: 0px; width: parent.width; height: parent.height; }
+    if Courses.opened : CoursePanel { x: 0px; y: 0px; width: parent.width; height: parent.height; }
     if Bluetooth.opened && !Wifi.opened && !root.pulse-open : BluetoothPanel { x: 0px; y: 0px; width: parent.width; height: parent.height; }
     if root.overview : Rectangle {
         x: 0px; y: 0px; width: parent.width; height: parent.height;
@@ -137,7 +140,7 @@ export component Demo inherits Window {
         }
     }
 
-    if !root.pulse-open && !Wifi.opened && !Bluetooth.opened : Rectangle {
+    if !root.pulse-open && !Wifi.opened && !Bluetooth.opened && !Courses.opened : Rectangle {
         x: 0px; y: 0px; width: parent.width; height: parent.height;
         Navigation {
             width: parent.width; height: parent.height;

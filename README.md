@@ -1,6 +1,6 @@
 # ESPP4-A · 裸机 Rust
 
-SmartArduino ESPP4-A DevKit v1.1（ESP32-P4，16 MB Flash）和 Spotpear ESP32-P4 Mini（32 MiB Flash、32 MiB PSRAM）。使用 stable Rust 的预编译目标 `riscv32imafc-unknown-none-elf`、`#![no_std]` 和 `esp-hal`；不需要 ESP-IDF SDK、FreeRTOS、C 交叉编译器或 nightly `build-std`。
+SmartArduino ESPP4-A DevKit v1.1（ESP32-P4，16 MB Flash）和 Spotpear ESP32-P4 Mini（32 MiB Flash、32 MiB PSRAM）。使用 stable Rust 的预编译目标 `riscv32imafc-unknown-none-elf`、`#![no_std]` 和 `esp-hal`；不需要 ESP-IDF SDK、FreeRTOS 或 nightly `build-std`。Mini 的 HTTPS 使用由 Nix 提供的 Clang 和 BearSSL，无需另外安装交叉工具链。
 
 ## 快速路径
 
@@ -27,7 +27,11 @@ just p4 combo-check DIR      # 离线解析本地 SiFli af8bdb4a U02C 八个 .h 
 
 板型由工作区成员的 `package.metadata.board` 声明，和 Cargo 默认构建成员无关；[一个板型可用多个包，一个包也能为多块板提供目标](docs/board.md#板型与应用声明)。`firmware/` 仅保留 `espp4-a`、`spotpear-mini`、`coprocessor` 三个包。板型 `espp4-a` 的默认且唯一 bin 是 `firmware/espp4-a/src/main.rs`（`bin:espp4-a-beat`；`firmware`、`beat`、`ui` 均选中它）；监控示例在 `firmware/espp4-a/examples/monitor.rs`（target `p4-monitor`，别名 `system`）。`firmware/spotpear-mini`（包 `firmware-spotpear-mini`）提供 v1.3 专用 bin `spotpear-mini-v1`（别名 `mini-v1`、`mini-ext`）、独立 Flash-only bin `spotpear-mini-ui`（别名 `ui`）和 v3.x 监控示例 `firmware/spotpear-mini/examples/monitor.rs`（target `spotpear-mini-monitor`，别名 `system` 且为 Mini 默认；v1.3 须显式选 `mini-v1` 或 `ui`）。其余示例在 `firmware/espp4-a`，可用 `async`、`display`、`math`、`sdio`、`aic`、`wifi`、`hci`、`ble`、`ble-virtual`、`combo-virtual`、`coprocessor`、`bt-preflight`、`bt-rom` 或 `example:<原名>` 选择。两个监控示例共用 `firmware_common::monitor::run(system, soc, board::dropped_log_frames)`。CLI 默认 debug，推荐 `just p4 run espp4-a --release`。
 
-**`just p4 run` 和 `just p4 flash` 都会烧录设备**（`run` 烧录后继续监视且不再自动验收，`flash` 不监视；`probe` 复位但不烧录）。`just p4 test <板型> [应用] [--release]` 需明确复位许可且只用工作区构建；先复位进入 ROM 再核对设备与已装应用镜像，通过后才进入验收，不写 Flash、不创建绑定（Mini 仍须显式端口）。验收元数据与规则见[板型与应用声明](docs/board.md#板型与应用声明)。`just p4 ram` 仍执行严格验收并尝试复位恢复。操作设备前先完成下节检查。
+**`just p4 run` 和 `just p4 flash` 都会烧录设备**（`run` 烧录后继续监视且不再自动验收，`flash` 不监视；`probe` 复位但不烧录）。`just p4 test <板型> [应用] [--release]` 只用工作区构建。命令会先复位进入 ROM 核对设备与已装应用镜像，通过后才进入验收，不写 Flash、不创建绑定。验收元数据与规则见[板型与应用声明](docs/board.md#板型与应用声明)。`just p4 ram` 仍执行严格验收并尝试复位恢复。操作设备前先完成下节检查。
+
+Mini v1.3 的 `ui` 支持 [WPA2 断线重连、开机配网和 UTC+8 校时](docs/p4-revisions.md#mini-开机联网与校时)。[课程签到配置](docs/p4-revisions.md#mini-课程签到)完成后，固件用 [`course-schedule`](crates/support/course-schedule/README.md) 自动登录、查课表、校时并执行窗口内签到。在“应用列表 → 课程签到”查看今日课表、教师、逐节签到状态和最近同步时间。默认镜像不含网络和账号配置，不会登录学校服务。
+
+已绑定的 Mini v1.3 + EXT 若 KEY5 用途为 0、未设置读写保护且无错误，可在确认完整备份后运行 `just p4 flash spotpear-mini ui --release --local-setup`。按提示输入 Wi-Fi 和课程账号信息，断电后重新上电即可自动联网、校时和签到，无需额外解锁口令。同板更新时可追加 `--keep-setup` 免输入沿用全部配置，或追加 `--keep-wifi` 只更换课程账号和密码。**能读取完整 Flash 的人可以恢复凭据。** 使用前请阅读[本机配置说明](docs/p4-revisions.md#本机配置)。
 
 ## 安全前置：确认版本、备份和分区兼容
 
@@ -46,7 +50,7 @@ nix shell nixpkgs#espflash -c espflash board-info
 
 **已接入的 Spotpear Mini 是 v1.3，不能烧录默认的 `system`（v3.x）监控镜像。** 请用 `just p4 check spotpear-mini mini-v1 --release` 或 `just p4 check spotpear-mini ui --release` 离线检查（`ui` 是独立 Flash-only bin `spotpear-mini-ui` 的别名）。
 
-`mini-v1` 的 `ram` 和 `run` 使用同一 ELF，`mini-ext` 只是同一 bin 的别名。`ram` 复位后从 SRAM 运行并严格验收，随后尝试复位恢复，不写 Flash；`run` 更新 factory 后复位并仅监视，不再自动验收，默认采集 10 s 原始 USB 文本（`--capture-ms`/`--expect` 可覆盖，`--expect` 须显式配合 `--capture-ms`）。`mini-v1` 的 `test` 需明确复位许可和显式端口，先复位进入 ROM 核对设备与已装镜像，通过后才严格验收，不写 Flash、不建绑定。设备操作只接受工作区构建与显式原生 USB 端口（或 `ESPFLASH_PORT`），不接受 `--elf`；验收与心跳细节见[兼容性调查](docs/p4-revisions.md)。
+`mini-v1` 的 `ram` 和 `run` 使用同一 ELF，`mini-ext` 只是同一 bin 的别名。`ram` 复位后从 SRAM 运行并严格验收，随后尝试复位恢复，不写 Flash；`run` 更新 factory 后复位并仅监视，不再自动验收，默认采集 10 s 原始 USB 文本（`--capture-ms`/`--expect` 可覆盖，`--expect` 须显式配合 `--capture-ms`）。`mini-v1` 的 `test` 先复位进入 ROM 核对设备与已装镜像，通过后才严格验收，不写 Flash、不建绑定。设备操作只接受工作区构建，不接受 `--elf`。原生 USB 端口可通过[本机绑定](#物理设备与本机绑定)自动定位。验收与心跳细节见[兼容性调查](docs/p4-revisions.md)。
 
 `mini-v1` 的 `flash`/`run` 前须核对完整 32 MiB 备份与原厂布局，必须使用 rev1 stub（`--flash-mode auto` 或 `stub`），只写经核验的应用所在扇区并在写入前建立绑定；`run` 不再自动验收。严格验收由 `just p4 test` 与 `ram` 执行；plain `mini-v1` 的 `probe` 仍只读核对原厂布局且不创建绑定，`ram` 与 `test` 也不创建绑定。`mini-ext` 的无线诊断仅在 Flash 应用且经 USB 显式触发时启用，RAM 路径仍只跑旧自检；`probe`/`net` 会校验绑定与已装镜像。`monitor` 经 USB 输出纯文本，不主动复位。详见[实板兼容性调查](docs/p4-revisions.md)。
 
@@ -63,10 +67,11 @@ nix shell nixpkgs#espflash -c espflash flash --chip esp32p4 --min-chip-rev 3.0 -
 `just p4 devices` 默认只列出当前 USB 串口和本机绑定，**不打开串口、不复位**，不把 USB 转串口芯片当作 P4。多块板同时接入时，先核对线缆或对比插拔前后的列表；不要让工具盲探未知串口。另有 `--port <端口>` 配合 `--identify`（复位该串口并从 ROM 查询芯片，不上传 stub）或 `--listen-ms N`（只监听启动横幅，不复位）；两者都拒绝自动扫描串口。串口可用 `--port` 或 `ESPFLASH_PORT` 指定，波特率用 `--baud`；`--flash-mode auto|rom|stub` 仅用于 `check`/`flash`/`run`。
 
 - 直接运行 `just p4 run espp4-a`、`just p4 flash espp4-a wifi`、`just p4 probe espp4-a`、`just p4 wifi espp4-a` 或 `just p4 net espp4-a` 等设备命令即可。工具在同一次连接中检查芯片、MAC（已绑定时）、分区表以及需要时的配网镜像，通过后首次自动记录在工作区根目录下的 `.p4flash/<板型>.toml`（目录名沿用历史名称），从子目录启动也复用同一份绑定，后续通过检查时刷新其中的 USB 定位信息；仅更新定位，绑定 MAC 不会自动替换。
-- 未绑定时仅在唯一 USB 串口与板型 console 匹配时自动选择：`uart` 为 CH340X（`1a86:7523`），`usb-serial-jtag`（Mini）为 `303a:1001`；已绑定时按 USB 序列号或 USB 拓扑唯一匹配（无序列号时使用 Linux `/dev/serial/by-path`）。USB 信息只用于定位，芯片出厂 MAC 决定身份，仅 tty 编号变化无需干预。
-- 无法自动选择时，有终端则提示选择序号（无默认），无终端时须用 `--port`/`ESPFLASH_PORT` 指定，不会盲探未知串口。换插孔或转接器后无需解绑；无法唯一匹配或需覆盖时显式指定端口，检查通过后自动刷新 USB 定位信息并保留原 MAC。
+- 对于 v3.x HAL 应用，未绑定时仅在唯一 USB 串口与板型 console 匹配时自动选择：`uart` 为 CH340X（`1a86:7523`），`usb-serial-jtag`（Mini）为 `303a:1001`；已绑定时按 USB 序列号或 USB 拓扑唯一匹配（无序列号时使用 Linux `/dev/serial/by-path`）。USB 信息只用于定位，芯片出厂 MAC 决定身份，仅 tty 编号变化无需干预。
+- v3.x HAL 应用无法自动选择时，有终端则提示选择序号（无默认），无终端时须用 `--port`/`ESPFLASH_PORT` 指定，不会盲探未知串口。换插孔或转接器后无需解绑；无法唯一匹配或需覆盖时显式指定端口，检查通过后自动刷新 USB 定位信息并保留原 MAC。
 - 通用烧录与诊断在复位后的同一次连接中检查身份，失配时不写 Flash、不发配网数据，显式指定端口也不跳过 MAC；大镜像可能已加载 RAM stub。`monitor` 只按端口线索监听，不验证芯片、不写绑定。独立 `espflash` 不使用此绑定。
-- v1.3 的 `ram` 和 `mini-v1`/`mini-ext` 设备命令只接受显式指定的原生 USB 端口（或 `ESPFLASH_PORT`），不接受 `--elf`；`test` 同样只接受工作区构建，且在 Mini 上仍须显式端口。plain `mini-v1` 的 `probe`、`ram` 与 `test` 不创建或刷新绑定，`flash`/`run` 写入前建立绑定；`mini-v1` 的 `probe` 还要求 USB 序列号与 ROM MAC 一致。`mini-ext` 的 `probe`/`net` 会校验已有绑定和已装镜像，仍不写入 Flash。
+- **Mini v1.3** 的 `mini-v1`、`mini-ext`、`ui` 设备命令（含 `ram`、`test`）和 `mini-profile`、`mini-course` 默认根据 `.p4flash/spotpear-mini.toml` 定位唯一匹配的原生 USB Serial/JTAG 端口。即使 tty 编号变化也无需指定端口。找不到匹配或出现多个匹配时，工具会停止。可用 `just p4 devices` 查看候选，再用 `--port` 或 `ESPFLASH_PORT` 指定已核实的端口，所有身份校验仍然生效。
+- Mini v1.3 尚未绑定时须显式指定端口。普通 `flash`/`run` 在写入前建立绑定，使用 `--local-setup` 时必须已有绑定。`probe`、`ram`、`test` 和 `monitor` 不创建绑定。`mini-ext` 的 `probe`/`net` 必须已有绑定，并校验已装镜像。`mini-profile` 和 `mini-course` 也必须已有绑定，只核对 USB 序列号与绑定 MAC，不主动复位，也不读取 ROM MAC。
 - 更换真正的芯片前须确认目标设备，再运行 `just p4 unbind espp4-a` 删除本机绑定；解绑不操作设备，并保留 `.p4flash/` 目录。
 
 ## 主机工具 `tools/p4`
@@ -78,23 +83,30 @@ nix shell nixpkgs#espflash -c espflash flash --chip esp32p4 --min-chip-rev 3.0 -
 ```sh
 just p4 build <板型> [应用] [--release]      # 仅构建，不访问设备
 just p4 check <板型> [应用] [--release]      # 构建并检查本地 ELF，不打开串口
-just p4 test <板型> [应用] [--release]       # 需明确复位许可；先复位进 ROM 核对，通过后验收；不烧录、不建绑定
-just p4 ram spotpear-mini mini-v1 --release --port /dev/ttyACM0 # 复位 v1.3，从 SRAM 运行并严格验收，随后尝试复位恢复
-just p4 run spotpear-mini mini-v1 --release --port /dev/ttyACM0 # 更新 factory 应用并从 Flash 启动；仅监视，默认 10 s 原始文本
-just p4 probe spotpear-mini mini-v1 --release --port /dev/ttyACM0 # 复位 v1.3，只读核对原厂布局并输出 factory MD5
-just p4 probe spotpear-mini mini-ext --release --port /dev/ttyACM0 # 校验已有绑定及已装镜像，经 USB 触发无线探测，不烧录
-just p4 net spotpear-mini 'SSID' --app mini-ext --release --port /dev/ttyACM0 # 单轮配网；关联成功后 DHCP+DNS+HTTP+NTP/网关自检
+just p4 test <板型> [应用] [--release]       # 先复位进 ROM 核对，通过后验收，不烧录、不建绑定
+# 以下 Mini v1.3 示例使用已有绑定。未绑定时，mini-v1 的 ram、run、probe 需加 --port /dev/ttyACM0（换成实际端口）。
+just p4 ram spotpear-mini mini-v1 --release # 复位 v1.3，从 SRAM 运行并严格验收，随后尝试复位恢复
+just p4 run spotpear-mini mini-v1 --release # 更新 factory 应用并从 Flash 启动；仅监视，默认 10 s 原始文本
+just p4 probe spotpear-mini mini-v1 --release # 复位 v1.3，只读核对原厂布局并输出 factory MD5
+just p4 probe spotpear-mini mini-ext --release # 校验已有绑定及已装镜像，经 USB 触发无线探测，不烧录
+just p4 net spotpear-mini 'SSID' --app mini-ext --release # 单轮配网；关联成功后 DHCP+DNS+HTTP+NTP/网关自检
+just p4 mini-course                         # 已绑定 Mini，通过可信直连 USB 配置课程账号，不主动复位
+just p4 mini-course-check                   # 电脑通过 Mini 的 HTTPS 客户端读取课程服务时间，无需账号
+just p4 mini-course-check --login           # 电脑隐藏输入学号和密码，只验证一次登录，不操作板卡
+just p4 mini-course-check --schedule        # 登录一次并只读验证今日课表，不提交签到或打印课表
+just p4 mini-profile                        # 监听已绑定 Mini 的 USB，配合 ui 导出封装的 WPA2 配置，不主动复位
+just p4 mini-key-status                     # 会复位 Mini v1.3，只核对 KEY5 配置，不读取密钥内容
 just p4 run <板型> [应用] [--release]        # 烧录、复位并监视；不再自动验收
 just p4 flash <板型> [应用] [--release]      # 烧录、复位，不启动监视器
 just p4 probe <板型> [应用] [--release]      # 复位并校验芯片/分区，不烧录
 just p4 monitor <板型> [应用] [--release]    # 仅监听串口，不主动复位
 just p4 coprocessor <板型> [--release] [--survey] # 复位联测；可选热态 Wi-Fi 被动扫描，不烧录
-just p4 devices [--port <端口> --identify | --listen-ms N]
+just p4 devices [--port <端口> (--identify | --listen-ms N)]
 just p4 unbind <板型>                        # 删除本机绑定，不访问设备
 just p4 combo-check DIR                      # 离线解析本地 SiFli af8bdb4a U02C 八个 .h 或同名 .bin，不访问设备
 ```
 
-`just p4` 的 `build/check/test/run/flash/monitor/probe` 子命令通过 `cargo build --message-format=json-render-diagnostics` 定位 ELF，多包板型由元数据决定 `cargo -p`。已有镜像可用 `--elf PATH` 跳过构建；`test`、`ram` 与 `mini-v1`/`mini-ext` 设备命令只接受工作区构建（`ram`/`mini-v1` 及 Mini 上的 `test` 仍须显式端口或 `ESPFLASH_PORT`）。只有 `build --elf` 与 `check --elf` 可省略板型；设备命令仍需板型以校验绑定（`monitor` 只监听，不校验身份或写绑定）。`just p4 check` 只检查本地 ELF，不接受采集选项。`just p4 test` 需明确复位许可：先复位进入 ROM 核对设备与已装镜像，通过后才进入验收，不写 Flash、不创建绑定；验收元数据见[板型与应用声明](docs/board.md#板型与应用声明)。`just p4 ram` 仍严格验收并尝试复位恢复。`monitor` 默认采集 15000 ms；`run`、`probe`、`monitor` 支持 `--capture-ms N` 和 `--expect TEXT`，其中 `run`/`probe` 的 `--expect` 必须显式配合 `--capture-ms`（`mini-v1` 的 `probe` 在复位回正常启动后采集 USB 文本）。`run` 不再自动验收，Mini 无采集参数时默认采集 10 s 原始 USB 文本。普通采集未指定子串时，固件报错不会自动判失败；无线诊断有额外完成标记，见[无线模块参考](docs/wireless.md)。Mini 的 `mini-ext` 仅支持上述单轮 `net` 自检，密码在本地终端交互输入，经 USB 传递临时 PMK，面向 2.4 GHz WPA2；实测用不存在的 SSID 一次性配网后收到 `Disconnected`，不能视为联网成功。仅使用可信 USB 连接，不刷写 C6 固件。实测细节与限制见[兼容性调查](docs/p4-revisions.md#mini-ext-实测)。
+`just p4` 的 `build/check/test/run/flash/monitor/probe` 子命令通过 `cargo build --message-format=json-render-diagnostics` 定位 ELF，多包板型由元数据决定 `cargo -p`。已有镜像可用 `--elf PATH` 跳过构建；`test`、`ram` 与 Mini v1.3 的 `mini-v1`、`mini-ext`、`ui` 设备命令只接受工作区构建。使用 `--elf` 时，只有 `build` 与 `check` 可省略板型。设备命令需要板型以校验绑定（`monitor` 只监听，不读取 ROM MAC 或写绑定）。`just p4 check` 只检查本地 ELF，不接受采集选项。`just p4 test` 先复位进入 ROM 核对设备与已装镜像，通过后才进入验收，不写 Flash、不创建绑定；验收元数据见[板型与应用声明](docs/board.md#板型与应用声明)。`just p4 ram` 仍严格验收并尝试复位恢复。`monitor` 默认采集 15000 ms；`run`、`probe`、`monitor` 支持 `--capture-ms N` 和 `--expect TEXT`，其中 `run`/`probe` 的 `--expect` 必须显式配合 `--capture-ms`（`mini-v1` 的 `probe` 在复位回正常启动后采集 USB 文本）。`run` 不再自动验收，Mini 无采集参数时默认采集 10 s 原始 USB 文本。普通采集未指定子串时，固件报错不会自动判失败；无线诊断有额外完成标记，见[无线模块参考](docs/wireless.md)。Mini 的 `mini-ext` 仅支持上述单轮 `net` 自检，密码在本地终端交互输入，经 USB 传递临时 PMK，面向 2.4 GHz WPA2；实测用不存在的 SSID 一次性配网后收到 `Disconnected`，不能视为联网成功。仅使用可信 USB 连接，不刷写 C6 固件。实测细节与限制见[兼容性调查](docs/p4-revisions.md#mini-ext-实测)。
 
 v3.x HAL 镜像的烧录传输方式按 **factory 应用镜像大小**自动选择，不计 ELF 调试符号：小于 128 KiB 走 ROM（1 KiB 块），其余使用 espflash 的 RAM stub（16 KiB 块，压缩后更小时采用压缩）。stub 每次连接都要先上传到 RAM，并不写入 Flash；128 KiB 是经验阈值，不是实测的最优分界。`just p4 check` 可离线预览所选传输方式；需要对比或回退时用 `--flash-mode auto|rom|stub`（或 `P4FLASH_MODE`）覆盖。`just p4 probe` 始终走 ROM，`just p4 monitor` 不启动下载器。
 
@@ -139,9 +151,9 @@ just p4 sdio espp4-a timing [--mhz 40 --phase 1 --divider 4]
 | [`platform/`](crates/platform/) | 与板型无关的 P4 启动、运行时、监控、调频、早期 v1.3 平台和图形操作 | `p4-system`、`p4-runtime`、`power-management`、`p4-v1`、`p4-graphics` |
 | [`bsp/`](crates/bsp/) | 板级契约和资源分配；仅 `board` 组合具体板型和接线 | `board-core`、`board` |
 | [`drivers/`](crates/drivers/) | 面板显示适配和触控驱动，不依赖具体板型或 Slint | `display`、`touch` |
-| [`connectivity/`](crates/connectivity/) | 通信协议、网络栈和 P4 传输适配 | `wireless`、`bluetooth`、`network`、`coprocessor`、`p4-wifi` |
+| [`connectivity/`](crates/connectivity/) | 通信协议、网络栈和 P4 传输适配 | `wireless`、`bluetooth`、`network`、`p4-tls`、`coprocessor`、`p4-wifi` |
 | [`ui/`](crates/ui/) | 共享应用界面、Slint 窗口与渲染后端 | `demo-ui`、`slint-window`、`slint-backend` |
-| [`support/`](crates/support/) | 固件启动辅助、Flash 布局、配置持久化和 SRAM 热点标记 | `firmware-common`、`settings`、`ram-hot` |
+| [`support/`](crates/support/) | 固件启动辅助、Flash 布局、配置持久化、课程调度和 SRAM 热点标记 | `firmware-common`、`settings`、`course-schedule`、`ram-hot` |
 
 任务选择、连接策略和内存预算留在 `firmware/*`。例如只需要 P4 系统监控时，直接使用 `p4-system`，不必引入具体板型、屏幕或无线模块。
 
@@ -213,11 +225,11 @@ let pin = devices.io.take(0);
 firmware_common::monitor_boot(devices.boot)
 ```
 
-`display`、`sdio_probe`、`aic8800_probe`、`aic8800_boot`、`hci_probe`、`ble`、`ble_virtual`、`combo_virtual`、`coprocessor`、`bt_preflight` 和 `bt_rom` 专用于 ESPP4-A，使用原板接线；Spotpear Mini 目前提供 `Board::<spotpear::Mini>::new`、监控示例及 v1.3 的 `mini-v1`/`ui` 固件；上版 `ui` 的屏幕/触控已确认，无线及 Wi-Fi/BLE 共存尚未实板验证，不能直接把 ESPP4-A 硬件示例套用到 Mini；其他板需提供自己的 `Model` 实现和入口。
+`display`、`sdio_probe`、`aic8800_probe`、`aic8800_boot`、`hci_probe`、`ble`、`ble_virtual`、`combo_virtual`、`coprocessor`、`bt_preflight` 和 `bt_rom` 专用于 ESPP4-A，使用原板接线；Spotpear Mini 目前提供 `Board::<spotpear::Mini>::new`、监控示例及 v1.3 的 `mini-v1`/`ui` 固件；`ui` 的屏幕、触控及 WPA2 联网已在实板确认，Wi-Fi/BLE 共存尚未实板验证，不能直接把 ESPP4-A 硬件示例套用到 Mini；其他板需提供自己的 `Model` 实现和入口。
 
 ## 示例用途
 
-`just p4 run`/`flash` 运行示例会**烧录设备**，须先确认芯片版本并备份；`just p4 test` 不烧录，先复位进入 ROM 核对，通过后验收，需明确复位许可。无线操作细节、限制和排查见 [无线模块参考](docs/wireless.md)。多数示例源码位于 `firmware/espp4-a/examples/`，Cargo target 与 ELF 为 `espp4-a-<原名>`；监控示例 target 保持 `p4-monitor` / `spotpear-mini-monitor`，源码分别在 `firmware/espp4-a/examples/monitor.rs` 与 `firmware/spotpear-mini/examples/monitor.rs`，共用 `firmware_common::monitor::run(system, soc, board::dropped_log_frames)`。短别名与选择器见上文。
+`just p4 run`/`flash` 运行示例会**烧录设备**，须先确认芯片版本并备份；`just p4 test` 不烧录，先复位进入 ROM 核对，通过后验收。无线操作细节、限制和排查见 [无线模块参考](docs/wireless.md)。多数示例源码位于 `firmware/espp4-a/examples/`，Cargo target 与 ELF 为 `espp4-a-<原名>`；监控示例 target 保持 `p4-monitor` / `spotpear-mini-monitor`，源码分别在 `firmware/espp4-a/examples/monitor.rs` 与 `firmware/spotpear-mini/examples/monitor.rs`，共用 `firmware_common::monitor::run(system, soc, board::dropped_log_frames)`。短别名与选择器见上文。
 
 | 示例（源码原名） | Cargo target / ELF | 用途与状态 |
 | --- | --- | --- |
@@ -262,7 +274,7 @@ ESP32-P4 v3.2 实测：普通和 `--survey` 两种联测均通过。设备拒绝
 ```sh
 just p4 check espp4-a math --release
 just p4 run espp4-a math --release --capture-ms 6000 --expect 'math: done'
-just p4 test espp4-a math --release                 # 需明确复位许可；先复位进 ROM 核对，通过后验收；不烧录
+just p4 test espp4-a math --release                 # 先复位进 ROM 核对，通过后验收，不烧录
 just p4 run espp4-a --release --capture-ms 10000 --expect 'UI: Slint ready'  # 恢复默认 UI
 ```
 

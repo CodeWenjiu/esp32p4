@@ -254,6 +254,7 @@ fn init_parses_tlv_and_reports_capability_flags() {
     let entries = vec![
         tlv(0x99, &[0xaa, 0xbb]),
         tlv(0x12, &[0x0d]),
+        tlv(0x18, &[1]),
         tlv(0x11, &[0x85]),
         tlv(0x16, &0x1122_3344u32.to_le_bytes()),
         tlv(0x17, &0x0102_0304u32.to_le_bytes()),
@@ -267,6 +268,7 @@ fn init_parses_tlv_and_reports_capability_flags() {
             caps: 0x85,
             extended: 0x1122_3344,
             version: 0x0102_0304,
+            streaming: true,
         }
     );
     assert!(init.checked());
@@ -282,6 +284,7 @@ fn init_parses_tlv_and_reports_capability_flags() {
             caps: 0x80,
             extended: 0,
             version: 0,
+            streaming: false,
         }
     );
     assert!(init.checked());
@@ -302,6 +305,17 @@ fn init_parses_tlv_and_reports_capability_flags() {
             (init.checked(), init.ble(), init.wifi()),
             (checked, ble, wifi)
         );
+    }
+}
+
+#[test]
+fn init_accepts_explicit_packet_mode_and_rejects_ambiguous_sdio_modes() {
+    let mut entries = vec![tlv(0x12, &[0x0d]), tlv(0x11, &[1]), tlv(0x18, &[0])];
+    assert!(!parse_payload(&init_payload(&entries)).unwrap().streaming);
+    for mode in [0, 1] {
+        entries.push(tlv(0x18, &[mode]));
+        assert_eq!(parse_payload(&init_payload(&entries)), Err(Error::Init));
+        entries.pop();
     }
 }
 
@@ -342,6 +356,10 @@ fn init_rejects_wrong_tlv_sizes_and_unsupported_chip() {
         (0x16, &[1, 2, 3, 4, 5][..]),
         (0x17, &[1, 2, 3][..]),
         (0x17, &[1, 2, 3, 4, 5, 6][..]),
+        (0x18, &[][..]),
+        (0x18, &[0, 1][..]),
+        (0x18, &[2][..]),
+        (0x18, &[0xff][..]),
     ] {
         let payload = init_payload(&[tlv(0x11, &[0x01]), tlv(0x12, &[0x0d]), tlv(tag, value)]);
         assert_eq!(parse_payload(&payload), Err(Error::Init), "tag {tag:#x}");

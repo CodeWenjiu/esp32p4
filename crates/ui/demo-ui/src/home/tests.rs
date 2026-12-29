@@ -292,6 +292,7 @@ fn wifi_flow(view: &Ui<Demo>) {
             Request::Disconnect => "disconnect".to_owned(),
             Request::Reconnect { index } => format!("reconnect({index})"),
             Request::Forget => "forget".to_owned(),
+            Request::Export => panic!("USB configuration is Mini-only"),
         });
     });
     let wifi = ui.global::<crate::Wifi>();
@@ -367,6 +368,8 @@ fn wifi_flow(view: &Ui<Demo>) {
     wifi::update(ui, Notice::Online(Ipv4Addr::new(192, 168, 4, 20)));
     assert_eq!(wifi.get_address().as_str(), "192.168.4.20");
     assert_eq!(wifi.get_status().as_str(), "已连接");
+    wifi::update(ui, Notice::Exportable(true));
+    assert!(!wifi.get_can_export());
     draw();
     tap(view, 400, 39);
     assert!(!wifi.get_opened() && wifi.get_linked());
@@ -595,8 +598,8 @@ fn wifi_flow(view: &Ui<Demo>) {
 }
 
 pub(crate) fn wifi_compact_480x800(view: &Ui<Demo>) {
-    use crate::WifiPhase;
     use crate::wifi::{self, Network, Notice, Request, Security};
+    use crate::{WifiExport, WifiPhase};
     use std::{cell::RefCell, net::Ipv4Addr, rc::Rc};
     let ui = &view.component;
     ui.set_pulse_open(false);
@@ -609,7 +612,7 @@ pub(crate) fn wifi_compact_480x800(view: &Ui<Demo>) {
     wifi::update(ui, Notice::Remembered(false));
     let sent = Rc::new(RefCell::new(Vec::<String>::new()));
     let log = sent.clone();
-    wifi::bind(ui, move |r| {
+    wifi::bind_mini(ui, move |r| {
         log.borrow_mut().push(match r {
             Request::Scan => "scan".to_owned(),
             Request::Join { index, password } => {
@@ -618,6 +621,7 @@ pub(crate) fn wifi_compact_480x800(view: &Ui<Demo>) {
             Request::Disconnect => "disconnect".to_owned(),
             Request::Reconnect { index } => format!("reconnect({index})"),
             Request::Forget => "forget".to_owned(),
+            Request::Export => "export".to_owned(),
         });
     });
     let net = |name: &str, security: Security| Network {
@@ -638,6 +642,7 @@ pub(crate) fn wifi_compact_480x800(view: &Ui<Demo>) {
     draw();
     tap(view, 350, 255);
     assert!(wifi.get_opened() && wifi.get_busy());
+    assert!(wifi::choosing(ui));
     wifi::update(ui, Notice::Found(net("Lab", Security::Wpa2)));
     wifi::update(ui, Notice::Found(net("Guest", Security::Open)));
     wifi::update(ui, Notice::Found(net("Legacy", Security::Unsupported)));
@@ -645,6 +650,7 @@ pub(crate) fn wifi_compact_480x800(view: &Ui<Demo>) {
     assert_eq!((wifi.get_busy(), wifi.get_rows().row_count()), (false, 3));
     draw();
     // The bottom of the list and its scrollbar fit above the 800px edge.
+    assert!(wifi::choosing(ui));
     tap(view, 120, 429);
     assert_eq!(wifi.get_selected(), -1);
     tap(view, 120, 251);
@@ -658,6 +664,7 @@ pub(crate) fn wifi_compact_480x800(view: &Ui<Demo>) {
     tap(view, 33, 514);
     tap(view, 217, 579);
     assert_eq!((wifi.get_length(), wifi.get_mask().as_str()), (2, "●●"));
+    assert!(wifi::choosing(ui));
     tap(view, 417, 644);
     tap(view, 417, 644);
     assert_eq!((wifi.get_length(), wifi.get_mask().as_str()), (0, ""));
@@ -668,6 +675,7 @@ pub(crate) fn wifi_compact_480x800(view: &Ui<Demo>) {
     tap(view, 240, 726);
     assert_eq!(wifi.get_selected(), -1);
     assert_eq!(wifi.get_phase(), WifiPhase::Joining);
+    assert!(!wifi::choosing(ui));
     assert_eq!(wifi.get_network().as_str(), "Lab");
     assert_eq!(sent.borrow().last().unwrap(), "join(0,\"12345678\")");
     draw();
@@ -676,7 +684,40 @@ pub(crate) fn wifi_compact_480x800(view: &Ui<Demo>) {
     wifi::update(ui, Notice::Online(Ipv4Addr::new(192, 168, 4, 20)));
     assert_eq!(wifi.get_address().as_str(), "192.168.4.20");
     assert_eq!(wifi.get_status().as_str(), "已连接");
+    assert!(!wifi.get_can_export());
+    let count = sent.borrow().len();
     draw();
+    tap(view, 381, 375);
+    assert_eq!(sent.borrow().len(), count);
+    wifi::set_time(ui, Some(3_723));
+    assert_eq!(wifi.get_local_time().as_str(), "01:02:03");
+    wifi::update(ui, Notice::Remembered(true));
+    wifi::update(ui, Notice::Exportable(true));
+    assert!(wifi.get_can_export());
+    draw();
+    assert_eq!(sent.borrow().len(), count);
+    tap(view, 381, 375);
+    tap(view, 381, 375);
+    assert_eq!(sent.borrow().len(), count + 1);
+    assert_eq!(sent.borrow().last().unwrap(), "export");
+    assert_eq!(wifi.get_export_state(), WifiExport::Sending);
+    wifi::update(ui, Notice::Exported(false));
+    assert_eq!(wifi.get_export_state(), WifiExport::Failed);
+    draw();
+    tap(view, 381, 375);
+    wifi::update(ui, Notice::Exported(true));
+    assert_eq!(wifi.get_export_state(), WifiExport::Sent);
+    wifi::set_time(ui, None);
+    assert!(wifi.get_local_time().is_empty());
+    draw();
+    tap(view, 250, 39);
+    assert_eq!(sent.borrow().last().unwrap(), "forget");
+    assert!(!wifi.get_can_export());
+    assert_eq!(wifi.get_export_state(), WifiExport::Idle);
+    assert_eq!(wifi.get_phase(), WifiPhase::Online);
+    draw();
+    tap(view, 381, 375);
+    assert_eq!(sent.borrow().last().unwrap(), "forget");
     tap(view, 381, 141);
     assert_eq!(wifi.get_phase(), WifiPhase::Leaving);
     assert_eq!(sent.borrow().last().unwrap(), "disconnect");
@@ -690,7 +731,8 @@ pub(crate) fn wifi_compact_480x800(view: &Ui<Demo>) {
     tap(view, 350, 255);
     assert_eq!(wifi.get_phase(), WifiPhase::Scanning);
     assert_eq!(sent.borrow().last().unwrap(), "scan");
-    for i in 0..wifi::MAX_NETWORKS - 1 {
+    wifi::update(ui, Notice::Found(net("341", Security::Wpa2)));
+    for i in 1..wifi::MAX_NETWORKS - 1 {
         let mut ap = net(&format!("Lab {i}"), Security::Wpa2);
         ap.rssi = -55 - i as i8;
         wifi::update(ui, Notice::Found(ap));
@@ -698,6 +740,34 @@ pub(crate) fn wifi_compact_480x800(view: &Ui<Demo>) {
     wifi::update(ui, Notice::Found(net("Guest", Security::Open)));
     wifi::update(ui, Notice::Complete);
     draw();
+    // Keep the full scan model alive while switching from a pressed card
+    // to the WPA2 keyboard. Reopening must start with an empty password.
+    assert_eq!(wifi.get_rows().row_count(), wifi::MAX_NETWORKS);
+    let before = sent.borrow().len();
+    for _ in 0..2 {
+        let mut input = crate::input::Input::default();
+        input.handle(
+            view,
+            Report::Single {
+                id: 0,
+                x: 120,
+                y: 251,
+            },
+        );
+        draw();
+        input.handle(view, Report::Released);
+        draw();
+        assert_eq!(wifi.get_selected(), 0);
+        assert_eq!(wifi.get_rows().row_data(0).unwrap().name.as_str(), "341");
+        assert_eq!((wifi.get_length(), wifi.get_mask().as_str()), (0, ""));
+        tap(view, 33, 384);
+        draw();
+        assert_eq!((wifi.get_length(), wifi.get_mask().as_str()), (1, "●"));
+        tap(view, 400, 39);
+        draw();
+        assert_eq!((wifi.get_selected(), wifi.get_length()), (-1, 0));
+        assert_eq!(sent.borrow().len(), before);
+    }
     for _ in 0..4 {
         swipe(view, &[(120, 760), (120, 700), (120, 240)]);
         draw();
@@ -713,7 +783,35 @@ pub(crate) fn wifi_compact_480x800(view: &Ui<Demo>) {
     assert_eq!(wifi.get_network().as_str(), "Guest");
     assert_eq!(wifi.get_selected(), -1);
     assert_eq!(sent.borrow().last().unwrap(), &format!("join({last},\"\")"));
+    wifi::update(ui, Notice::Online(Ipv4Addr::new(192, 168, 4, 21)));
+    wifi::update(ui, Notice::Exportable(true));
+    assert!(!wifi.get_can_export(), "open network has no WPA2 key");
     draw();
+    tap(view, 381, 375);
+    assert_eq!(sent.borrow().last().unwrap(), &format!("join({last},\"\")"));
+
+    // A local installation never offers USB configuration, even if a stale
+    // export notification arrives after an automatic WPA2 connection.
+    wifi::set_local_setup(ui);
+    wifi::update(ui, Notice::Reconnecting(net("341", Security::Wpa2)));
+    wifi::update(ui, Notice::Remembered(true));
+    wifi::update(ui, Notice::Online(Ipv4Addr::new(192, 168, 4, 22)));
+    wifi::update(ui, Notice::Exportable(true));
+    assert!(!wifi.get_can_export());
+    assert_eq!(
+        wifi.get_profile_hint().as_str(),
+        "本机配置，更新时可保留网络"
+    );
+    draw();
+    let before = sent.borrow().len();
+    tap(view, 381, 375);
+    wifi.invoke_action(crate::WifiAction::ExportConfig, 0, "".into());
+    assert_eq!(sent.borrow().len(), before);
+    wifi::bind_mini(ui, |_| {});
+    assert!(!wifi.get_local_setup());
+    assert_eq!(wifi.get_profile_hint().as_str(), "仅本次上电记住，无法导出");
+    wifi::update(ui, Notice::Exportable(true));
+    assert!(wifi.get_can_export());
 }
 
 fn bluetooth_flow(view: &Ui<Demo>) {

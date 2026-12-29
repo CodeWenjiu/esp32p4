@@ -144,6 +144,7 @@ enum LinkError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Resolve,
+    ReplayDns(&'static [u8]),
     Bulk,
     TcpListen,
     TcpListenReply,
@@ -260,6 +261,11 @@ impl<'a, 'b> Mock<'a, 'b> {
                     peer.udp().send_slice(&response, meta.endpoint).unwrap();
                     *phase = Phase::Done;
                 }
+                Phase::ReplayDns(reply) => {
+                    let response = [&query[..2], reply].concat();
+                    peer.udp().send_slice(&response, meta.endpoint).unwrap();
+                    *phase = Phase::Done;
+                }
                 Phase::DnsHttp => {
                     let response = build_a_response_many(query, HTTP_NAME_WIRE, http_dns);
                     peer.udp().send_slice(&response, meta.endpoint).unwrap();
@@ -311,7 +317,13 @@ impl<'a, 'b> Mock<'a, 'b> {
                             let wrong =
                                 build_ntp_reply(nonce ^ 1, 2, [0; 4], nonce.wrapping_add(2));
                             peer.udp().send_slice(&wrong, meta.endpoint).unwrap();
-                            let valid = build_ntp_reply(nonce, 2, [0; 4], nonce.wrapping_add(1));
+                            // 2020-01-01 00:00:00.500 UTC, distinct from the request nonce.
+                            let valid = build_ntp_reply(
+                                nonce,
+                                2,
+                                [0; 4],
+                                (3_786_825_600u64 << 32) | (1 << 31),
+                            );
                             peer.udp().send_slice(&valid, meta.endpoint).unwrap();
                             flush_peer(peer, to_a, *drop_icmp, now);
                             *phase = Phase::Done;
@@ -647,6 +659,22 @@ fn dns_a_query_reaches_configured_server_and_resolves() {
             device.to_a.is_empty() && device.to_b.is_empty(),
             "frames left undelivered"
         );
+    });
+}
+
+#[test]
+fn resolve_accepts_the_routers_iclass_a_reply() {
+    // Captured UDP payload without the transaction ID, supplied by the live query.
+    let reply = b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\
+        \x06iclass\x04ucas\x03edu\x02cn\x00\x00\x01\x00\x01\
+        \xc0\x0c\x00\x01\x00\x01\x00\x00\x0a\x68\x00\x04\x7c\x10\x4b\x6a";
+    with_peer(B_IP, 0, 10, 64, false, Phase::ReplayDns(reply), |device| {
+        let resolved = run_app(device, config_via(A_IP, B_IP), async |net| {
+            net.resolve("iclass.ucas.edu.cn").await
+        })
+        .unwrap();
+        assert_eq!(resolved, Ok(Ipv4Addr::new(124, 16, 75, 106)));
+        assert_eq!(device.phase, Phase::Done);
     });
 }
 
@@ -1063,6 +1091,26 @@ fn assert_retry_queries(queries: &[(i64, u64)]) {
 fn assert_single_query(queries: &[(i64, u64)]) {
     assert_eq!(queries.len(), 1, "{queries:?}");
     assert_eq!(queries[0].1, NONCE);
+}
+
+#[test]
+fn ntp_query_returns_server_time_and_never_retries_implicitly() {
+    for (script, expected) in [
+        (NtpScript::WrongNonceThenValid, Ok(1_577_836_800_500)),
+        (NtpScript::DropAll, Err(NtpError::NoReply)),
+        (NtpScript::KissOfDeath, Err(NtpError::KissOfDeath(*b"RATE"))),
+    ] {
+        with_peer(B_IP, 0, 10, 1_000, false, Phase::DnsNtp, |device| {
+            device.ntp_script = script;
+            run_app(device, config(A_IP, Some(B_IP)), async |net| {
+                let ip = net.resolve(NTP_HOST).await.unwrap();
+                assert_eq!(network::ntp::query(net, ip, NONCE).await, expected);
+                assert!(net.udp_bind(0).is_ok());
+            })
+            .unwrap();
+            assert_single_query(&device.ntp_queries);
+        });
+    }
 }
 
 #[test]

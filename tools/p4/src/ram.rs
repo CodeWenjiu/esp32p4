@@ -58,11 +58,11 @@ pub(super) fn download(
 
 pub(super) fn run(
     ram: &[u8],
-    port: &str,
+    port: Option<&str>,
     binding: Option<&devices::Binding>,
     irqs: std::num::NonZeroU32,
 ) -> Result<()> {
-    devices::with_usb_rom(port, |rom, reader| {
+    devices::with_usb_rom(port, binding, |rom, reader| {
         download(ram, rom, binding)?;
         heartbeat::check(reader, heartbeat::RAM, irqs)
     })?;

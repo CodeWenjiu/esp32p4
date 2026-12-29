@@ -7,6 +7,8 @@
 extern crate alloc;
 
 pub mod bluetooth;
+mod course_font;
+pub mod courses;
 mod events;
 mod home;
 mod input;
@@ -49,6 +51,7 @@ impl Page {
         if ui.get_pulse_open()
             || ui.global::<Wifi>().get_opened()
             || ui.global::<Bluetooth>().get_opened()
+            || ui.global::<Courses>().get_opened()
         {
             Self::Application
         } else if ui.get_apps_open() {

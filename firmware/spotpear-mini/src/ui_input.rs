@@ -1,5 +1,5 @@
 //! The panel adapter and touch controller share one I2C master on the EXT.
-use super::{EVENTS, log, radio::Ext, ui_radio};
+use super::{EVENTS, log, ui_radio};
 use core::sync::atomic::{AtomicU8, Ordering};
 use demo_ui::{Contact, Event};
 use embassy_time::{Duration, Timer};
@@ -113,7 +113,7 @@ pub async fn indicator(
     mut tx: rmt::Tx,
     mut gpio: Gpio,
     port: &'static Usb,
-    mut ext: Option<Ext>,
+    mut ext: Option<ui_radio::Radio>,
     spawner: embassy_executor::Spawner,
 ) {
     let mut glow = Glow::default();
@@ -123,12 +123,11 @@ pub async fn indicator(
     loop {
         BUTTON_TIME
             .measure(async {
-                if ext.is_some()
-                    && ui_radio::requested()
-                    && let Some(mut ext) = ext.take()
+                if ext.as_ref().is_some_and(ui_radio::Radio::requested)
+                    && let Some(mut radio) = ext.take()
                 {
-                    ext.host.attach(&mut gpio, [18, 19, 14, 15, 16, 17]);
-                    spawner.spawn(ui_radio::run(ext, port).expect("one EXT radio"));
+                    radio.ext.host.attach(&mut gpio, [18, 19, 14, 15, 16, 17]);
+                    spawner.spawn(ui_radio::run(radio, port).expect("one EXT radio"));
                 }
                 let low = gpio.is_low(BOOT_BUTTON);
                 // Two matching samples, 25 ms apart, debounce both edges.

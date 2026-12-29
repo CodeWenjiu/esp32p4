@@ -203,50 +203,6 @@ fn ntp_without_driver_acceptance_reports_send_timeout_and_releases_socket() {
     assert!(net.udp_bind(0).is_ok());
 }
 
-fn ntp_packet() -> [u8; 48] {
-    let mut bytes = [0; 48];
-    bytes[0] = 0x24; // Version 4, mode 4 (server).
-    bytes[1] = 1; // Stratum 1.
-    bytes[24..32].copy_from_slice(&NONCE.to_be_bytes());
-    bytes[40..48].fill(0x5a); // Nonzero transmit timestamp.
-    bytes
-}
-
-#[test]
-fn ntp_reply_accepts_valid_reply() {
-    let bytes = ntp_packet();
-    assert_eq!(ntp_reply(&bytes, NONCE), Ok(()));
-    let mut extended = [0; 68];
-    extended[..48].copy_from_slice(&bytes);
-    assert_eq!(ntp_reply(&extended, NONCE), Ok(()));
-}
-
-#[test]
-fn ntp_reply_rejects_bad_packets() {
-    let bytes = ntp_packet();
-    use NtpError::*;
-    assert_eq!(ntp_reply(&bytes[..47], NONCE), Err(InvalidHeader));
-    assert_eq!(ntp_reply(&[], NONCE), Err(InvalidHeader));
-
-    let reject = |mutate: fn(&mut [u8; 48]), reason| {
-        let mut bytes = ntp_packet();
-        mutate(&mut bytes);
-        assert_eq!(ntp_reply(&bytes, NONCE), Err(reason));
-    };
-    reject(|b| b[0] = 0xe4, Unsynchronized);
-    reject(|b| b[0] = 0x23, InvalidHeader);
-    reject(|b| b[1] = 16, InvalidStratum(16));
-    reject(|b| b[24] ^= 1, OriginMismatch);
-    reject(|b| b[40..48].fill(0), ZeroTransmit);
-
-    let mut refusal = bytes;
-    refusal[0] = 0xe4;
-    refusal[1] = 0;
-    refusal[12..16].copy_from_slice(b"RATE");
-    assert_eq!(ntp_reply(&refusal, NONCE), Err(KissOfDeath(*b"RATE")));
-    assert_eq!(ntp_reply(&refusal, NONCE ^ 1), Err(OriginMismatch));
-}
-
 #[test]
 fn http_status_parses_status_codes() {
     assert_eq!(http_status(b"HTTP/1.1 200 OK"), Some(200));

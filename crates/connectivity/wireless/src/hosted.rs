@@ -2,6 +2,7 @@
 //! common/esp_hosted_header.h and common/transport/esp_hosted_transport_init.h.
 pub mod coexist;
 pub mod rpc;
+pub mod rx;
 pub mod scan;
 pub const STA: u8 = 1;
 pub const SERIAL: u8 = 3;
@@ -28,26 +29,30 @@ fn checksum(data: &[u8]) -> u16 {
         .fold(0u16, |s, &b| s.wrapping_add(b as u16))
 }
 
+fn wire_len(header: &[u8]) -> Result<usize, Error> {
+    let h = header.get(..HEADER).ok_or(Error::Length)?;
+    let n = u16::from_le_bytes([h[2], h[3]]) as usize;
+    if h[4..6] != [HEADER as u8, 0] || n == 0 || n > MAX - HEADER {
+        return Err(Error::Length);
+    }
+    Ok(HEADER + n)
+}
+
 pub struct Frame<'a> {
     pub interface: u8,
     pub payload: &'a [u8],
 }
 impl<'a> Frame<'a> {
     pub fn parse(data: &'a [u8], checked: bool) -> Result<Self, Error> {
-        let h = data.get(..HEADER).ok_or(Error::Length)?;
-        let n = u16::from_le_bytes([h[2], h[3]]) as usize;
-        if h[4..6] != [HEADER as u8, 0] || n == 0 || n > MAX - HEADER {
-            return Err(Error::Length);
-        }
-        let frame = data.get(..HEADER + n).ok_or(Error::Length)?;
-        if checked && u16::from_le_bytes([h[6], h[7]]) != checksum(frame) {
+        let frame = data.get(..wire_len(data)?).ok_or(Error::Length)?;
+        if checked && u16::from_le_bytes([frame[6], frame[7]]) != checksum(frame) {
             return Err(Error::Checksum);
         }
-        if h[1] & 1 != 0 {
+        if frame[1] & 1 != 0 {
             return Err(Error::Fragment);
         }
         Ok(Self {
-            interface: h[0],
+            interface: frame[0],
             payload: &frame[HEADER..],
         })
     }
@@ -86,6 +91,8 @@ pub struct Init {
     pub caps: u8,
     pub extended: u32,
     pub version: u32,
+    /// In stream mode one SDIO transfer may contain multiple Hosted frames.
+    pub streaming: bool,
 }
 impl Init {
     pub fn parse(frame: Frame<'_>) -> Result<Self, Error> {
@@ -97,6 +104,7 @@ impl Init {
         }
         let mut tlv = mut_tail;
         let (mut chip, mut caps, mut extended, mut version) = (None, None, 0, 0);
+        let mut streaming = None;
         while !tlv.is_empty() {
             let [tag, n, rest @ ..] = tlv else {
                 return Err(Error::Length);
@@ -107,7 +115,8 @@ impl Init {
                 (0x12, [c]) if chip.is_none() => chip = Some(*c),
                 (0x16, [a, b, c, d]) => extended = u32::from_le_bytes([*a, *b, *c, *d]),
                 (0x17, [a, b, c, d]) => version = u32::from_le_bytes([*a, *b, *c, *d]),
-                (0x11 | 0x12 | 0x16 | 0x17, _) => return Err(Error::Init),
+                (0x18, [mode]) if streaming.is_none() && *mode <= 1 => streaming = Some(*mode == 1),
+                (0x11 | 0x12 | 0x16..=0x18, _) => return Err(Error::Init),
                 _ => (),
             }
             tlv = next;
@@ -119,6 +128,7 @@ impl Init {
             caps: caps.ok_or(Error::Init)?,
             extended,
             version,
+            streaming: streaming.unwrap_or(false),
         })
     }
     pub fn checked(self) -> bool {

@@ -10,6 +10,10 @@ esp_rom_spi_cmd_config = 0x4fc00108;
 esp_rom_spi_set_op_mode = 0x4fc00110;
 Cache_Invalidate_Addr = 0x4fc003e4;
 Cache_WriteBack_Addr = 0x4fc003f4;
+ets_hmac_enable = 0x4fc00638;
+ets_hmac_disable = 0x4fc0063c;
+ets_hmac_calculate_message = 0x4fc00640;
+ets_efuse_get_key_purpose = 0x4fc006b4;
 
 MEMORY {
     ROM  (rx) : ORIGIN = 0x40000020, LENGTH = 14M - 32
@@ -42,6 +46,10 @@ SECTIONS {
     } > SRAM :dram
     .flash.appdesc : {
         KEEP(*(.flash.appdesc))
+    } > ROM :drom
+    .mini.setup : {
+        __mini_setup = .;
+        KEEP(*(.mini.setup))
     } > ROM :drom
     .rodata : {
         *(.rodata .rodata.* .srodata .srodata.*)

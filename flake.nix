@@ -86,6 +86,38 @@
         PY
       '';
 
+      # BearSSL is built for the host and the bare RISC-V target from the
+      # same locked source. Only its portable, caller-buffered engine is linked.
+      bearSrc = pkgs.fetchurl {
+        name = "bearssl-7bea48e.tar.gz";
+        url = "https://www.bearssl.org/gitweb/?p=BearSSL;a=snapshot;h=7bea48e5e850ab4cafbe68d3765cdaba13a86d6f;sf=tgz";
+        hash = "sha256-7Tl4MrFhNYJzfZwc4Bwa90rWqenFKjQeJEM5h82g83I=";
+      };
+      tls = pkgs.runCommandCC "p4-bearssl-7bea48e" {} ''
+        tar xf ${bearSrc} --strip-components=1
+        mkdir -p "$out"/{inc,host,rv32} rv
+        cp inc/*.h "$out/inc/"
+        make -j"$NIX_BUILD_CORES" build/brssl build/libbearssl.a
+        cp build/libbearssl.a "$out/host/"
+        build/brssl ta ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt > "$out/inc/roots.h"
+        cat > "$out/rv32/string.h" <<'HEADER'
+        #include <stddef.h>
+        void *memcpy(void *, const void *, size_t);
+        void *memmove(void *, const void *, size_t);
+        void *memset(void *, int, size_t);
+        int memcmp(const void *, const void *, size_t);
+        size_t strlen(const char *);
+        HEADER
+        export CC=${pkgs.llvmPackages.clang-unwrapped}/bin/clang
+        export TLS_OUT="$out"
+        find src -name '*.c' -print0 | xargs -0 -P "$NIX_BUILD_CORES" -n 1 sh -ec '
+          "$CC" --target=riscv32-unknown-none-elf -march=rv32imafc -mabi=ilp32f \
+            -Os -ffreestanding -fno-strict-aliasing -ffunction-sections -fdata-sections \
+            -Iinc -Isrc -I"$TLS_OUT/rv32" -c "$1" -o "rv/$(basename "$1").o"
+        ' sh
+        ${pkgs.llvmPackages.llvm}/bin/llvm-ar crs "$out/rv32/libbearssl.a" rv/*.o
+      '';
+
       # Only fetch the D80N U02C set, not the entire linux-firmware tree.
       aicFirmware = let
         rev = "9aaaf33adb15bf379f002eaf748fefc5cb67ef61";
@@ -105,7 +137,10 @@
       packages.${system}.aic8800-firmware = aicFirmware;
       devShells.${system} = {
         default = pkgs.mkShell {
-          packages = [ rust pkgs.just ];
+          packages = [ rust pkgs.just pkgs.openssl pkgs.python3 ];
+          P4_BEARSSL = tls;
+          P4_CLANG = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
+          P4_LLVM_AR = "${pkgs.llvmPackages.llvm}/bin/llvm-ar";
           AIC8800_FIRMWARE_DIR = aicFirmware;
           SLINT_DEFAULT_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
           SLINT_FONT_PATH = "${cjkFont}/share/fonts/opentype/ESPP4HanSansSC-Regular.otf";

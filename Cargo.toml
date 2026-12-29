@@ -26,6 +26,7 @@ touch = { path = "crates/drivers/touch" }
 bluetooth = { path = "crates/connectivity/bluetooth" }
 coprocessor = { path = "crates/connectivity/coprocessor" }
 network = { path = "crates/connectivity/network" }
+p4-tls = { path = "crates/connectivity/p4-tls" }
 p4-wifi = { path = "crates/connectivity/p4-wifi" }
 wireless = { path = "crates/connectivity/wireless" }
 
@@ -33,6 +34,7 @@ demo-ui = { path = "crates/ui/demo-ui" }
 slint-backend = { path = "crates/ui/slint-backend" }
 slint-window = { path = "crates/ui/slint-window" }
 
+course-schedule = { path = "crates/support/course-schedule" }
 firmware-common = { path = "crates/support/firmware-common" }
 ram-hot = { path = "crates/support/ram-hot" }
 settings = { path = "crates/support/settings" }

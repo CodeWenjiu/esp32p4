@@ -97,6 +97,8 @@ pub(super) fn dispatch<M: RawMutex>(
             } else if ui.global::<crate::Bluetooth>().get_opened() {
                 ui.global::<crate::Bluetooth>()
                     .invoke_action(crate::BluetoothAction::Back, 0);
+            } else if ui.global::<crate::Courses>().get_opened() {
+                ui.global::<crate::Courses>().invoke_back();
             } else if ui.get_pulse_open() {
                 ui.set_playing(!ui.get_playing());
             } else if ui.get_apps_open() {

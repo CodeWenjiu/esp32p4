@@ -26,6 +26,8 @@ mod dsi_plan;
 #[cfg(target_os = "none")]
 mod gpio;
 #[cfg(target_os = "none")]
+mod hmac;
+#[cfg(target_os = "none")]
 pub mod i2c;
 #[cfg(target_os = "none")]
 mod interrupt;
@@ -56,6 +58,7 @@ mod worker;
 pub use {
     clock::measure_mhz,
     gpio::Gpio,
+    hmac::Hmac,
     interrupt::{LINE as TIMER_LINE, current_hart, ipi_interrupts, timer_interrupts},
     psram::Memory,
     sensor::Sensor,

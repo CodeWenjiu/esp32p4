@@ -1,8 +1,9 @@
-import { Night } from "theme.slint";
+import { Night, Button } from "theme.slint";
 
 export struct WifiRow { name: string, detail: string, signal: int, secure: bool, supported: bool }
-export enum WifiAction { open, back, scan, choose, key, erase, join, disconnect, forget }
-export enum WifiPhase { idle, scanning, empty, ready, joining, dhcp, online, leaving, offline, rejected, lost, timeout, failed, diagnostic }
+export enum WifiAction { open, back, scan, choose, key, erase, join, disconnect, forget, export-config }
+export enum WifiExport { idle, sending, sent, failed }
+export enum WifiPhase { idle, scanning, empty, ready, joining, dhcp, online, leaving, offline, unconfirmed, rejected, lost, timeout, failed, diagnostic }
 export global Wifi {
     in-out property <bool> enabled;
     in-out property <bool> opened;
@@ -18,6 +19,7 @@ export global Wifi {
         : phase == WifiPhase.online ? "已连接"
         : phase == WifiPhase.leaving ? "正在断开"
         : phase == WifiPhase.offline ? "已断开"
+        : phase == WifiPhase.unconfirmed ? "未确认断开，请重试"
         : phase == WifiPhase.rejected ? "连接失败，检查密码或信号"
         : phase == WifiPhase.lost ? "连接已中断"
         : phase == WifiPhase.timeout ? "获取地址超时"
@@ -37,6 +39,22 @@ export global Wifi {
     in-out property <string> mask;
     in-out property <bool> remembered;
     in-out property <int> saved-index: -1;
+    in-out property <bool> mini;
+    in-out property <bool> local-setup;
+    in-out property <bool> secure;
+    in-out property <bool> exportable;
+    in-out property <WifiExport> export-state;
+    out property <bool> can-export: mini && !local-setup && secure && exportable && phase == WifiPhase.online;
+    out property <string> profile-hint: local-setup ? "本机配置，更新时可保留网络"
+        : phase == WifiPhase.online && secure && remembered && !can-export
+            ? "仅本次上电记住，无法导出"
+            : "更改开机网络需更新固件镜像";
+    in-out property <int> day-second: -1;
+    pure function padded(value: int) -> string {
+        return value < 10 ? "0" + value : "" + value;
+    }
+    out property <string> local-time: day-second < 0 ? ""
+        : padded(floor(day-second / 3600)) + ":" + padded(mod(floor(day-second / 60), 60)) + ":" + padded(mod(day-second, 60));
     callback action(WifiAction, int, string);
 }
 
@@ -105,19 +123,6 @@ component Networks inherits Rectangle {
     }
 }
 
-export component Button inherits Rectangle {
-    in property <string> label;
-    in property <color> ink: Night.text;
-    in property <color> fill: Night.control;
-    in property <bool> enabled: true;
-    callback activate();
-    border-radius: 12px;
-    background: hit.pressed ? Night.rail : root.enabled ? root.fill : Night.panel;
-    Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center;
-        text: root.label; font-size: 19px; color: root.enabled ? root.ink : Night.secondary; }
-    hit := TouchArea { enabled: root.enabled; clicked => { root.activate(); } }
-}
-
 component Keyboard inherits Rectangle {
     private property <bool> caps;
     private property <bool> symbols;
@@ -163,16 +168,18 @@ export component WifiPanel inherits Rectangle {
         activate => { Wifi.action(WifiAction.back, 0, ""); } }
     if Wifi.selected < 0 && Wifi.remembered : Button {
         x: 184px; y: 16px; width: 132px; height: 46px;
-        label: "忘记网络"; ink: Night.rose; enabled: !Wifi.busy && Wifi.phase != WifiPhase.dhcp;
+        label: Wifi.mini ? "本次忘记" : "忘记网络"; ink: Night.rose; enabled: !Wifi.busy && Wifi.phase != WifiPhase.dhcp;
         activate => { Wifi.action(WifiAction.forget, 0, ""); } }
     if Wifi.selected < 0 : Rectangle {
         x: 18px; y: 86px; width: 444px; height: root.list-height;
         Rectangle { x: 0px; y: 0px; width: parent.width; height: 110px; border-radius: 20px;
             background: Wifi.linked ? Night.mint-panel : Night.blue-panel;
-            Text { x: 18px; y: 15px; width: 270px; text: Wifi.status; overflow: elide;
+            Text { x: 18px; y: Wifi.mini ? 8px : 15px; width: 270px; text: Wifi.status; overflow: elide;
                 font-size: 21px; color: Wifi.linked ? Night.mint : Night.text; }
-            Text { x: 18px; y: 61px; width: 268px; overflow: elide; color: Night.secondary;
+            Text { x: 18px; y: Wifi.mini ? 44px : 61px; width: 268px; overflow: elide; color: Night.secondary;
                 text: Wifi.network == "" ? "2.4 GHz  /  信道 1–11" : Wifi.network; }
+            if Wifi.mini : Text { x: 18px; y: 76px; font-size: 15px; color: Night.secondary;
+                text: Wifi.profile-hint; }
             if !Wifi.failed : Button { x: 300px; y: 24px; width: 126px; height: 62px;
                 label: Wifi.linked ? "断开连接" : Wifi.busy ? "请稍候" : "重新搜索";
                 enabled: !Wifi.busy; ink: Wifi.linked ? Night.rose : Night.blue;
@@ -183,6 +190,28 @@ export component WifiPanel inherits Rectangle {
             Text { x: 20px; y: 30px; text: "IPv4"; color: Night.secondary; font-size: 20px; }
             Text { x: 100px; y: 30px; width: 320px; horizontal-alignment: right; font-size: 22px;
                 text: Wifi.address == "" ? "等待 DHCP" : Wifi.address; color: Night.mint; }
+        }
+        if Wifi.can-export : Rectangle {
+            x: 0px; y: 234px; width: parent.width; height: 110px; border-radius: 18px; background: Night.panel;
+            Text { x: 20px; y: 16px; font-size: 20px;
+                text: Wifi.export-state == WifiExport.sent ? "USB 已发送"
+                    : Wifi.export-state == WifiExport.failed ? "发送失败，请重试"
+                    : Wifi.export-state == WifiExport.sending ? "正在发送…" : "通过 USB 导出";
+                color: Wifi.export-state == WifiExport.sent ? Night.mint
+                    : Wifi.export-state == WifiExport.failed ? Night.rose : Night.text; }
+            Text { x: 20px; y: 62px; font-size: 16px; color: Night.amber;
+                text: "含密钥，仅连接可信电脑"; }
+            Button { x: 300px; y: 24px; width: 126px; height: 62px; label: "导出配置"; ink: Night.blue;
+                enabled: Wifi.export-state != WifiExport.sending;
+                activate => { Wifi.action(WifiAction.export-config, 0, ""); } }
+        }
+        // Keep the USB button in the same place when NTP first succeeds.
+        if Wifi.phase == WifiPhase.online && Wifi.local-time != "" : Rectangle {
+            x: 0px; y: Wifi.can-export ? 360px : 234px;
+            width: parent.width; height: 92px; border-radius: 18px; background: Night.panel;
+            Text { x: 20px; y: 30px; text: "本地时间"; color: Night.secondary; font-size: 20px; }
+            Text { x: 130px; y: 30px; width: 290px; horizontal-alignment: right; font-size: 22px;
+                text: Wifi.local-time; color: Night.mint; }
         }
         if Wifi.phase == WifiPhase.ready : Networks {
             x: 0px; y: 125px; width: parent.width; height: root.list-height - 125px;

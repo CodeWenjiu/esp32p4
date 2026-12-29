@@ -8,6 +8,7 @@ use smoltcp::{
 };
 
 mod download;
+pub use crate::ntp::NtpError;
 pub use download::{Download, DownloadError, download};
 
 #[cfg(test)]
@@ -66,21 +67,6 @@ impl HttpError {
                 | Self::UnexpectedEof
         )
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NtpError {
-    Bind(IoError),
-    Send(IoError),
-    Receive(IoError),
-    NoReply,
-    UnexpectedSource,
-    InvalidHeader,
-    OriginMismatch,
-    KissOfDeath([u8; 4]),
-    Unsynchronized,
-    InvalidStratum(u8),
-    ZeroTransmit,
 }
 
 pub struct SelfCheck<'a> {
@@ -310,7 +296,7 @@ impl<'a> SelfCheck<'a> {
         let generation = net.generation();
         let mut nonce = self.nonce.max(1);
         for ip in [first, alternate.unwrap_or(first)] {
-            let result = ntp_attempt(net, ip, nonce).await;
+            let result = crate::ntp::query(net, ip, nonce).await.map(|_| ());
             if net.generation() != generation {
                 return Err(Event::LeaseChanged);
             }
@@ -329,40 +315,6 @@ impl<'a> SelfCheck<'a> {
 
 fn next_nonce(nonce: u64) -> u64 {
     nonce.wrapping_add(1).max(1)
-}
-
-async fn ntp_attempt(net: &Network<'_>, ip: Ipv4Addr, nonce: u64) -> Result<(), NtpError> {
-    let mut socket = net.udp_bind(0).map_err(NtpError::Bind)?;
-    let mut packet = [0; 48];
-    packet[0] = 0x23;
-    packet[40..].copy_from_slice(&nonce.to_be_bytes());
-    net.timeout(2000, socket.send_to(&packet, (ip, 123)))
-        .await
-        .map_err(NtpError::Send)?;
-
-    // Start the reply deadline only after driver acceptance. A stray or stale
-    // datagram must not consume the opportunity to receive the real answer.
-    let mut last = NtpError::NoReply;
-    let reply = socket.receive(|bytes, from| {
-        if from != (ip, 123) {
-            if last == NtpError::NoReply {
-                last = NtpError::UnexpectedSource;
-            }
-            return Poll::Pending;
-        }
-        match ntp_reply(bytes, nonce) {
-            Err(error @ (NtpError::InvalidHeader | NtpError::OriginMismatch)) => {
-                last = error;
-                Poll::Pending
-            }
-            result => Poll::Ready(Ok(result)),
-        }
-    });
-    match net.timeout(5000, reply).await {
-        Ok(result) => result,
-        Err(IoError::Timeout) => Err(last),
-        Err(error) => Err(NtpError::Receive(error)),
-    }
 }
 
 fn stage<T>(result: Result<T, IoError>) -> Result<Option<T>, Event> {
@@ -432,29 +384,4 @@ fn http_status(line: &[u8]) -> Option<u16> {
         return None;
     }
     core::str::from_utf8(digits).ok()?.parse().ok()
-}
-
-fn ntp_reply(bytes: &[u8], nonce: u64) -> Result<(), NtpError> {
-    if bytes.len() < 48 || !matches!(bytes[0] & 0x3f, 0x1c | 0x24) {
-        return Err(NtpError::InvalidHeader);
-    }
-    if bytes[24..32] != nonce.to_be_bytes() {
-        return Err(NtpError::OriginMismatch);
-    }
-    // Only honor a server refusal after matching this request's origin.
-    if bytes[1] == 0 {
-        return Err(NtpError::KissOfDeath([
-            bytes[12], bytes[13], bytes[14], bytes[15],
-        ]));
-    }
-    if bytes[0] >> 6 == 3 {
-        return Err(NtpError::Unsynchronized);
-    }
-    if bytes[1] > 15 {
-        return Err(NtpError::InvalidStratum(bytes[1]));
-    }
-    if bytes[40..48] == [0; 8] {
-        return Err(NtpError::ZeroTransmit);
-    }
-    Ok(())
 }

@@ -1,6 +1,6 @@
 set positional-arguments
 
-host_libs := '--locked --target host-tuple -p bluetooth -p board -p board-core -p coprocessor -p demo-ui -p display -p firmware-common -p firmware-coprocessor -p firmware-spotpear-mini -p led -p network -p p4-graphics -p p4-runtime -p p4-system -p p4-v1 -p panel-profiles -p power-management -p ram-hot -p settings -p slint-backend -p slint-window -p touch -p wireless'
+host_libs := '--locked --target host-tuple -p bluetooth -p board -p board-core -p coprocessor -p course-schedule -p demo-ui -p display -p firmware-common -p firmware-coprocessor -p firmware-spotpear-mini -p led -p network -p p4-graphics -p p4-runtime -p p4-system -p p4-tls -p p4-v1 -p panel-profiles -p power-management -p ram-hot -p settings -p slint-backend -p slint-window -p touch -p wireless'
 firmware := '--locked --workspace --exclude p4 --exclude pcb-bridge'
 host_tools := '--locked --target host-tuple -p p4 -p pcb-bridge'
 

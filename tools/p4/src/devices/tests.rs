@@ -70,6 +70,33 @@ fn read_binding(file: &Path) -> Option<Binding> {
         .map(|text| toml::from_str(&text).unwrap())
 }
 
+#[cfg(unix)]
+#[test]
+fn mini_profile_publishes_once_for_the_same_binding_only() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = TempDir::new();
+    let file = binding_path(&dir.0, "spotpear-mini").unwrap();
+    let path = file.with_file_name("mini-wifi.profile");
+    let record = settings::WifiProfile::wrap(&[0; 32], &[42; 32]).unwrap();
+    let bound = binding(Some(MAC), None);
+    fs::create_dir(file.parent().unwrap()).unwrap();
+    assert!(mini_profile::save(&file, &bound, &record).is_err());
+    fs::write(&file, toml::to_string(&bound).unwrap()).unwrap();
+    assert!(mini_profile::save(&file, &binding(None, None), &record).is_err());
+    assert!(!path.exists());
+
+    let external = dir.0.join("outside");
+    symlink(&external, &path).unwrap();
+    assert!(mini_profile::save(&file, &bound, &record).is_err());
+    assert!(!external.exists());
+    fs::remove_file(&path).unwrap();
+    mini_profile::save(&file, &bound, &record).unwrap();
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let other = settings::WifiProfile::wrap(&[0; 32], &[43; 32]).unwrap();
+    assert!(mini_profile::save(&file, &bound, &other).is_err());
+    assert_eq!(fs::read(&path).unwrap(), record.record());
+}
+
 #[test]
 fn binding_matches_ids_serial_path_and_renumbering() {
     let serial = binding(Some("SER-1"), Some("pci-0:1"));
@@ -127,6 +154,84 @@ fn missing_ambiguous_and_unclued_bindings_do_not_fall_back() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("ambiguous"), "{error}");
+}
+
+#[test]
+fn mini_finds_the_bound_native_usb_after_renumbering() {
+    let old = usb_port("/dev/ttyACM0", JTAG_VID, JTAG_PID, Some(MAC), Some("old"));
+    let bound = Binding::new(MAC.into(), Some(&old));
+    let mut ports = [
+        usb_port(
+            "/dev/ttyACM0",
+            JTAG_VID,
+            JTAG_PID,
+            Some("02:aa:bb:cc:dd:02"),
+            Some("old"),
+        ),
+        port("/dev/ttyUSB0", Some(MAC), None),
+        usb_port(
+            "/dev/ttyACM7",
+            JTAG_VID,
+            JTAG_PID,
+            Some("02:AA:BB:CC:DD:01"),
+            Some("new"),
+        ),
+    ];
+    assert_eq!(
+        native_usb(&ports, None, Some(&bound)).unwrap().name,
+        "/dev/ttyACM7"
+    );
+    assert!(native_usb(&ports[..2], None, Some(&bound)).is_err());
+    assert!(
+        native_usb(&ports[2..], None, None)
+            .unwrap_err()
+            .to_string()
+            .contains("--port")
+    );
+    ports[0] = old;
+    assert!(
+        native_usb(&ports, None, Some(&bound))
+            .unwrap_err()
+            .to_string()
+            .contains("ambiguous")
+    );
+}
+
+#[test]
+fn mini_checks_the_serial_even_when_the_adapter_matches_by_location() {
+    let mut mini = usb_port("/dev/ttyACM3", JTAG_VID, JTAG_PID, None, Some("socket"));
+    let bound = Binding::new(MAC.into(), Some(&mini));
+    for serial in [None, Some(""), Some("02:aa:bb:cc:dd:02")] {
+        mini.usb.serial_number = serial.map(Into::into);
+        assert!(native_usb(std::slice::from_ref(&mini), None, Some(&bound)).is_err());
+    }
+    mini.usb.serial_number = Some(MAC.into());
+    assert!(native_usb(&[mini], None, Some(&bound)).is_ok());
+}
+
+#[test]
+fn mini_explicit_port_resolves_ambiguity_but_still_checks_usb_and_mac() {
+    let dir = TempDir::new();
+    let path = dir.0.join("ttyACM1");
+    fs::write(&path, []).unwrap();
+    let name = path.to_str().unwrap();
+    let canonical = path.canonicalize().unwrap();
+    let mini = usb_port(
+        canonical.to_str().unwrap(),
+        JTAG_VID,
+        JTAG_PID,
+        Some(MAC),
+        None,
+    );
+    let bound = Binding::new(MAC.into(), Some(&mini));
+    let mut ports = [mini, usb_port("other", JTAG_VID, JTAG_PID, Some(MAC), None)];
+    assert!(native_usb(&ports, None, Some(&bound)).is_err());
+    assert!(native_usb(&ports, Some(name), Some(&bound)).is_ok());
+    assert!(native_usb(&ports, Some(name), None).is_ok());
+    ports[0].usb.serial_number = Some("02:aa:bb:cc:dd:02".into());
+    assert!(native_usb(&ports, Some(name), Some(&bound)).is_err());
+    ports[0] = port(canonical.to_str().unwrap(), Some(MAC), None);
+    assert!(native_usb(&ports, Some(name), Some(&bound)).is_err());
 }
 
 #[test]
@@ -382,4 +487,25 @@ fn store_relocates_only_clued_ports() {
         read_binding(&path_file).unwrap(),
         binding(None, Some("pci-0:3"))
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn mini_course_publishes_only_the_sealed_profile() {
+    use settings::course::{Credentials, Profile};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new();
+    let file = binding_path(&dir.0, "spotpear-mini").unwrap();
+    let bound = binding(Some(MAC), None);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, toml::to_string(&bound).unwrap()).unwrap();
+    let user = Credentials::new("student", "example password").unwrap();
+    let profile = Profile::wrap(&[9; 32], &user).unwrap();
+    let path = file.with_file_name(mini_profile::COURSE);
+    assert!(mini_profile::save_course(&file, &binding(None, None), &profile).is_err());
+    assert!(!path.exists());
+    mini_profile::save_course(&file, &bound, &profile).unwrap();
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(mini_profile::save_course(&file, &bound, &profile).is_err());
+    assert_eq!(fs::read(&path).unwrap(), profile.record());
 }

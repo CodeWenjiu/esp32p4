@@ -13,13 +13,24 @@ use crate::{
 };
 
 pub(crate) fn execute(request: Request, port: Option<String>, baud: u32) -> Result<()> {
+    if request.local_setup {
+        ensure!(
+            std::env::var_os("P4_MINI_WIFI_PROFILE").is_none()
+                && std::env::var_os("P4_MINI_COURSE_PROFILE").is_none(),
+            "unset P4_MINI_WIFI_PROFILE and P4_MINI_COURSE_PROFILE before --local-setup"
+        );
+    }
     let resolved = request.source.resolve()?;
     let elf = fs::read(&resolved.elf)
         .into_diagnostic()
         .wrap_err_with(|| format!("read firmware ELF {}", resolved.elf.display()))?;
     if let Some(early) = flash::mini_v1::image(&elf)? {
-        return early.execute(&request, port.as_deref(), &resolved);
+        return early.execute(&request, port.as_deref(), &resolved, &elf);
     }
+    ensure!(
+        !request.local_setup,
+        "--local-setup requires the Mini v1.3 UI image"
+    );
     ensure!(
         request.action != Action::Ram,
         "not a v1.3 Mini application; refusing to reset"

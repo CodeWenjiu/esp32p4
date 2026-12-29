@@ -410,6 +410,7 @@ fn compact_480x800(view: &Ui<Demo>) {
     assert_eq!(pads.row_data(1), Some(false));
     assert!(!input.is_drawing());
     home::tests::wifi_compact_480x800(view);
+    courses::tests::compact_480x800(view);
 }
 
 fn multi_track(view: &Ui<Demo>) {

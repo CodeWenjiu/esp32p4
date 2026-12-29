@@ -3,6 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod course;
+pub mod mini;
 mod wifi;
 pub use wifi::WifiProfile;
 

@@ -1,6 +1,6 @@
 //! UI-facing Wi-Fi commands and notifications. Only the firmware owns the
 //! radio and the exact scan entries; the UI selects an index, never a label.
-use crate::{Demo, Wifi, WifiAction, WifiPhase, WifiRow};
+use crate::{Demo, Wifi, WifiAction, WifiExport, WifiPhase, WifiRow};
 use core::{cell::RefCell, net::Ipv4Addr};
 use slint::{ComponentHandle, Model, SharedString, VecModel};
 use slint_window::{Offscreen, Overlay, Ui};
@@ -27,8 +27,9 @@ pub(crate) struct ListCache {
 impl ListCache {
     pub(crate) fn update(&mut self, view: &Ui<Demo>, strip: &mut dyn Overlay) {
         let wifi = view.component.global::<Wifi>();
-        let ready =
-            wifi.get_opened() && wifi.get_phase() == WifiPhase::Ready && wifi.get_selected() < 0;
+        let ready = wifi.get_opened()
+            && matches!(wifi.get_phase(), WifiPhase::Scanning | WifiPhase::Ready)
+            && wifi.get_selected() < 0;
         if !ready && self.tile.is_none() {
             return;
         }
@@ -102,6 +103,7 @@ pub enum Request<'a> {
     Reconnect { index: usize },
     Disconnect,
     Forget,
+    Export,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +129,7 @@ pub enum Notice {
     Dhcp,
     Online(Ipv4Addr),
     Disconnected,
+    DisconnectUnconfirmed,
     JoinFailed,
     Lost,
     DhcpTimeout,
@@ -136,14 +139,50 @@ pub enum Notice {
     Reconnecting(Network),
     Remembered(bool),
     SavedIndex(usize),
+    Exportable(bool),
+    Exported(bool),
+}
+
+/// Pause background reconnect while the user chooses a network or types a password.
+pub fn choosing(ui: &Demo) -> bool {
+    let wifi = ui.global::<Wifi>();
+    wifi.get_opened() && matches!(wifi.get_phase(), WifiPhase::Scanning | WifiPhase::Ready)
+}
+
+/// Update the local wall clock in seconds since midnight. Hide invalid samples.
+pub fn set_time(ui: &Demo, seconds: Option<u32>) {
+    let seconds = seconds.filter(|&s| s < 86_400).map_or(-1, |s| s as i32);
+    let wifi = ui.global::<Wifi>();
+    if wifi.get_day_second() != seconds {
+        wifi.set_day_second(seconds);
+    }
+}
+
+/// Mini's boot profile belongs to the firmware image. The radio task sends
+/// an explicitly requested export directly over USB, outside the UI.
+pub fn bind_mini(ui: &Demo, submit: impl Fn(Request<'_>) + 'static) {
+    bind_panel(ui, true, submit);
+}
+
+/// This installation takes its boot network from the host at flash time.
+pub fn set_local_setup(ui: &Demo) {
+    ui.global::<Wifi>().set_local_setup(true);
+}
+
+pub fn bind(ui: &Demo, submit: impl Fn(Request<'_>) + 'static) {
+    bind_panel(ui, false, submit);
 }
 
 /// Only a key label and the mask reach Slint. Keep the editable passphrase in
 /// a bounded buffer and wipe it on submission, cancellation and component drop.
-pub fn bind(ui: &Demo, submit: impl Fn(Request<'_>) + 'static) {
+fn bind_panel(ui: &Demo, mini: bool, submit: impl Fn(Request<'_>) + 'static) {
     let weak = ui.as_weak();
     let password = RefCell::new(Zeroizing::new([0u8; 63]));
     let wifi = ui.global::<Wifi>();
+    wifi.set_mini(mini);
+    wifi.set_local_setup(false);
+    wifi.set_exportable(false);
+    wifi.set_export_state(WifiExport::Idle);
     wifi.set_enabled(true);
     wifi.on_action(move |action, index, key| {
         let Some(ui) = weak.upgrade() else { return };
@@ -173,6 +212,8 @@ pub fn bind(ui: &Demo, submit: impl Fn(Request<'_>) + 'static) {
             {
                 wifi.set_remembered(false);
                 wifi.set_saved_index(-1);
+                wifi.set_exportable(false);
+                wifi.set_export_state(WifiExport::Idle);
                 submit(Request::Forget);
             }
             return;
@@ -184,6 +225,12 @@ pub fn bind(ui: &Demo, submit: impl Fn(Request<'_>) + 'static) {
             if action == WifiAction::Disconnect {
                 wifi.set_phase(WifiPhase::Leaving);
                 submit(Request::Disconnect);
+            } else if action == WifiAction::ExportConfig
+                && wifi.get_can_export()
+                && wifi.get_export_state() != WifiExport::Sending
+            {
+                wifi.set_export_state(WifiExport::Sending);
+                submit(Request::Export);
             }
             return;
         }
@@ -230,6 +277,7 @@ pub fn bind(ui: &Demo, submit: impl Fn(Request<'_>) + 'static) {
             }
             WifiAction::Join if ap.secure && len == 0 && remembered => {
                 wifi.set_phase(WifiPhase::Joining);
+                wifi.set_secure(true);
                 wifi.set_network(ap.name);
                 wifi.set_selected(-1);
                 wifi.set_pressed(-1);
@@ -240,6 +288,7 @@ pub fn bind(ui: &Demo, submit: impl Fn(Request<'_>) + 'static) {
             }
             WifiAction::Join if !ap.secure || len >= 8 => {
                 wifi.set_phase(WifiPhase::Joining);
+                wifi.set_secure(ap.secure);
                 wifi.set_network(ap.name);
                 wifi.set_selected(-1);
                 wifi.set_pressed(-1);
@@ -298,6 +347,23 @@ pub(super) fn update(ui: &Demo, notice: Notice) {
             wifi.set_remembered(remembered);
             return;
         }
+        Notice::Exportable(allowed) => {
+            wifi.set_exportable(allowed && wifi.get_phase() == WifiPhase::Online);
+            if !wifi.get_exportable() {
+                wifi.set_export_state(WifiExport::Idle);
+            }
+            return;
+        }
+        Notice::Exported(sent) => {
+            if wifi.get_can_export() && wifi.get_export_state() == WifiExport::Sending {
+                wifi.set_export_state(if sent {
+                    WifiExport::Sent
+                } else {
+                    WifiExport::Failed
+                });
+            }
+            return;
+        }
         Notice::AutoScanning => {
             wifi.set_scroll_y(0.0);
             wifi.set_pressed(-1);
@@ -309,6 +375,7 @@ pub(super) fn update(ui: &Demo, notice: Notice) {
             wifi.set_mask(SharedString::default());
         }
         Notice::Reconnecting(ap) => {
+            wifi.set_secure(ap.security == Security::Wpa2);
             wifi.set_selected(-1);
             wifi.set_pressed(-1);
             wifi.set_rows(Default::default());
@@ -322,12 +389,20 @@ pub(super) fn update(ui: &Demo, notice: Notice) {
     {
         return;
     }
+    if !matches!(notice, Notice::Online(_)) {
+        wifi.set_exportable(false);
+        wifi.set_export_state(WifiExport::Idle);
+    }
     wifi.set_address(match notice {
         Notice::Online(ip) => slint::format!("{ip}"),
         _ => SharedString::default(),
     });
     wifi.set_phase(match notice {
-        Notice::Found(_) | Notice::SavedIndex(_) | Notice::Remembered(_) => unreachable!(),
+        Notice::Found(_)
+        | Notice::SavedIndex(_)
+        | Notice::Remembered(_)
+        | Notice::Exportable(_)
+        | Notice::Exported(_) => unreachable!(),
         Notice::AutoScanning => WifiPhase::Scanning,
         Notice::Reconnecting(_) => WifiPhase::Joining,
         Notice::Complete if wifi.get_rows().row_count() == 0 => WifiPhase::Empty,
@@ -335,6 +410,7 @@ pub(super) fn update(ui: &Demo, notice: Notice) {
         Notice::Dhcp => WifiPhase::Dhcp,
         Notice::Online(_) => WifiPhase::Online,
         Notice::Disconnected => WifiPhase::Offline,
+        Notice::DisconnectUnconfirmed => WifiPhase::Unconfirmed,
         Notice::JoinFailed => WifiPhase::Rejected,
         Notice::Lost => WifiPhase::Lost,
         Notice::DhcpTimeout => WifiPhase::Timeout,

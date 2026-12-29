@@ -504,3 +504,98 @@ fn validates_synthetic_70_kib_ram_with_espflash_split_segments() {
         );
     }
 }
+
+#[cfg(unix)]
+mod local_install {
+    use super::*;
+    use settings::{course::Credentials, mini};
+
+    fn blank_ui() -> Vec<u8> {
+        let mut elf = build();
+        elf[APP_DESC + 48..APP_DESC + 64].copy_from_slice(b"spotpear-mini-ui");
+        let marker = STRINGS + 16;
+        elf[marker..marker + UI_MARKER.len()].copy_from_slice(UI_MARKER);
+        elf[marker + UI_MARKER.len()] = 0;
+        // Move the section name table, repurpose the BSS header for DROM.
+        elf.extend_from_within(STRINGS..STRINGS + NAMES.len());
+        elf.extend_from_slice(mini::SECTION);
+        elf.push(0);
+        word(&mut elf, SH + 6 * 40 + 16, LEN as u32);
+        word(
+            &mut elf,
+            SH + 6 * 40 + 20,
+            (NAMES.len() + mini::SECTION.len() + 1) as u32,
+        );
+        let offset = elf.len().next_multiple_of(4);
+        let slot = [
+            NAMES.len() as u32,
+            1,
+            2,
+            DESC + 256,
+            offset as u32,
+            mini::LEN as u32,
+            0,
+            0,
+            1,
+            0,
+        ];
+        elf[SH + 5 * 40..SH + 6 * 40].copy_from_slice(slot.map(u32::to_le_bytes).as_flattened());
+        elf.resize(offset + mini::LEN, 0);
+        elf
+    }
+
+    fn verify_install(elf: &[u8]) {
+        let mut output = image(elf).unwrap().unwrap();
+        assert!(output.ram.is_none());
+        local::check_slot(elf, output.app.data()).unwrap();
+        let mac = [0x02, 1, 2, 3, 4, 5];
+        let account = Credentials::new("test@example.invalid", "example-only").unwrap();
+        let data = mini::seal(mac, &[0x51; 32], b"341", &[0x52; 32], &account).unwrap();
+        local::fill(output.app.data_mut(), &data);
+        let app = output.app.data();
+        assert!(local::check_slot(elf, app).is_err());
+        let segments = packed_segments(app);
+        let (body, digest) = app.split_at(app.len() - 32);
+        assert_eq!(digest, Sha256::digest(body).as_slice());
+        let xor = segments
+            .iter()
+            .flat_map(|(_, _, bytes)| bytes.iter())
+            .fold(0xef, |x, b| x ^ b);
+        assert_eq!(body.last(), Some(&xor));
+        let (addr, offset, drom) = segments[0];
+        assert_eq!((addr, offset), (DESC, 32));
+        let record = drom[256..256 + mini::LEN].try_into().unwrap();
+        let boot = mini::Installation::open(mac, record).unwrap();
+        assert_eq!(boot.account().unwrap().input(), account.input());
+        assert_eq!(
+            *boot.wifi().open(&boot.wifi_key(b"341")).unwrap(),
+            [0x52; 32]
+        );
+        // Packaging must never modify the source build, including on retries.
+        let again = image(elf).unwrap().unwrap();
+        local::check_slot(elf, again.app.data()).unwrap();
+    }
+
+    #[test]
+    fn setup_only_personalizes_an_empty_ui_image_in_memory() {
+        let mut elf = blank_ui();
+        verify_install(&elf);
+        let original = image(&elf).unwrap().unwrap().app.data().to_vec();
+        assert!(local::check_slot(&build(), &original).is_err());
+        assert!(local::check_slot(&elf, &original[..320]).is_err());
+        *elf.last_mut().unwrap() = 0xff;
+        assert!(local::check_slot(&elf, &original).is_err());
+        *elf.last_mut().unwrap() = 0;
+        word(&mut elf, SH + 5 * 40 + 12, DESC + 260);
+        assert!(local::check_slot(&elf, &original).is_err());
+    }
+
+    #[test]
+    #[ignore = "set P4_MINI_TEST_ELF to a profile-free release spotpear-mini-ui ELF"]
+    fn release_ui_uses_the_same_slot_and_checksum() {
+        let path = std::env::var_os("P4_MINI_TEST_ELF").unwrap();
+        let elf = std::fs::read(&path).unwrap();
+        verify_install(&elf);
+        assert!(std::fs::read(path).unwrap() == elf);
+    }
+}

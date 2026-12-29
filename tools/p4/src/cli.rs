@@ -23,7 +23,8 @@ mod tests;
 pub struct Cli {
     #[command(subcommand)]
     command: Command,
-    /// Trusted serial port (UART bridge or native USB). Does not bypass MAC verification.
+    /// Override automatic port selection without bypassing identity checks.
+    /// An unbound v1.3 Mini requires an explicit port.
     #[arg(long, global = true, env = "ESPFLASH_PORT", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub port: Option<String>,
     /// Loader baud; the application UART stays at 115200.
@@ -46,6 +47,46 @@ pub(crate) enum Command {
     },
     /// Forget a local MAC binding when replacing a board. No hardware access.
     Unbind { board: String },
+    /// Reset the bound Mini v1.3 and check KEY5 configuration via ROM.
+    ///
+    /// Only reads status flags. No key data, Flash access or eFuse programming.
+    /// Resets back to normal boot afterwards, disconnecting Wi-Fi.
+    #[cfg(unix)]
+    MiniKeyStatus,
+    /// Save a bound Mini's Wi-Fi export in .p4flash/ (listen only, no ROM MAC check).
+    ///
+    /// Automatically selects the uniquely bound Mini. Checks the USB serial
+    /// without resetting the device or verifying its ROM MAC.
+    #[cfg(unix)]
+    MiniProfile {
+        /// Maximum wait for the export button in milliseconds.
+        #[arg(long, default_value = "60000")]
+        capture_ms: NonZeroU32,
+    },
+    /// Seal one course account on a trusted, bound Mini over direct USB.
+    ///
+    /// Automatically selects the uniquely bound Mini. Press Enter at the hidden
+    /// course password prompt for the UCAS default. Then enable enrollment on
+    /// the Mini screen. The USB link carries plaintext. No reset or ROM MAC
+    /// check. Saves only the envelope.
+    #[cfg(unix)]
+    MiniCourse {
+        /// Maximum wait for the board's on-screen confirmation in milliseconds.
+        #[arg(long, default_value = "60000")]
+        capture_ms: NonZeroU32,
+    },
+    /// Check the iClass time endpoint from this computer using the Mini's TLS and HTTP code.
+    ///
+    /// No USB access, saved profile or attendance submission.
+    #[cfg(unix)]
+    MiniCourseCheck {
+        /// Check one login instead. Enter credentials at a trusted terminal.
+        #[arg(long)]
+        login: bool,
+        /// Log in once and verify the session by reading today's timetable. No details are printed.
+        #[arg(long, conflicts_with = "login")]
+        schedule: bool,
+    },
     /// Verify local SiFli af8bdb4a U02C files and simulate combo boot offline.
     ComboCheck {
         /// Directory containing eight U02C .h files or eight same-named .bin files.
@@ -56,7 +97,6 @@ pub(crate) enum Command {
     /// Check the local image without touching hardware.
     Check(CheckCommand),
     /// Reset, verify the installed workspace image and run its test without writing Flash.
-    /// The mini-v1 backend requires --port or ESPFLASH_PORT.
     Test {
         board: String,
         /// Alias, bin:NAME or example:NAME (default: firmware).
@@ -64,7 +104,7 @@ pub(crate) enum Command {
         #[arg(long)]
         release: bool,
     },
-    /// Reset a v1.3 P4, run the verified Mini v1 SRAM target, then reset back to Flash (requires --port).
+    /// Reset a v1.3 P4, run the verified Mini v1 SRAM target, then reset back to Flash.
     Ram {
         board: String,
         app: String,
@@ -214,11 +254,44 @@ pub(crate) struct FlashCommand {
     /// Auto uses a RAM stub for mini-v1 (required) or apps of at least 128 KiB.
     #[arg(long, value_enum, env = "P4FLASH_MODE", default_value = "auto")]
     flash_mode: FlashMode,
+    /// Configure local credentials for spotpear-mini ui --release.
+    ///
+    /// By default, prompt for both Wi-Fi and course credentials.
+    /// Press Enter at the course password prompt for the UCAS default.
+    /// This installation uses a software key and starts without an unlock prompt.
+    /// Anyone who can read the device's Flash can recover the credentials.
+    #[arg(long, requires = "release", conflicts_with = "elf")]
+    local_setup: bool,
+    /// Keep this verified Mini's local Wi-Fi settings and prompt only for the course account.
+    #[arg(long, requires = "local_setup")]
+    keep_wifi: bool,
+    /// Keep this verified Mini's local Wi-Fi settings and course account without prompting.
+    #[arg(long, requires = "local_setup", conflicts_with = "keep_wifi")]
+    keep_setup: bool,
 }
 
 impl FlashCommand {
     fn request(self, action: Action, capture: Option<Capture>) -> Result<Request> {
-        Request::with_options(action, self.source.into(), self.flash_mode, capture)
+        let mut request =
+            Request::with_options(action, self.source.into(), self.flash_mode, capture)?;
+        if self.local_setup {
+            ensure!(
+                request.source.is_workspace_build("spotpear-mini")
+                    && matches!(
+                        request.source.app.as_deref(),
+                        Some("ui" | "bin:spotpear-mini-ui")
+                    ),
+                "--local-setup requires spotpear-mini ui --release"
+            );
+            ensure!(
+                request.mode != FlashMode::Rom,
+                "--local-setup requires the Mini RAM stub"
+            );
+            request.local_setup = true;
+            request.keep_wifi = self.keep_wifi;
+            request.keep_setup = self.keep_setup;
+        }
+        Ok(request)
     }
 }
 
@@ -305,6 +378,9 @@ pub(crate) struct Request {
     pub source: Source,
     pub action: Action,
     pub mode: FlashMode,
+    pub local_setup: bool,
+    pub keep_wifi: bool,
+    pub keep_setup: bool,
     pub duration: Option<Duration>,
     pub expect: Option<String>,
     pub provision: Option<Provision>,
@@ -323,6 +399,9 @@ impl Request {
             source,
             action,
             mode: FlashMode::Auto,
+            local_setup: false,
+            keep_wifi: false,
+            keep_setup: false,
             duration: None,
             expect: None,
             provision: None,
@@ -440,11 +519,24 @@ impl Cli {
             Command::Unbind { board } => {
                 crate::devices::unbind(&workspace::catalog()?.root, &board)
             }
+            #[cfg(unix)]
+            Command::MiniKeyStatus => crate::devices::mini_key_status::run(self.port.as_deref()),
+            #[cfg(unix)]
+            Command::MiniProfile { capture_ms } => crate::devices::mini_profile::run(
+                self.port.as_deref(),
+                Duration::from_millis(capture_ms.get().into()),
+            ),
+            #[cfg(unix)]
+            Command::MiniCourse { capture_ms } => crate::devices::mini_course::run(
+                self.port.as_deref(),
+                Duration::from_millis(capture_ms.get().into()),
+            ),
+            #[cfg(unix)]
+            Command::MiniCourseCheck { login, schedule } => {
+                crate::devices::mini_course_check::run(login, schedule)
+            }
             Command::ComboCheck { dir } => crate::diagnostics::combo::run(&dir),
             Command::Build(build) => build.run(),
-            Command::Ram { .. } if self.port.is_none() => Err(miette::miette!(
-                "ram requires an explicit --port or ESPFLASH_PORT"
-            )),
             command => crate::deploy::execute(command.request()?, self.port, self.baud),
         }
     }

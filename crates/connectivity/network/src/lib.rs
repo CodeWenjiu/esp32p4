@@ -5,6 +5,8 @@
 
 mod client;
 pub mod diagnostics;
+pub mod http;
+pub mod ntp;
 mod port;
 mod runner;
 

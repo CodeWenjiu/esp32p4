@@ -132,6 +132,28 @@ impl Startup {
         }
     }
 
+    /// Take the SHA token for the pre-provisioned, protected upstream HMAC key.
+    pub fn hmac(&self, sha: esp32p4::SHA) -> Option<crate::Hmac> {
+        crate::Hmac::new(sha, &self.efuse)
+    }
+
+    /// Canonical ROM MAC for a fresh software installation on an ECO1 chip.
+    /// Never accept one when KEY5 has a purpose, protection or a data error.
+    pub fn local_setup_mac(&self) -> Option<[u8; 6]> {
+        let efuse = &self.efuse;
+        if efuse.rd_repeat_data2().read().key_purpose_5().bits() != 0
+            || efuse.rd_wr_dis().read().bits() & (1 << 28) != 0
+            || efuse.rd_repeat_data0().read().rd_dis().bits() & (1 << 5) != 0
+            || efuse.rd_rs_data_err1().read().rd_key5_data_fail().bit()
+        {
+            return None;
+        }
+        let mut mac = [0; 6];
+        mac[..2].copy_from_slice(&efuse.rd_mac_sys1().read().mac_1().bits().to_be_bytes());
+        mac[2..].copy_from_slice(&efuse.rd_mac_sys0().read().mac_0().bits().to_be_bytes());
+        Some(mac)
+    }
+
     /// Launch the optional second executor once. Spawn tasks only in the
     /// `System::run` initializer, after hart 0 installs its timer and IPI routes.
     /// A failed launch cannot be retried without resetting the chip.

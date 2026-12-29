@@ -48,6 +48,7 @@ pub fn submit(request: Request<'_>) {
             }
         }
         Request::Reconnect { index } => Command::Reconnect { index },
+        Request::Export => return,
         Request::Forget => return persistence::remember(None),
         Request::Disconnect => Command::Disconnect,
     });

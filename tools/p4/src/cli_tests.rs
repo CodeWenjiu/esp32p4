@@ -73,7 +73,92 @@ fn ble_frame(r: &Request) -> &Frame {
 }
 
 #[test]
+#[cfg(unix)]
+fn mini_key_status_is_an_explicit_diagnostic_without_register_arguments() {
+    let cli = parse(&["mini-key-status"]).unwrap();
+    assert!(matches!(cli.command, Command::MiniKeyStatus));
+    assert!(cli.port.is_none());
+    for arg in [
+        "--identify",
+        "--capture-ms 50",
+        "--address 0",
+        "--write",
+        "espp4-a",
+    ] {
+        reject_words(&format!("mini-key-status {arg}"));
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn course_account_never_accepts_credentials_on_the_command_line() {
+    assert!(parse(&["mini-course"]).unwrap().port.is_none());
+    let cli = parse(&words("mini-course --port /dev/ttyACM0")).unwrap();
+    assert_eq!(cli.port.as_deref(), Some("/dev/ttyACM0"));
+    assert!(
+        matches!(cli.command, Command::MiniCourse { capture_ms } if capture_ms.get() == 60_000)
+    );
+    for args in [
+        "--username fake",
+        "--password fake",
+        "fake",
+        "--capture-ms 0",
+        "--identify",
+        "--elf a.elf",
+    ] {
+        reject_words(&format!("mini-course {args}"));
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn course_check_defaults_to_the_public_clock_and_has_no_credential_or_target_options() {
+    for (args, login, schedule) in [
+        ("mini-course-check", false, false),
+        ("mini-course-check --login", true, false),
+        ("mini-course-check --schedule", false, true),
+    ] {
+        let cli = parse(&words(args)).unwrap();
+        assert!(
+            matches!(cli.command, Command::MiniCourseCheck { login: l, schedule: s } if (l,s) == (login,schedule))
+        );
+        assert!(cli.command.request().is_err());
+    }
+    for arg in [
+        "--username fake",
+        "--password fake",
+        "--login fake",
+        "--login --schedule",
+        "--host example.test",
+        "--insecure",
+        "--capture-ms 10",
+        "--submit",
+    ] {
+        reject_words(&format!("mini-course-check {arg}"));
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn mini_profile_is_a_listener_only() {
+    assert!(parse(&["mini-profile"]).unwrap().port.is_none());
+    let cli = parse(&words("mini-profile --port /dev/ttyACM0")).unwrap();
+    assert_eq!(cli.port.as_deref(), Some("/dev/ttyACM0"));
+    assert!(
+        matches!(cli.command, Command::MiniProfile { capture_ms } if capture_ms.get() == 60_000)
+    );
+    reject_words("mini-profile --capture-ms 0");
+    reject_words("mini-profile --elf unsafe.elf");
+    reject_words("mini-profile espp4-a");
+    reject_words("mini-profile --identify");
+}
+
+#[test]
 fn ram_requires_a_named_target_and_never_accepts_an_external_elf() {
+    assert_eq!(
+        req_words("ram spotpear-mini mini-v1").unwrap().action,
+        Action::Ram
+    );
     let cli = parse(&words(
         "ram spotpear-mini mini-v1 --release --port /dev/ttyACM0",
     ))
@@ -145,6 +230,62 @@ fn only_flash_and_run_update_the_device() {
     ] {
         assert_eq!(action.updates(), updates, "{action:?}");
     }
+}
+
+#[test]
+fn local_setup_is_opt_in_for_release_mini_ui_updates_only() {
+    for command in ["flash", "run"] {
+        let base = format!("{command} spotpear-mini ui --release");
+        let plain = req_words(&base).unwrap();
+        assert!(!plain.local_setup && !plain.keep_wifi && !plain.keep_setup);
+        reject_words(&format!("{base} --keep-wifi"));
+        reject_words(&format!("{base} --keep-setup"));
+        reject_words(&format!("{base} --local-setup --keep-wifi --keep-setup"));
+        for (setup, keep_wifi, keep_setup) in [
+            ("--local-setup", false, false),
+            ("--local-setup --keep-wifi", true, false),
+            ("--local-setup --keep-setup", false, true),
+        ] {
+            for app in ["ui", "bin:spotpear-mini-ui"] {
+                let args = format!("{command} spotpear-mini {app} --release {setup}");
+                let request = req_words(&args).unwrap();
+                assert!(request.local_setup && request.action.updates());
+                assert!(request.source.release && request.source.elf.is_none());
+                assert_eq!(
+                    (request.keep_wifi, request.keep_setup),
+                    (keep_wifi, keep_setup),
+                    "{args}"
+                );
+            }
+            reject_words(&format!("{command} spotpear-mini ui {setup}"));
+            reject_words(&format!("{command} spotpear-mini --elf a.elf {setup}"));
+            reject_words(&format!("{base} {setup} --password fake"));
+            assert!(req_err(&format!("{base} {setup} --flash-mode rom")).contains("stub"));
+            for target in [
+                "spotpear-mini",
+                "spotpear-mini mini-v1",
+                "spotpear-mini mini-ext",
+                "espp4-a ui",
+            ] {
+                assert!(
+                    req_err(&format!("{command} {target} --release {setup}"))
+                        .contains("--local-setup requires spotpear-mini ui")
+                );
+            }
+        }
+    }
+    for command in ["build", "check", "probe", "monitor", "ram", "test"] {
+        for arg in ["--local-setup", "--keep-wifi", "--keep-setup"] {
+            reject_words(&format!("{command} spotpear-mini ui --release {arg}"));
+        }
+    }
+    let run = req_words(
+        "run spotpear-mini ui --release --flash-mode stub --local-setup --capture-ms 450",
+    )
+    .unwrap();
+    assert!(run.local_setup);
+    assert_eq!(run.mode, FlashMode::Stub);
+    assert_eq!(run.duration, Some(Duration::from_millis(450)));
 }
 
 #[test]

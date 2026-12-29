@@ -26,6 +26,9 @@ use crate::{
     workspace::board::{Console, Test},
 };
 
+#[cfg(unix)]
+#[path = "mini_v1_local.rs"]
+mod local;
 #[path = "mini_ext.rs"]
 mod mini_ext;
 #[path = "mini_v1_update.rs"]
@@ -50,6 +53,12 @@ pub(crate) struct Image<'a> {
     pub(crate) ram: Option<Vec<u8>>,
 }
 
+struct LocalSetup {
+    mac: [u8; 6],
+    #[cfg(unix)]
+    replace_account: Option<settings::course::Credentials>,
+}
+
 impl Image<'_> {
     pub(crate) fn describe(&self) {
         if let Some(ram) = &self.ram {
@@ -67,10 +76,27 @@ impl Image<'_> {
     }
 
     pub(crate) fn execute(
-        &self,
+        mut self,
         request: &Request,
         port: Option<&str>,
         resolved: &Resolved,
+        elf: &[u8],
+    ) -> Result<()> {
+        if request.local_setup {
+            #[cfg(unix)]
+            return local::install(self, request, port, resolved, elf);
+            #[cfg(not(unix))]
+            miette::bail!("--local-setup needs a Unix terminal");
+        }
+        self.execute_verified(request, port, resolved, None)
+    }
+
+    fn execute_verified(
+        &mut self,
+        request: &Request,
+        port: Option<&str>,
+        resolved: &Resolved,
+        setup: Option<LocalSetup>,
     ) -> Result<()> {
         let binding_path = resolved.binding.as_deref();
         let hardware = resolved.hardware;
@@ -95,13 +121,12 @@ impl Image<'_> {
             request.source.is_workspace_build("spotpear-mini"),
             "for hardware use 'spotpear-mini mini-v1' from the workspace, not --elf"
         );
-        let port = port.ok_or_else(|| miette!("mini-v1 requires --port or ESPFLASH_PORT"))?;
         let file = binding_path.ok_or_else(|| miette!("missing Mini binding path"))?;
         let binding = devices::Binding::load(Some(file))?;
-        if ext.is_some() {
+        if ext.is_some() || setup.is_some() {
             ensure!(
                 binding.is_some(),
-                "mini-v1 ext requires an existing verified USB binding"
+                "this Mini operation requires an existing verified USB binding"
             );
         }
         let heartbeat = || match resolved.test.as_ref() {
@@ -146,6 +171,10 @@ impl Image<'_> {
             |device, serial, adapter| {
                 super::check_device(device)?;
                 check_mini(&device.device_info()?, serial)?;
+                #[cfg(unix)]
+                if let Some(setup) = &setup {
+                    devices::mini_setup::verify_target(serial, setup.mac, device.connection())?;
+                }
                 progress.log(format_args!(
                     "ESP32-P4 v1.3 MAC {serial}, 32 MiB Flash; checking original Mini layout"
                 ));
@@ -155,6 +184,26 @@ impl Image<'_> {
                     super::verify_installed(device, &self.app)?;
                 }
                 let update = if updating {
+                    #[cfg(unix)]
+                    if let Some(setup) = setup
+                        && (request.keep_setup || request.keep_wifi)
+                    {
+                        update::verify_receipt(file, serial, factory)?;
+                        local::reuse_setup(
+                            device.connection(),
+                            self.app.data_mut(),
+                            setup.mac,
+                            setup.replace_account.as_ref(),
+                        )?;
+                        let kept = if request.keep_setup {
+                            "Wi-Fi and course account"
+                        } else {
+                            "Wi-Fi"
+                        };
+                        progress.log(format_args!(
+                            "verified local setup; keeping {kept} on the same Mini"
+                        ));
+                    }
                     let update = update::Update::prepare(&self.app, file, serial, factory)?;
                     update.check_preserved(|addr, size| Ok(device.checksum_md5(addr, size)?))?;
                     Some(update)

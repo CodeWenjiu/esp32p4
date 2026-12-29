@@ -27,8 +27,10 @@ SECTIONS {
 
     *(EXCLUDE_FILE (*demo_ui*) .text.*i_slint_renderer_software*RenderToBuffer* EXCLUDE_FILE (*demo_ui*) .text.*i_slint_renderer_software*pixelfont*)
     *(.text.*i_slint_renderer_software*PhysicalRegion* .text.*i_slint_renderer_software*region_line_ranges*)
-    /* At 200 MHz, keep repeated tree walks and temporary clip allocations in SRAM. */
-    *(.text.*i_slint_core*item_tree*item_geometry* .text.*get_item_ref* .text.*vtable*VRc*ItemTree*drop*)
+    /* The shared UI also generates geometry for Mini-only screens. Reserve
+       SRAM for repeatedly animated trees and scrolling network rows. */
+    *(.text.*InnerDemo*item_geometry* .text.*InnerPulse*item_geometry*)
+    *(.text.*InnerNetworks*item_geometry* .text.*get_item_ref*)
     *(.text.*i_slint_core*model*visit_instances* .text.*i_slint_core*model*ensure_children_instantiated*)
     /* Responsive geometry needs SRAM on every frame. Keep infrequent pointer
        dispatch in flash rather than reducing the reserved stack. */

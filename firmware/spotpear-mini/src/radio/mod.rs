@@ -75,13 +75,14 @@ impl Error {
 
 pub struct Link {
     host: Host,
+    pub receiver: hosted::rx::Receiver,
     rx: [u8; MAX],
     tx: [u8; MAX],
     uid: u32,
     mac: [u8; 6],
     pub connected: bool,
     pub scanner: hosted::coexist::Scanner,
-    sent: u32,
+    pub sent: u32,
     checked: bool,
 }
 
@@ -109,6 +110,7 @@ impl Link {
     pub fn new(host: Host) -> Self {
         Self {
             host,
+            receiver: Default::default(),
             rx: [0; MAX],
             tx: [0; MAX],
             sent: 0,
@@ -141,25 +143,42 @@ impl Link {
         }
     }
 
-    async fn read_packet(&mut self) -> Result<bool, Error> {
-        let raw = self.reg(0x50).await?;
-        if raw != 0 {
-            transfer(&mut self.host, 0xd4, true, &mut raw.to_le_bytes()).await?;
-        }
-        if raw & (1 << 23) == 0 {
-            return Ok(false);
-        }
+    // ESP-Hosted-MCU sdio_reg.h and esp_hosted_transport_init.h:
+    // Function 1 scratch register 7 raises OPEN (bit 0) or CLOSE (bit 1).
+    async fn data_path(&mut self, open: bool) -> Result<(), Error> {
+        let event = if open { 1 } else { 2 };
+        r5(self
+            .host
+            .command(52, 0x9000_0000 | (0x8c << 9) | event)
+            .await?)?;
+        Ok(())
+    }
 
-        // Packet mode: request the maximum frame as in HOST_RX_MAX_TRANSPORT_SIZE.
-        // C6 pads the packet; the absolute byte counter survives host-only resets.
-        transfer(
-            &mut self.host,
-            hosted::END - MAX as u32,
-            false,
-            &mut self.rx,
-        )
-        .await?;
-        Ok(true)
+    async fn open_and_wait_init(&mut self) -> Result<Option<Init>, Error> {
+        self.data_path(true).await?;
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            Timer::after_millis(5).await;
+            if let Some(frame) = self.receive().await?
+                && frame.interface == hosted::PRIVATE
+            {
+                let init = Init::parse(frame)?;
+                if init.checked() {
+                    Frame::parse(&self.rx, true)?;
+                }
+                return Ok(Some(init));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn read_packet(&mut self) -> Result<bool, Error> {
+        let host = &mut self.host;
+        self.receiver
+            .read(&mut self.rx, async |addr, write, data| {
+                transfer(host, addr, write, data).await
+            })
+            .await
     }
     async fn send(&mut self, interface: u8, kind: u8, payload: &[u8]) -> Result<(), Error> {
         let until = Instant::now() + Duration::from_millis(250);
@@ -196,6 +215,7 @@ pub async fn probe(
     report: impl Fn(core::fmt::Arguments<'_>),
 ) -> Result<Init, Error> {
     report(format_args!("ext slot=1"));
+    link.receiver = Default::default();
     let host = &mut link.host;
     host.init().await?;
     // Like sdmmc_io_reset: a separately powered slave may still be selected.
@@ -212,6 +232,7 @@ pub async fn probe(
     .await
     .map_err(|e| match e {
         sdio::ProbeError::Command(sdio::CommandError::Host { source, .. }) => Error::from(source),
+        sdio::ProbeError::PowerUpTimeout(_) => Error::Timeout,
         _ => Error::Card,
     })?;
     let id = card.id.ok_or(Error::Card)?;
@@ -244,30 +265,31 @@ pub async fn probe(
     link.host.data_clock(true).await?;
     Timer::after_millis(5).await;
     report(format_args!("ext cccr={rev:x} fbr={fbr:x} width=4"));
-    // ESP_OPEN_DATA_PATH, Function 1 scratch register 7.
-    r5(link.host.command(52, 0x9000_0001 | (0x8c << 9)).await?)?;
-    // A warm host reset can leave older RPC events ahead of the new INIT.
-    let until = Instant::now() + Duration::from_secs(3);
-    let init = loop {
-        Timer::after_millis(5).await;
-        if Instant::now() >= until {
-            return Err(Error::Timeout);
-        }
-        if let Some(frame) = link.receive().await?
-            && frame.interface == hosted::PRIVATE
-        {
-            let init = Init::parse(frame)?;
-            if init.checked() {
-                Frame::parse(&link.rx, true)?;
+    let init = if let Some(init) = link.open_and_wait_init().await? {
+        init
+    } else {
+        // After a P4-only reset the C6 may still be forwarding STA traffic.
+        // Pause it, drain only signalled packets, then request a fresh INIT
+        // without another bus reset. Never infer capabilities from old data.
+        report(format_args!("ext INIT timeout; reopening data path"));
+        link.data_path(false).await?;
+        Timer::after_millis(10).await;
+        for _ in 0..32 {
+            if !link.read_packet().await? {
+                break;
             }
-            break init;
+            Timer::after_millis(1).await;
         }
+        link.open_and_wait_init().await?.ok_or(Error::Timeout)?
     };
     link.checked = init.checked();
     Timer::after_millis(5).await;
     report(format_args!(
-        "ext C6 caps={:02x}/{:x} fw={:x}",
-        init.caps, init.extended, init.version
+        "ext C6 caps={:02x}/{:x} fw={:x} stream={}",
+        init.caps,
+        init.extended,
+        init.version,
+        u8::from(init.streaming)
     ));
     link.send(
         hosted::PRIVATE,

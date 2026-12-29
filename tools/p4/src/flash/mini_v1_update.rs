@@ -8,6 +8,7 @@ use espflash::{flasher::Flasher, image_format::Segment};
 use md5::{Digest, Md5};
 use miette::{Context, IntoDiagnostic, Result, ensure};
 use sha2::Sha256;
+use zeroize::Zeroizing;
 
 use super::{FACTORY, FACTORY_SIZE};
 use crate::flash::{Progress, write_app};
@@ -30,8 +31,37 @@ fn md5(bytes: &[u8]) -> u128 {
     u128::from_be_bytes(Md5::digest(bytes).into())
 }
 
+// Only carry settings from the last verified installation. The full backup
+// and surrounding partitions are still checked by prepare/check_preserved.
+#[cfg(unix)]
+pub(super) fn verify_receipt(binding: &Path, serial: &str, current: u128) -> Result<()> {
+    let name = format!("mini-{}", serial.replace(':', ""));
+    let receipt = fs::read_to_string(binding.with_file_name(format!("{name}-factory.md5")))
+        .into_diagnostic()
+        .wrap_err("keeping local settings requires a previous verified Mini installation")?;
+    let sha = fs::read_to_string(
+        binding
+            .with_file_name(format!("{name}-original"))
+            .join("flash.sha256"),
+    )
+    .into_diagnostic()?;
+    let mut parts = receipt.split_ascii_whitespace();
+    let backup = parts.next();
+    let digest = parts.next();
+    let len = parts.next().and_then(|s| s.parse::<usize>().ok());
+    ensure!(
+        backup.is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            && backup == sha.split_ascii_whitespace().next()
+            && digest == Some(format!("{current:032x}").as_str())
+            && len.is_some_and(|n| n > 0 && n <= FACTORY_SIZE as usize && n.is_multiple_of(SECTOR))
+            && parts.next().is_none(),
+        "cannot keep local settings: factory image or backup does not match the last verified Mini installation"
+    );
+    Ok(())
+}
+
 pub(super) struct Update {
-    data: Vec<u8>,
+    data: Zeroizing<Vec<u8>>,
     written_len: usize,
     already_installed: bool,
     factory: u128,
@@ -75,11 +105,9 @@ impl Update {
             });
         let factory_slice = &mut backup[FACTORY as usize..FACTORY_END as usize];
         let original = md5(factory_slice);
-        let mut data = app.data().to_vec();
-        data.resize(data.len().next_multiple_of(SECTOR), 0xff);
-        let written_len = data.len();
+        let written_len = app.data().len().next_multiple_of(SECTOR);
         ensure!(
-            app.addr == FACTORY && !data.is_empty() && data.len() <= factory_slice.len(),
+            app.addr == FACTORY && written_len != 0 && written_len <= factory_slice.len(),
             "Mini update would exceed the factory partition"
         );
         let mut restore_to = written_len;
@@ -88,8 +116,9 @@ impl Update {
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(err).into_diagnostic(),
         };
-        let mut expected_factory = factory_slice.to_vec();
-        expected_factory[..written_len].copy_from_slice(&data);
+        let mut expected_factory = Zeroizing::new(factory_slice.to_vec());
+        expected_factory[..app.data().len()].copy_from_slice(app.data());
+        expected_factory[app.data().len()..written_len].fill(0xff);
         let factory = md5(&expected_factory);
         if current != original && current != factory {
             let mut parts = last.as_deref().unwrap_or("").split_ascii_whitespace();
@@ -108,11 +137,9 @@ impl Update {
                 restore_to = prev_len;
             }
         }
-        if restore_to > written_len {
-            // Restore sectors beyond the new smaller app back to the original backup so
-            // the full factory partition MD5 stays deterministic across app sizes.
-            data.extend_from_slice(&factory_slice[written_len..restore_to]);
-        }
+        // Include original sectors beyond a smaller replacement image. Allocate
+        // once so that a resize cannot leave a copy of an installation behind.
+        let data = Zeroizing::new(expected_factory[..restore_to].to_vec());
         Ok(Self {
             data,
             written_len,
@@ -280,6 +307,24 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn keeping_wifi_requires_the_same_installation_and_backup() {
+        let fx = Fixture::new();
+        let current = fx.original();
+        let valid = || verify_receipt(&fx.binding, SERIAL, current).is_ok();
+        assert!(!valid());
+        fx.write_receipt(&format!("{} {current:032x} 4096", fx.sha));
+        assert!(valid());
+        assert!(verify_receipt(&fx.binding, SERIAL, current ^ 1).is_err());
+        for size in ["0", "4097", "33554432", "bad", "4096 extra"] {
+            fx.write_receipt(&format!("{} {current:032x} {size}", fx.sha));
+            assert!(!valid());
+        }
+        fx.write_receipt(&format!("{} {current:032x} 4096", "0".repeat(64)));
+        assert!(!valid());
     }
 
     #[test]

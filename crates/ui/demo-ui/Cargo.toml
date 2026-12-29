@@ -17,4 +17,6 @@ display.workspace = true
 slint-backend.workspace = true
 
 [build-dependencies]
+encoding_rs = "0.8"
 slint-build = "1.19.1"
+swash = "0.2"
