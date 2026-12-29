@@ -1,0 +1,26 @@
+# Millimetres from the top left; +Y down, angles counterclockwise in degrees.
+origin = [95, 74] # KiCad sheet offset only
+outline = { x = 0, y = 0, width = 106, height = 62, radius = 3 }
+cutout = { x = 6, y = 10, width = 26, height = 42, radius = 2 }
+
+# The two mounting patterns on the screen are NOT concentric.
+mount = { center = [53, 31], spacing = [100, 56] }
+sockets = { center = [54, 31], spacing = 20.32, angle = 0 }
+
+# Front legend, independent of footprint graphics.
+lines = [
+    [[42, 14], [42, 17]], [[42, 14], [45, 14]],
+    [[42, 46], [42, 43]], [[42, 46], [45, 46]],
+    [[66, 14], [66, 17]], [[66, 14], [63, 14]],
+    [[66, 46], [66, 43]], [[66, 46], [63, 46]],
+    [[54, 8.3], [54, 5.3]], [[53, 6.5], [54, 5.3]], [[55, 6.5], [54, 5.3]],
+    [[76, 54.5], [94, 54.5]],
+]
+texts = [
+    { at = [19, 6], text = "LCD  /  POWER", size = 1 },
+    { at = [54, 10], text = "USB", size = 1 },
+    { at = [54, 31], text = "P4 MINI", size = 1.35 },
+    { at = [54, 34], text = "1.27 mm", size = 1 },
+    { at = [85, 52], text = "ESP32-P4", size = 1.8 },
+    { at = [85, 57], text = "BACKPLATE   R0", size = 1 },
+]

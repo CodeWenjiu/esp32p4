@@ -4,6 +4,8 @@ SmartArduino ESPP4-A DevKit v1.1（ESP32-P4，16 MB Flash）和 Spotpear ESP32-P
 
 ## 快速路径
 
+[屏幕背板](hardware/README.md)使用独立的 `nix develop .#pcb` 环境。`just pcb` 打开 KiCad 参考板，`just pcb-jlc` 从同一份设计生成嘉立创 EDA 专业版扩展，`just pcb-check` 校验两端输出。默认 `nix develop` 和 direnv 仍用于固件开发。
+
 在 x86_64 Linux 上启用 Nix flakes，进入项目根目录后 `nix develop` 或 `direnv allow`。开发环境提供 Rust、`just` 和[无线固件](docs/wireless.md#固件来源与获取)。主机工具 crate `p4` 由 `just p4` 直接调用；`cargo run` 的裸机 runner 使用 `just p4 check --elf`，只检查镜像且不烧录；工程不再使用 Nu 脚本或 Nushell。
 
 ```sh
@@ -193,6 +195,8 @@ just p4 sdio espp4-a timing [--mhz 40 --phase 1 --divider 4]
 
 #### `tools/`
 
+- [`tools/pcb-bridge/`](tools/pcb-bridge/src/main.rs)：主机端背板几何参数解析与校验，供[双后端生成器](hardware/README.md)使用。
+
 - [`tools/p4/`](tools/p4/src/main.rs)：主机端构建、设备更新与无线诊断工具，crate 名为 `p4`，由 `just p4` 直接调用，不是固件依赖；消费 `firmware-common` 的 host 部分，不再依赖 `board`。
 
 ### 固件与库的组合
@@ -338,7 +342,7 @@ runtime::run(soc.runtime, |spawner, timers| {
 
 ## 本地验证
 
-`just check` 一次执行格式检查、裸机构建、发布构建、主机测试和两端 Clippy；主机测试覆盖 `justfile` 中 `host_libs` 列出的库（包括 `firmware-spotpear-mini` 的纯逻辑、`panel-profiles` 和 `slint-window`）及主机工具 `p4`，`just test` 复用同一列表；Bumble 联测默认跳过，运行方式见[无线参考](docs/wireless.md#ble-中心设备)。单板构建与检查用 `just p4 build <板型> [应用]` 或 `just p4 check <板型> [应用]`，`just p4 check --elf PATH` 检查指定本地镜像。工程级命令如下：
+`just check` 一次执行格式检查、裸机构建、发布构建、主机测试和两端 Clippy；主机测试覆盖 `justfile` 中 `host_libs` 列出的库（包括 `firmware-spotpear-mini` 的纯逻辑、`panel-profiles` 和 `slint-window`）及主机工具 `p4`、`pcb-bridge`，`just test` 复用同一列表；Bumble 联测默认跳过，运行方式见[无线参考](docs/wireless.md#ble-中心设备)。单板构建与检查用 `just p4 build <板型> [应用]` 或 `just p4 check <板型> [应用]`，`just p4 check --elf PATH` 检查指定本地镜像。工程级命令如下：
 
 ```sh
 just build                # 构建裸机工作区、固件及示例；单板应用用 just p4 build espp4-a [应用]

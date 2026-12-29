@@ -1,0 +1,23 @@
+MountingHole = Module("@stdlib/generics/MountingHole.zen")
+PinHeader = Module("@stdlib/generics/PinHeader.zen")
+
+Board(
+    name="ESP32P4",
+    path="eda",
+    layers=2,
+)
+
+for hole in ["H1", "H2", "H3", "H4"]:
+    MountingHole(name=hole, diameter="M2.5", plating="Mechanical")
+
+# Socket numbering is local to the backplate, not the Mini's pin numbering.
+for socket in ["J1", "J2"]:
+    PinHeader(
+        name=socket,
+        pins=17,
+        rows=2,
+        pitch="1.27mm",
+        mount="THT",
+        gender="Female",
+        **{"P" + str(i): NotConnected() for i in range(1, 35)},
+    )

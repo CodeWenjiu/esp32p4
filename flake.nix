@@ -1,5 +1,5 @@
 {
-  description = "ESPP4-A bare-metal Rust development";
+  description = "ESP32-P4 bare-metal Rust and PCB development";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -19,6 +19,34 @@
       rust = pkgs.rust-bin.stable.latest.minimal.override {
         targets = [ "riscv32imafc-unknown-none-elf" ];
         extensions = [ "rustfmt" "clippy" "rust-analyzer" ];
+      };
+
+      # Use the compiler directly so the launcher cannot switch toolchains at runtime.
+      pcb = pkgs.stdenvNoCC.mkDerivation rec {
+        pname = "diode-pcb";
+        version = "0.4.122";
+        src = pkgs.fetchurl {
+          url = "https://github.com/diodeinc/pcb/releases/download/v${version}/pcbc-x86_64-unknown-linux-gnu";
+          hash = "sha256-vjwDay6yn5RBK9Q3RbE/Djmylb9vxgPe+h4U4D3xt38=";
+        };
+        stdlib = pkgs.fetchurl {
+          url = "https://github.com/diodeinc/pcb/releases/download/v${version}/stdlib.tar.zst";
+          hash = "sha256-ipePB5+CIuvTSRVTTGuSqhGoLonQeChwERO3rJ7u3Mk=";
+        };
+        dontUnpack = true;
+        nativeBuildInputs = [ pkgs.autoPatchelfHook pkgs.zstd ];
+        installPhase = ''
+          install -Dm755 "$src" "$out/bin/pcbc"
+          ln -s pcbc "$out/bin/pcb"
+          mkdir -p "$out/lib/std"
+          tar --zstd -xf "$stdlib" -C "$out/lib/std"
+        '';
+      };
+
+      kicadPython = pkgs.python3.withPackages (ps: [ ps.kicad ps.wxpython_4_3 ]);
+      jlcTypes = pkgs.fetchurl {
+        url = "https://registry.npmjs.org/@jlceda/pro-api-types/-/pro-api-types-0.4.34.tgz";
+        hash = "sha256-3/axSORdGYODkM4zLRrG7S5ghTlR3DrOnq90C1sbVfk=";
       };
 
       pythonFontTools = pkgs.python3.withPackages (ps: [ ps.fonttools ]);
@@ -75,11 +103,25 @@
       ];
     in {
       packages.${system}.aic8800-firmware = aicFirmware;
-      devShells.${system}.default = pkgs.mkShell {
-        packages = [ rust pkgs.just ];
-        AIC8800_FIRMWARE_DIR = aicFirmware;
-        SLINT_DEFAULT_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
-        SLINT_FONT_PATH = "${cjkFont}/share/fonts/opentype/ESPP4HanSansSC-Regular.otf";
+      devShells.${system} = {
+        default = pkgs.mkShell {
+          packages = [ rust pkgs.just ];
+          AIC8800_FIRMWARE_DIR = aicFirmware;
+          SLINT_DEFAULT_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
+          SLINT_FONT_PATH = "${cjkFont}/share/fonts/opentype/ESPP4HanSansSC-Regular.otf";
+        };
+
+        pcb = pkgs.mkShell {
+          packages = [
+            pcb pkgs.kicad-small kicadPython pkgs.git pkgs.uv
+            rust pkgs.esbuild pkgs.typescript pkgs.nodejs
+          ];
+          JLC_API_TYPES = pkgs.runCommand "jlceda-pro-api-0.4.34.d.ts" { } ''
+            tar -xOzf ${jlcTypes} package/index.d.ts > "$out"
+          '';
+          UV_PYTHON = "${pkgs.python3}/bin/python3";
+          KICAD_PYTHON_INTERPRETER = pkgs.lib.getExe kicadPython;
+        };
       };
     };
 }

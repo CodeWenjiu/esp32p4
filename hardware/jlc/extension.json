@@ -1,0 +1,22 @@
+{
+  "name": "esp32p4-backplate",
+  "uuid": "3479b42e80ba4341a540fd6fab883a56",
+  "displayName": "ESP32-P4 Mini 背板",
+  "description": "从 Zener 与机械描述生成背板试装图元，不执行下单。",
+  "publisher": "esp32p4",
+  "version": "0.1.0",
+  "engines": { "eda": "^4.1.93" },
+  "categories": "Other",
+  "activationEvents": {},
+  "entry": "./dist/index",
+  "headerMenus": {
+    "pcb": [{
+      "id": "p4Backplate",
+      "title": "P4 背板",
+      "menuItems": [
+        { "id": "draw", "title": "在空白 PCB 生成背板", "registerFn": "draw" },
+        { "id": "verify", "title": "核对背板", "registerFn": "verify" }
+      ]
+    }]
+  }
+}
