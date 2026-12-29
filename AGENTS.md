@@ -8,6 +8,7 @@
 - 板型由工作区成员包的 `package.metadata.board` 声明，不从目录名或 `default-members` 推断。单板兼容 `[package.metadata.board]`，多板用 `[[package.metadata.board]]`；一个板型可跨多个包，一个包也可声明多个板型，同一包不能重复声明同一板型。
 - 各包显式声明依赖，不让固件依赖主机工具。不为尚未实现的功能建立空 crate、占位驱动或引入执行器。
 - `firmware/*` 负责启动和应用策略，通过 `package.metadata.board` 声明板型、`targets` 可见子集、`aliases` 和可选 `default`。单项硬件验证写在该包的 `examples/`，跨板逻辑放在 `crates/support/firmware-common/`，不要用 Cargo feature 切换板卡或应用行为。`esp-hal/unstable` 用于访问 SDMMC API，不要求 nightly。
+- 固件包内的纯逻辑与裸机入口按 Cargo 目标分离：可主机测试的平台无关逻辑放在同包的 `src/lib.rs`（纯 `#![no_std]`，裸机专属依赖放 `[target.'cfg(target_os = "none")'.dependencies]`，`[lib]` 设 `bench = false`、`doctest = false`，测试按需在 `#[cfg(test)]` 模块内写 `extern crate std;`）；`src/main.rs` 和 `examples/` 只承载裸机入口与硬件装配，固定 `#![no_std]`、`#![no_main]`，`[[bin]]` 显式设 `test = false`。不要在 `bin` 中用 `#![cfg_attr(not(test), ...)]` 或 `#[cfg(not(test))]` 裁剪模块来迁就主机测试。主机端对该类固件包执行测试和 clippy 时限定 `--lib --tests`（避免 Cargo 在主机上编译裸机 `examples/`）。
 - 目标选择器为 `bin:<目标名>` 或 `example:<目标名>`；`targets` 缺省暴露包内全部可执行目标，显式给出时须为非空子集。`default` 缺省回落包的 `default-run`（`bin:<名称>`），否则无默认；整板最多一个默认，别名键不得重复、含 `:` 或使用保留名 `firmware`，默认和别名都必须指向对应贡献的可见目标，非空 `description` 不得冲突。
 - 解析出的目标所属包决定 cargo `-p`，多包板型无需额外选包。不同包不得贡献同名可执行目标；同包跨板复用同一 ELF 仅在接线、BSP 假设和运行行为确实兼容时才安全。元数据格式与占位 TOML 示例见 `docs/board.md`。
 - `async_probe` 在单核上验证独立 Embassy 执行器。任务调度放在 `firmware`，BSP 和协议库不依赖执行器。不要在协作式任务里直接调用阻塞式 SDIO 探测。
@@ -30,12 +31,6 @@
 - SDIO 枚举不等于 Wi-Fi 连接。未确认芯片和协议前，不猜测私有寄存器，不修改厂商二进制或绕过授权。禁止写入 eFuse `BLOCK_KEY5`。
 - 裸机 `cargo run`（含示例）的 runner 是 `just p4 check --elf`，只检查镜像，不烧录。烧录须显式使用 `just p4 flash` 或 `just p4 run`。不设全仓库统一的芯片版本门槛。烧录前确认目标固件与实际芯片兼容，提醒备份原固件和数据。`p4` 只更新已部署兼容引导程序和默认分区表的板卡，不负责首次部署；默认分区布局可能与厂商不同。
 - `just build`、`just check` 只面向全工程。内部主机工具 `tools/p4` 统一通过 `just p4 <子命令>` 调用，不为各子命令新增 recipe。`just p4 check <板型> [应用]` 检查本地镜像；`just p4 devices` 默认只枚举。会复位设备的操作（含 `probe`、`wifi`、`net`、`ble`、`ble-virtual`、`coprocessor`、`sdio`、`devices --identify`）及更新应用的 `flash`、`run` 均须用户明确许可。
-
-## 代理协作
-
-- 主代理负责架构与技术选型、硬件与芯片勘误分析、核心驱动和协议设计，以及 `unsafe`、并发安全和资源生命周期审查。所有改动由主代理最终审查和验收。
-- 源码检索与 API 整理、机械性重构、文档与注释、常规单元测试、编译验证和日志汇总等工作，默认委派给 OpenCode Go 的 DeepSeek Flash，明确指定 `opencode/go/deepseek-v4.1-flash`。若不可用，由主代理直接处理，不擅自切换模型或提供商。
-- 一两个工具调用即可完成的简单工作由主代理直接处理。独立任务可并行委派，明确各自的文件范围，避免交叉写入和重复工作。只传递必要上下文，要求子代理简要返回结果、验证命令和关键错误。子代理同样遵守上述硬件与安全约定。
 
 ## 本地验证
 
